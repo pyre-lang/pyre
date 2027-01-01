@@ -1031,9 +1031,9 @@ impl<'a> Lowering<'a> {
             // Read the layout for the build's `TARGET` (empty for the host
             // extraction target), propagating a missing target sidecar error
             // on a graph USE (`size_align_for_target`).
-            let target = std::env::var("TARGET").unwrap_or_default();
+            let target = layout_target();
             if let Some(decl) = self.llbc.type_by_id(adt)
-                && let Some((size, align)) = decl.size_align_for_target(self.llbc, &target)?
+                && let Some((size, align)) = decl.size_align_for_target(self.llbc, target)?
             {
                 let value = if want_align { align } else { size };
                 if let Some(value) = value {
@@ -5216,11 +5216,11 @@ pub(in crate::front::mir) fn size_align_of_tyexpr_depth(
     if let TypeDeclKind::Alias(aliased) = &decl.kind {
         return size_align_of_tyexpr_depth(llbc, want_align, aliased, depth + 1);
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     // Const-init harvest enumerates size_of/align_of arguments. AbsentOnTarget
     // is no layout (same as unresolved); a graph USE goes through
     // `size_align_const_from_tyexpr` / `size_align_for_target`.
-    if let Some((size, align)) = harvest_size_align_for_target(decl, llbc, &target) {
+    if let Some((size, align)) = harvest_size_align_for_target(decl, llbc, target) {
         let value = if want_align { align } else { size };
         if let Some(value) = value {
             return Some(value);
@@ -6646,8 +6646,11 @@ pub(in crate::front::mir) fn instantiated_field_size_align(
 }
 
 /// Build-script `TARGET`. Empty when unset (host / sole-entry Charon).
-pub(in crate::front::mir) fn layout_target() -> String {
-    std::env::var("TARGET").unwrap_or_default()
+pub(in crate::front::mir) fn layout_target() -> &'static str {
+    static TARGET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TARGET
+        .get_or_init(|| std::env::var("TARGET").unwrap_or_default())
+        .as_str()
 }
 
 /// Byte offset of field `field_idx` of a `repr(C)` struct at `subst`.
@@ -6749,9 +6752,9 @@ pub(in crate::front::mir) fn eval_offset_of(llbc: &Llbc, off: &serde_json::Value
         .cloned()
         .unwrap_or_default();
     let decl = llbc.type_by_id(id)?;
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     if args.is_empty()
-        && let Some(layout) = harvest_layout_for_target(decl, llbc, &target)
+        && let Some(layout) = harvest_layout_for_target(decl, llbc, target)
         && let Some(n) = layout.field_offset(variant, field_idx)
         && n != u64::MAX
     {

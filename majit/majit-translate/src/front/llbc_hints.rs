@@ -1541,8 +1541,8 @@ fn alloc_flavor_raw_identity_matches(raw: &HashSet<String>, path: &str) -> bool 
     if raw.contains(path) || raw.contains(&identity) {
         return true;
     }
-    let stripped = strip_crate_prefix(path);
-    stripped != path && raw.contains(&stripped)
+    let stripped = strip_crate_prefix_str(path);
+    stripped != path && raw.contains(stripped)
 }
 
 /// Split the marker's comma-joined payload into `(field_name, rank)`
@@ -1899,19 +1899,12 @@ fn marker_path_to_fn_path(
     }
 }
 
+fn strip_crate_prefix_str(path: &str) -> &str {
+    path.split_once("::").map_or(path, |(_, rest)| rest)
+}
+
 fn strip_crate_prefix(path: &str) -> String {
-    let mut parts = path.split("::");
-    match (parts.next(), parts.next()) {
-        (Some(_crate), Some(second)) => {
-            let mut out = String::from(second);
-            for part in parts {
-                out.push_str("::");
-                out.push_str(part);
-            }
-            out
-        }
-        _ => path.to_string(),
-    }
+    strip_crate_prefix_str(path).to_string()
 }
 
 fn global_marker_bool(llbc: &Llbc, gd: &GlobalDecl) -> Option<bool> {

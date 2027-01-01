@@ -7990,6 +7990,7 @@ impl<'a> Lowering<'a> {
                         let res = self
                             .graph
                             .alloc_value_var_with_type(concretetype_for_field(&ty));
+                        stamp_int_type(&res, &ty);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
                             kind: OpKind::FieldRead {
@@ -11599,6 +11600,9 @@ impl<'a> Lowering<'a> {
             concretetype_for_op_kind(&op_kind, &self.raw_alloc_flavor_structs)
         };
         let result_var = self.graph.alloc_value_var_with_type(result_stamp);
+        if !(callee_is_std_alloc_raw || inout_hasher_index.is_some()) {
+            stamp_int_result(&result_var, &op_kind);
+        }
         if dest_is_rstr_str {
             stamp_as_rstr_str(&result_var);
         } else if tyref_is_rust_heap_string(dest_class_ty, self.llbc) {
@@ -13692,6 +13696,7 @@ impl<'a> Lowering<'a> {
         // replaced from `FUNC.RESULT` again.
         let emit_stamp = concretetype_for_op_kind(&op_kind, &self.raw_alloc_flavor_structs);
         crate::model::FunctionGraph::set_concretetype_of_inline(&result_var, emit_stamp);
+        stamp_int_result(&result_var, &op_kind);
         self.note_rust_heap_string_attr_call(
             &op_kind,
             &resolved_call_args,

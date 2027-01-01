@@ -856,7 +856,7 @@ unsafe fn walk_raw_wrapped_function_roots(
 /// takes a lock and scans the environment array, so an uncached read puts that
 /// scan on the return path of every Python-level call.
 #[cfg(not(feature = "sandbox"))]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 fn interp_return_log_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PYRE_INTERP_RETURN_LOG").is_some())
@@ -4968,7 +4968,8 @@ impl ConstantOpcodeHandler for PyFrame {
 
 /// `callmethod.py:66-78` fast-path discriminator: bind the receiver only
 /// when the MRO descriptor `d` is a method-descriptor-typed function
-/// (`flag_method_descriptor` — set on `function` alone, typedef.py:807)
+/// (`flag_method_descriptor` — `Function.typedef` sets it True, including
+/// `FunctionWithFixedCode`; `BuiltinFunction.typedef` carries False)
 /// that `getattr` surfaced unchanged.  The `d == attr` identity check is
 /// the moral equivalent of `w_obj.getdictvalue(space, name) is None` plus
 /// `has_object_getattribute()` (callmethod.py:46/67): an instance-dict
@@ -7476,6 +7477,64 @@ mod tests {
             let (_, _, fast_descr) =
                 crate::baseobjspace::load_method_fast_path(obj, "m").expect("fast path admits C.m");
             assert!(std::ptr::eq(fast_descr, w_descr));
+        }
+    }
+
+    // `callmethod.py` / `W_Root.getdictvalue`: a receiver whose `getdict` is
+    // None cannot shadow a type lookup, so `[].append` / `(3).__add__` take
+    // the `[w_descr, w_obj]` push.  An instance attribute that shadows the
+    // method (`class L(list)`), a module (`len`), and a classmethod
+    // (`dict.fromkeys`) do not.
+    #[test]
+    fn test_load_method_fast_path_admits_a_receiver_with_no_instance_dict() {
+        let (result, frame) = run_exec_frame(
+            "lst = [1, 2]\nn = 3\ns = \"ab\"\nd = {}\nclass L(list):\n    pass\nlsub = L()\nshadowed = L()\nshadowed.append = 1\n",
+        );
+        result.expect("setup");
+        let w_globals = frame.get_w_globals();
+        unsafe {
+            let get = |name: &str| {
+                pyre_object::w_dict_getitem_str(w_globals, name).unwrap_or_else(|| {
+                    panic!("missing {name}");
+                })
+            };
+            let lst = get("lst");
+            let n = get("n");
+            let s = get("s");
+            let d = get("d");
+            for (obj, name) in [
+                (lst, "append"),
+                (lst, "__len__"),
+                (n, "__add__"),
+                (s, "upper"),
+                (d, "get"),
+                (get("lsub"), "append"),
+            ] {
+                let (w_type, _, w_descr) = crate::baseobjspace::load_method_fast_path(obj, name)
+                    .unwrap_or_else(|| panic!("fast path must admit ({name})"));
+                let expected = crate::baseobjspace::lookup_in_type(w_type, name)
+                    .unwrap_or_else(|| panic!("type must hold {name}"));
+                assert!(
+                    std::ptr::eq(w_descr, expected),
+                    "fast path must return the type's {name} descriptor",
+                );
+                assert!(
+                    std::ptr::eq(compute_load_method_bound(obj, w_descr, name), obj),
+                    "compute_load_method_bound must bind self for {name}",
+                );
+            }
+            assert!(
+                crate::baseobjspace::load_method_fast_path(get("shadowed"), "append").is_none(),
+                "an instance attribute shadows the method",
+            );
+            assert!(
+                crate::baseobjspace::load_method_fast_path(frame.get_builtin(), "len").is_none(),
+                "len read off a module",
+            );
+            assert!(
+                crate::baseobjspace::load_method_fast_path(d, "fromkeys").is_none(),
+                "dict.fromkeys is a classmethod",
+            );
         }
     }
 

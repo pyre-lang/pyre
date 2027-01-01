@@ -2078,8 +2078,10 @@ fn parse_layout_json<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
 
 /// Build-script / cargo `HOST` triple. Native prepass has `TARGET == HOST`;
 /// a cross prepass (wasm32 guest) has a distinct `TARGET`.
-fn layout_request_host() -> String {
-    std::env::var("HOST").unwrap_or_default()
+fn layout_request_host() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| std::env::var("HOST").unwrap_or_default())
+        .as_str()
 }
 
 fn is_native_layout_request(target: &str, host: &str) -> bool {
@@ -2256,8 +2258,8 @@ fn classify_projected<T>(
     project: impl Fn(&TypeDecl, &crate::Llbc, &str, &str) -> EntryStatus<T>,
 ) -> (LayoutClass, Option<T>) {
     let host = layout_request_host();
-    let native = is_native_layout_request(target, &host);
-    let mut value = match project(td, llbc, target, &host) {
+    let native = is_native_layout_request(target, host);
+    let mut value = match project(td, llbc, target, host) {
         EntryStatus::Resolved(value) => Some(value),
         _ => None,
     };
@@ -2266,7 +2268,7 @@ fn classify_projected<T>(
             let side = llbc
                 .layout_sidecar()
                 .expect("sidecar TypeDecl implies sidecar");
-            if let EntryStatus::Resolved(side_value) = project(side_td, side, target, &host) {
+            if let EntryStatus::Resolved(side_value) = project(side_td, side, target, host) {
                 value = Some(side_value);
             }
         }
@@ -2277,7 +2279,7 @@ fn classify_projected<T>(
     if native {
         return (LayoutClass::UnresolvedEverywhere, None);
     }
-    if !host_layout_resolved(td, llbc, target, &host, &project) {
+    if !host_layout_resolved(td, llbc, target, host, &project) {
         return (LayoutClass::UnresolvedEverywhere, None);
     }
     let present = td.has_layout_entry_for(target) || name_path_in_sidecar(llbc, td);
@@ -2386,7 +2388,7 @@ fn resolved_field_offset_rows(
     target: &str,
 ) -> Option<Vec<Vec<u64>>> {
     let host = layout_request_host();
-    let entry = select_by_target_key(entries, target, &host, |e| e.key.as_str())?;
+    let entry = select_by_target_key(entries, target, host, |e| e.key.as_str())?;
     let mut rows = Vec::with_capacity(entry.value.variant_layouts.len());
     for variant in &entry.value.variant_layouts {
         let Some(offsets) = variant.field_offsets.as_ref().and_then(Value::as_array) else {
@@ -2409,7 +2411,7 @@ fn layout_measure(
     field: &str,
 ) -> Option<u64> {
     let host = layout_request_host();
-    let entry = select_by_target_key(entries, target, &host, |e| e.key.as_str())?;
+    let entry = select_by_target_key(entries, target, host, |e| e.key.as_str())?;
     let v = match field {
         "size" => entry.value.size.as_ref()?,
         "align" => entry.value.align.as_ref()?,
@@ -3900,6 +3902,15 @@ impl BasicBlockTerminator {
             Ok(kind) => Ok(kind),
             Err(err) => Err(err.as_str()),
         }
+    }
+
+    /// Replace the raw terminator kind, forgetting the projection of the
+    /// old one so the next [`term_ref`](Self::term_ref) reads the new kind.
+    pub fn set_terminator_kind(&mut self, kind: Value) {
+        self.terminator.kind =
+            serde_json::value::to_raw_value(&kind).expect("a JSON value serializes");
+        self.terminator.value_cache = OnceLock::from(Box::new(kind));
+        self.term_cache = OnceLock::new();
     }
 }
 
@@ -7158,7 +7169,7 @@ mod tests {
         let key = if host.is_empty() {
             "aarch64-apple-darwin"
         } else {
-            host.as_str()
+            host
         };
         let doc = layout_decl_json(
             "pyre_jit",
@@ -7176,7 +7187,7 @@ mod tests {
         let td = llbc.type_by_id(0).expect("decl");
         let host = layout_request_host();
         assert_eq!(
-            td.layout_for_target(&llbc, &host)
+            td.layout_for_target(&llbc, host)
                 .unwrap()
                 .and_then(|l| l.struct_field_offset(1)),
             Some(8)
@@ -7215,7 +7226,7 @@ mod tests {
         let key = if host.is_empty() {
             "aarch64-apple-darwin".to_string()
         } else {
-            host
+            host.to_string()
         };
         let wasm = "wasm32-unknown-unknown";
         let doc = layout_decl_json(
@@ -7247,7 +7258,7 @@ mod tests {
         let key = if host.is_empty() {
             "aarch64-apple-darwin".to_string()
         } else {
-            host
+            host.to_string()
         };
         let wasm = "wasm32-unknown-unknown";
         let doc = layout_decl_json(
@@ -7272,7 +7283,7 @@ mod tests {
         let key = if host.is_empty() {
             "aarch64-apple-darwin".to_string()
         } else {
-            host
+            host.to_string()
         };
         let wasm = "wasm32-unknown-unknown";
         let doc = layout_decl_json(
@@ -7293,7 +7304,7 @@ mod tests {
         let key = if host.is_empty() {
             "aarch64-apple-darwin".to_string()
         } else {
-            host
+            host.to_string()
         };
         let wasm = "wasm32-unknown-unknown";
         let both = layout_decl_json(
@@ -7358,7 +7369,7 @@ mod tests {
         let key = if host.is_empty() {
             "aarch64-apple-darwin".to_string()
         } else {
-            host
+            host.to_string()
         };
         let wasm = "wasm32-unknown-unknown";
         let doc = layout_decl_json(

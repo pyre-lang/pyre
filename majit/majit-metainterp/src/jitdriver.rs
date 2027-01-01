@@ -9806,7 +9806,6 @@ impl<S: JitState> JitDriver<S> {
         // (`drop_idle_base_attempt`). After any such call, the next use
         // must re-resolve with `ensure_attempt`. Other `ensure_attempt`
         // SAFETY comments in this file refer here.
-        let mut attempt = self.ensure_attempt();
         // `handle_fail` already holds `&ResumeGuardDescr`. Forced / Exc
         // wrappers unwrap through `resume_guard_from_fail`; Copied descrs
         // keep the `FailDescr` chase (`compile.py get_resumestorage`).
@@ -9825,20 +9824,11 @@ impl<S: JitState> JitDriver<S> {
         };
         let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
         let _ = env;
-        // SAFETY: see `resume_in_blackhole_control`. Uses before
-        // `seed_state_field_layout_slow` (`state.state_field_layout`),
-        // `blackhole_from_resumedata`, and `resume_in_blackhole` re-resolve
-        // after those calls. The allocator borrow is of a different field
-        // (`blackhole_allocator`) and does not alias the attempt.
-        let bh_builder_cell = &self.meta_shared.staticdata.blackholeinterpbuilder;
-        let layout_unseeded = crate::pyjitpl::SharedBlackholeInterpPool::new(bh_builder_cell)
-            .with_builder(|builder| builder.state_field_layout.total_live_values() == 0);
-        if layout_unseeded {
-            Self::seed_state_field_layout_slow(bh_builder_cell, state);
-            // SAFETY: see `resume_in_blackhole_control`.
-            // `seed_state_field_layout_slow` calls `state.state_field_layout`.
-            attempt = self.ensure_attempt();
-        }
+        // `blackhole.py resume_in_blackhole` passes the current jitdriver_sd
+        // alongside the shared builder. The portal's register layout belongs
+        // to this resume too. Resolve the attempt after the JitState callback.
+        let layout = state.state_field_layout();
+        let attempt = self.ensure_attempt();
         let n_fail_args = fail_arg_types.len();
         let mut fallback_raw = Vec::new();
         let mut fallback_roots = None;
@@ -9924,6 +9914,7 @@ impl<S: JitState> JitDriver<S> {
                 crate::resume::blackhole_from_resumedata(
                     &mut bh_builder,
                     jitcodes,
+                    layout,
                     rd_consts_slice,
                     all_liveness,
                     Some(&*callinfocollection),
@@ -10020,16 +10011,6 @@ impl<S: JitState> JitDriver<S> {
         unsafe { &mut *attempt }
             .meta
             .raw_exit_slots_from_deadframe(frame, fd)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn seed_state_field_layout_slow(
-        bh_builder_cell: &crate::pyjitpl::SharedBlackholeInterpBuilder,
-        state: &S,
-    ) {
-        let layout = state.state_field_layout();
-        bh_builder_cell.lock().state_field_layout = layout;
     }
 
     #[cold]

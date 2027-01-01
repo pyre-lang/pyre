@@ -1990,7 +1990,10 @@ name = "majit-backend-wasm-host"
 version = "0.0.2"
 dependencies = [
  "majit-backend-wasm",
+ "wasm-encoder 0.261.0",
+ "wasmparser 0.261.0",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]

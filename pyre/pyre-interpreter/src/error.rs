@@ -2348,7 +2348,7 @@ impl PyError {
     }
 
     /// Retag the materialised exception to a subclass that shares its
-    /// layout, the way `os_error_family_new` picks the errno subclass:
+    /// layout, the way `os_error_descr_new_kind` picks the errno subclass:
     /// the `ExcKind` (and so the storage) stays put and only `w_class`
     /// moves.  Used for `IndentationError` / `TabError`, which are
     /// `SyntaxError` subclasses with no storage of their own.
@@ -2883,7 +2883,7 @@ impl PyError {
         let _ = pyre_object::gc_roots::pin_root(w_exception_new(exc_kind, &message));
         let exc = || pyre_object::gc_roots::shadow_stack_get(exc_slot);
         // Retag to the errno subclass through `w_class`, like
-        // `os_error_family_new`: the subclasses share OSError's layout, so
+        // `os_error_descr_new_kind`: the subclasses share OSError's layout, so
         // the ExcKind stays OSError and only the class differs.
         if let Some(w_target) = subclass.and_then(crate::builtins::lookup_exc_class) {
             // Fresh instance: no recorded `w_class?` read can name it yet.

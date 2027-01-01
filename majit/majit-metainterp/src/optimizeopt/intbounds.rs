@@ -510,57 +510,47 @@ impl OptIntBoundsState {
     }
 
     fn postprocess_arraylen_gc(&mut self, op: &Op, res_box: &Operand, ctx: &mut OptContext) {
-        // intbounds.py:503-505
+        // intbounds.py `postprocess_ARRAYLEN_GC`:
         //     array = self.ensure_ptr_info_arg0(op)
         //     self.optimizer.setintbound(op, array.getlenbound(None))
-        // `getlenbound` lazily fills `ArrayPtrInfo.lenbound` (`info.py`).
-        // `with_ensured_ptr_info_arg0` mutates the PtrInfo object stored in
-        // the operand's authoritative `_forwarded` slot.
-        let bound = ctx.with_ensured_ptr_info_arg0(op, |mut array| array.getlenbound(None));
+        let bound = {
+            let mut array = ctx.ensure_ptr_info_arg0(op);
+            array.getlenbound(None, &ctx.arena)
+        };
         if let Some(bound) = bound {
-            // optimizer.py setintbound(op, ...): `op` is the result box.
-            // `get_box_replacement` resolves `op.pos` to its bound host
-            // (always registered post-emit), matching RPython's
-            // unconditional setintbound call.
-            self.intersect_bound(res_box, &bound, ctx);
+            ctx.setintbound_rc(res_box, bound);
         }
     }
 
     fn postprocess_strlen(&mut self, op: &Op, res_box: &Operand, ctx: &mut OptContext) {
-        // intbounds.py:507-510
+        // intbounds.py `postprocess_STRLEN`:
         //     self.make_nonnull_str(op.getarg(0), vstring.mode_string)
         //     array = getptrinfo(op.getarg(0))
         //     self.optimizer.setintbound(op, array.getlenbound(vstring.mode_string))
-        //
-        // Rust note: PyPy splits this into make_nonnull_str + getptrinfo
-        // because make_nonnull_str installs the StrPtrInfo on box._forwarded
-        // and getptrinfo reads it back. The Rust port reaches the same state
-        // by calling ensure_ptr_info_arg0 (which constructs StrPtrInfo for
-        // STRLEN per optimizer.py) and then invoking getlenbound on
-        // the returned handle.
         let arg0_box = ctx.resolve_operand_operand(op.arg_ref(0));
         ctx.make_nonnull_str(&arg0_box, 0);
-        // `getlenbound` is a lazy-fill mutator on `StrPtrInfo.lenbound`
-        // (`vstring.py`). Route through `with_ensured_ptr_info_arg0`
-        // so the operand-held StrPtrInfo is updated in place.
-        let bound = ctx.with_ensured_ptr_info_arg0(op, |mut info| info.getlenbound(Some(0)));
+        let bound = {
+            let mut info = ctx.ensure_ptr_info_arg0(op);
+            info.getlenbound(Some(0), &ctx.arena)
+        };
         if let Some(bound) = bound {
-            self.intersect_bound(res_box, &bound, ctx);
+            ctx.setintbound_rc(res_box, bound);
         }
     }
 
     fn postprocess_unicodelen(&mut self, op: &Op, res_box: &Operand, ctx: &mut OptContext) {
-        // intbounds.py:512-515
+        // intbounds.py `postprocess_UNICODELEN`:
         //     self.make_nonnull_str(op.getarg(0), vstring.mode_unicode)
         //     array = getptrinfo(op.getarg(0))
         //     self.optimizer.setintbound(op, array.getlenbound(vstring.mode_unicode))
         let arg0_box = ctx.resolve_operand_operand(op.arg_ref(0));
         ctx.make_nonnull_str(&arg0_box, 1);
-        // Same wrapper rationale as `postprocess_strlen` — lazy-fill
-        // mutation on StrPtrInfo.lenbound needs operand mirror.
-        let bound = ctx.with_ensured_ptr_info_arg0(op, |mut info| info.getlenbound(Some(1)));
+        let bound = {
+            let mut info = ctx.ensure_ptr_info_arg0(op);
+            info.getlenbound(Some(1), &ctx.arena)
+        };
         if let Some(bound) = bound {
-            self.intersect_bound(res_box, &bound, ctx);
+            ctx.setintbound_rc(res_box, bound);
         }
     }
 
@@ -1669,10 +1659,33 @@ impl OptIntBoundsState {
 
             // ── String/Unicode items ──
             OpCode::Strgetitem => {
+                let idx_lower = self.getintbound_arg(op.arg_ref(1), ctx).lower;
+                let arg0 = ctx.resolve_operand_operand(op.arg_ref(0));
+                if !arg0.is_constant() {
+                    ctx.with_ptr_info_mut(&arg0, |info| {
+                        if let Some(lenbound) = info
+                            .getlenbound(Some(crate::optimizeopt::vstring::mode_string), &ctx.arena)
+                        {
+                            let _ = lenbound.borrow_mut().make_gt_const(idx_lower);
+                        }
+                    });
+                }
                 self.intersect_bound(&res_box, &IntBound::bounded(0, 255), ctx);
             }
             OpCode::Unicodegetitem => {
                 self.intersect_bound(&res_box, &IntBound::nonnegative(), ctx);
+                let idx_lower = self.getintbound_arg(op.arg_ref(1), ctx).lower;
+                let arg0 = ctx.resolve_operand_operand(op.arg_ref(0));
+                if !arg0.is_constant() {
+                    ctx.with_ptr_info_mut(&arg0, |info| {
+                        if let Some(lenbound) = info.getlenbound(
+                            Some(crate::optimizeopt::vstring::mode_unicode),
+                            &ctx.arena,
+                        ) {
+                            let _ = lenbound.borrow_mut().make_gt_const(idx_lower);
+                        }
+                    });
+                }
             }
 
             // ── Field accesses ──

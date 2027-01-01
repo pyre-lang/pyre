@@ -1,3 +1,4 @@
+# pyre-check: trace-shape=_compute_keys_for_sorting:present=CallAssemblerR
 # Regression oracle: a guard of an assembler-called callee fails while an outer
 # trace is still recording, and the bridge traced from that guard runs the
 # callee to its return.  The return value belongs to the caller as it is.
@@ -11,12 +12,18 @@
 #
 # decay=0 so that a 32-minor JitCounter decay cannot land between two ticks of
 # these small thresholds; its place follows the allocation of each backend.
+# Ask for an assembler call at the first repeated walk greenkey. Counting
+# helper frames used to stop inlining before the recursive call. With
+# pyjitpl.py _opimpl_recursive_call counting only matching portal frames,
+# the default permits the trace to run out of space before it gets there.
 try:
     import pypyjit
 except ImportError:
     pass
 else:
-    pypyjit.set_param("threshold=2,function_threshold=3,trace_eagerness=2,decay=0")
+    pypyjit.set_param(
+        "threshold=2,function_threshold=3,trace_eagerness=2,decay=0,max_unroll_recursion=1"
+    )
 
 log = []
 

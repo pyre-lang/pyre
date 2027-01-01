@@ -4283,8 +4283,8 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_init(
             "OSError",
             Some("Base class for I/O related errors."),
-            exc_os_error_new,
-            Some(exc_os_error_init),
+            __majit_wrap_exc_os_error_new,
+            Some(__majit_wrap_exc_os_error_init),
             Some(exc_os_error_init_args),
             exception,
         )
@@ -4309,7 +4309,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "FileNotFoundError",
             "File not found.",
-            exc_file_not_found_error_new,
+            __majit_wrap_exc_file_not_found_error_new,
             os_error,
         )
     );
@@ -4320,7 +4320,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "FileExistsError",
             "File already exists.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4331,7 +4331,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "PermissionError",
             "Not enough permissions.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4342,7 +4342,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "NotADirectoryError",
             "Operation only works on directories.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4353,7 +4353,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "IsADirectoryError",
             "Operation doesn't work on directories.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4587,7 +4587,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "BlockingIOError",
             "I/O operation would block.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4598,7 +4598,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ChildProcessError",
             "Child process error.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4609,7 +4609,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ConnectionError",
             "Connection error.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4620,7 +4620,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "BrokenPipeError",
             "Broken pipe.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             connection_error,
         )
     );
@@ -4631,7 +4631,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ConnectionAbortedError",
             "Connection aborted.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             connection_error,
         )
     );
@@ -4642,7 +4642,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ConnectionRefusedError",
             "Connection refused.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             connection_error,
         )
     );
@@ -4652,7 +4652,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error, connection_error => make_exc_type_with_doc(
             "ConnectionResetError",
             "Connection reset.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             connection_error,
         )
     );
@@ -4663,7 +4663,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "InterruptedError",
             "Interrupted by signal.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4674,7 +4674,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ProcessLookupError",
             "Process not found.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -4684,7 +4684,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, runtime_error, os_error => make_exc_type_with_doc(
             "TimeoutError",
             "Timeout expired.",
-            exc_os_error_new,
+            __majit_wrap_exc_os_error_new,
             os_error,
         )
     );
@@ -8862,69 +8862,6 @@ exc_descr_init_wrapper!(
     exc_syntax_error_descr_init
 );
 
-/// `interp_exceptions.py W_OSError.descr_new` allocation half:
-/// `allocate_instance(W_OSError, w_subtype)` then `W_OSError.__init__`
-/// (zero extra slots). `args_w` is stored the way `_new` writes
-/// `exc.args_w = args_w`; `_init_error` (`os_error_fill_slots`) then
-/// restamps errno / strerror / filename and may trim `args_w`.
-///
-/// `descr_new` does not format the args. A 2..=5 positional-argument
-/// call fills the slots in `_init_error`; when a filename is present it
-/// is dropped from `args_w` (`self.args_w = [w_errno, w_strerror]`) for
-/// pickle / repr compatibility. `kind` is `OSError` for the base type and
-/// `FileNotFoundError` for that dedicated kind. `cls` selects the layout
-/// kind; `stamp` is the class `allocate_instance` compares with the realbase
-/// (`descr_new` may already have retargeted it through `ERRNO_MAP`).
-fn os_error_build(
-    kind: pyre_object::interp_exceptions::ExcKind,
-    cls: Option<PyObjectRef>,
-    stamp: Option<PyObjectRef>,
-    args: &[PyObjectRef],
-) -> PyObjectRef {
-    use pyre_object::interp_exceptions;
-    // `allocate_instance` can collect. `args` is the stack copy the gateway
-    // built, and a minor rewrites the shadow slots rather than that copy, so
-    // every element is re-read after the allocation.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let args_base = pyre_object::gc_roots::pin_roots(args);
-    let cls_slot = cls.map(|cls| {
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(cls);
-        slot
-    });
-    let stamp_slot = stamp.map(|stamp| {
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(stamp);
-        slot
-    });
-    let kind = match cls_slot {
-        Some(slot) => interp_exceptions::exception_layout_kind_for_class(
-            kind,
-            pyre_object::gc_roots::shadow_stack_get(slot),
-        ),
-        None => kind,
-    };
-    let stamp_now = match stamp_slot.or(cls_slot) {
-        Some(slot) => pyre_object::gc_roots::shadow_stack_get(slot),
-        None => pyre_object::PY_NULL,
-    };
-    let arg = |index: usize| pyre_object::gc_roots::shadow_stack_get(args_base + index);
-    let exc = interp_exceptions::w_exception_new_empty_for_class(kind, stamp_now);
-    // Seed `args_w` so a deferred-init instance (`_use_init`, no `__new__`
-    // slot fill) still reports the empty tuple until `__init__` runs.
-    // The instance is a nursery object (`alloc_exception_nursery`), and
-    // `w_exception_args_new` collects, so the pin is re-read before the
-    // store and before the return.
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(exc);
-    let args_list = pyre_object::interp_exceptions::w_exception_args_new(
-        &(0..args.len()).map(arg).collect::<Vec<_>>(),
-    );
-    let exc = pyre_object::gc_roots::shadow_stack_get(exc_slot);
-    unsafe { interp_exceptions::w_exception_set_args(exc, args_list) };
-    pyre_object::gc_roots::shadow_stack_get(exc_slot)
-}
-
 /// `Py_IS_TYPE(self, BlockingIOError)` — the exact-type test that reads a
 /// numeric third argument as `characters_written` rather than a filename.
 ///
@@ -9076,132 +9013,215 @@ pub(crate) fn winerror_to_errno(code: i64) -> i64 {
         .map_or(DEFAULT_WIN32_ERRNO, |&(_, posix)| posix)
 }
 
-/// The `errno` a 2..=5 argument call settles on: the first argument, unless a
-/// Windows error code in the fourth replaced it.  `descr_new` picks the
-/// errno-specific subclass from this value, and `_init_error` stores it, so
-/// both read the same parse.
-fn os_error_parsed_errno(args: &[PyObjectRef]) -> Result<Option<PyObjectRef>, crate::PyError> {
-    if !(2..=5).contains(&args.len()) {
-        return Ok(None);
+/// `interp_exceptions.py W_OSError._parse_init_args`. A 2..=5 argument
+/// call yields errno, winerror, strerror, filename, and filename2. Any
+/// other arity yields five nulls, so `_init_error` only stores `args_w`.
+fn os_error_parse_init_args(
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<
+    (
+        PyObjectRef,
+        PyObjectRef,
+        PyObjectRef,
+        PyObjectRef,
+        PyObjectRef,
+    ),
+    crate::PyError,
+> {
+    let n = unsafe { (*args_w).len() };
+    if n < 2 || n > 5 {
+        return Ok((
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+        ));
     }
     #[cfg(windows)]
-    if let Some(w_winerror) = args.get(3).copied() {
-        if let Some(errno) = winerror_derived_errno(w_winerror)? {
-            return Ok(Some(pyre_object::w_int_new(errno)));
+    if n > 3 {
+        let roots = pyre_object::gc_roots::push_roots();
+        let args_slot = roots.pin_roots(&[args_w as PyObjectRef]);
+        let src = roots.get(args_slot) as *mut pyre_object::FixedObjectArray;
+        let winerror_slot = roots.pin_roots(&[unsafe { (*src).as_slice()[3] }]);
+        let derived = winerror_derived_errno(roots.get(winerror_slot))?;
+        // `space.int_w` (`W_OSError._parse_init_args`) may collect; reload
+        // the array before reading the four items.
+        let src = roots.get(args_slot) as *mut pyre_object::FixedObjectArray;
+        if let Some(errno) = derived {
+            let w_errno = pyre_object::w_int_new(errno);
+            let errno_slot = roots.pin_roots(&[w_errno]);
+            let src = roots.get(args_slot) as *mut pyre_object::FixedObjectArray;
+            let w_filename2 = if n > 4 {
+                unsafe { (*src).as_slice()[4] }
+            } else {
+                pyre_object::PY_NULL
+            };
+            return Ok((
+                roots.get(errno_slot),
+                unsafe { (*src).as_slice()[3] },
+                unsafe { (*src).as_slice()[1] },
+                unsafe { (*src).as_slice()[2] },
+                w_filename2,
+            ));
         }
+        let w_filename2 = if n > 4 {
+            unsafe { (*src).as_slice()[4] }
+        } else {
+            pyre_object::PY_NULL
+        };
+        return Ok((
+            unsafe { (*src).as_slice()[0] },
+            unsafe { (*src).as_slice()[3] },
+            unsafe { (*src).as_slice()[1] },
+            unsafe { (*src).as_slice()[2] },
+            w_filename2,
+        ));
     }
-    Ok(Some(args[0]))
+    let w_filename = if n > 2 {
+        unsafe { (*args_w).as_slice()[2] }
+    } else {
+        pyre_object::PY_NULL
+    };
+    let w_winerror = if n > 3 {
+        unsafe { (*args_w).as_slice()[3] }
+    } else {
+        pyre_object::PY_NULL
+    };
+    let w_filename2 = if n > 4 {
+        unsafe { (*args_w).as_slice()[4] }
+    } else {
+        pyre_object::PY_NULL
+    };
+    Ok((
+        unsafe { (*args_w).as_slice()[0] },
+        w_winerror,
+        unsafe { (*args_w).as_slice()[1] },
+        w_filename,
+        w_filename2,
+    ))
 }
 
-/// `_parse_init_args` + `_init_error` slot assignment shared by `__new__`
-/// (after the kind-aware allocation and `w_class` retag) and `__init__`
-/// (re-stamping an already-allocated `self`).  Sets `args_w` and, for a 2..=5
-/// argument call, the errno/strerror/filename/filename2 slots — dropping the
-/// filename from `args_w` per `_init_error` (line 652).  Must run after the
-/// `w_class` retag so the `BlockingIOError` numeric-filename special-case can
-/// see the resolved class.
-/// `Err` when the `characters_written` conversion fails — `oserror_init`
-/// propagates it out of the constructor (`return -1`).
-fn os_error_fill_slots(exc: PyObjectRef, args: &[PyObjectRef]) -> Result<(), crate::PyError> {
+/// `interp_exceptions.py W_OSError._init_error`. Stores `args_w` and, for a
+/// 2..=5 argument call, the errno/strerror/filename/filename2 slots. A
+/// filename is dropped from `args_w` (`self.args_w = [w_errno, w_strerror]`).
+/// Runs after `w_class` is stamped so the `BlockingIOError` numeric-filename
+/// arm can see the resolved class. `Err` when the `characters_written`
+/// conversion fails (`oserror_init` returns -1).
+fn os_error_init_error(
+    w_self: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+    w_errno: PyObjectRef,
+    w_winerror: PyObjectRef,
+    w_strerror: PyObjectRef,
+    w_filename: PyObjectRef,
+    w_filename2: PyObjectRef,
+) -> Result<(), crate::PyError> {
     use pyre_object::interp_exceptions;
-    // The errno parse runs `int_w` and the `BlockingIOError` conversion below
-    // runs `getindex_w_written`, both a user `__index__`, so the arguments are
-    // read off the root stack rather than out of the caller's slice once
-    // either has run.
-    let nargs = args.len();
-    let _roots = pyre_object::gc_roots::push_roots();
-    let args_base = _roots.publish(args);
-    let exc_slot = _roots.publish(&[exc]);
-    _roots.normalize(args_base, nargs + 1);
-    let exc = || pyre_object::gc_roots::shadow_stack_get(exc_slot);
-    let arg = |index: usize| pyre_object::gc_roots::shadow_stack_get(args_base + index);
-    let arg_opt = |index: usize| (index < nargs).then(|| arg(index));
-    // `_parse_init_args`: only a 2..=5 argument call carries errno/strerror
-    // (and optionally filename/filename2); outside that range every argument
-    // stays in `args_w` and no slot is filled.
-    // Pinned as well: on Windows the parse can mint a fresh int, and
-    // `getindex_w_written` below can move either one.
-    let mut live_args = Vec::with_capacity(nargs);
-    for index in 0..nargs {
-        live_args.push(pyre_object::gc_roots::shadow_stack_get(args_base + index));
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[
+        w_self,
+        args_w as PyObjectRef,
+        w_errno,
+        w_winerror,
+        w_strerror,
+        w_filename,
+        w_filename2,
+    ]);
+    // `W_BaseException.descr_init` comes first; the lists built below replace
+    // `args_w`.
+    unsafe {
+        interp_exceptions::w_exception_set_args(
+            roots.get(base),
+            roots.get(base + 1) as *mut pyre_object::FixedObjectArray,
+        );
     }
-    let errno_slot = os_error_parsed_errno(&live_args)?.map(|w_errno| {
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_errno);
-        slot
-    });
-    let errno = || errno_slot.map(pyre_object::gc_roots::shadow_stack_get);
+    if roots.get(base + 2).is_null() {
+        return Ok(());
+    }
+    unsafe {
+        interp_exceptions::w_exception_set_errno(roots.get(base), roots.get(base + 2));
+        interp_exceptions::w_exception_set_strerror(roots.get(base), roots.get(base + 4));
+        #[cfg(windows)]
+        if !roots.get(base + 3).is_null() {
+            interp_exceptions::w_exception_set_winerror(roots.get(base), roots.get(base + 3));
+        }
+    }
     let mut trimmed = false;
-    if let Some(w_errno) = errno() {
-        // The parse also decides the errno the args tuple carries, so
-        // `e.args[0]` and `e.errno` agree even where a Windows error code in
-        // the fourth argument replaced the one that was passed.
-        unsafe {
-            interp_exceptions::w_exception_set_errno(exc(), w_errno);
-            interp_exceptions::w_exception_set_strerror(exc(), arg(1));
-            #[cfg(windows)]
-            if let Some(w_winerror) = arg_opt(3) {
-                interp_exceptions::w_exception_set_winerror(exc(), w_winerror);
+    let w_filename = roots.get(base + 5);
+    if !w_filename.is_null() && !unsafe { pyre_object::is_none(w_filename) } {
+        // For an exact `BlockingIOError` a numeric third argument is
+        // `characters_written`, not a filename — it stays in `args_w`
+        // and the tuple is not trimmed.
+        //
+        // [3.14-spec] `W_OSError._init_error` tries `space.int_w` and
+        // falls back to the filename when it raises, so `3.0` or an
+        // `__int__`-only object becomes the filename; `exceptions.c
+        // oserror_init` at v3.14.6 picks the branch on `PyNumber_Check`
+        // and then converts with `PyNumber_AsSsize_t(filename,
+        // PyExc_ValueError)`, so such a value raises out of the
+        // constructor. Evidence is the C source at the tag. The fallback
+        // is consistent upstream only because `_init_error` never trims
+        // `args_w` on that branch.
+        let is_written_arg = exc_is_blocking_io_error(roots.get(base))
+            && unsafe { crate::baseobjspace::number_check(w_filename) };
+        if is_written_arg {
+            let value = unsafe { crate::baseobjspace::getindex_w_written(roots.get(base + 5)) }?;
+            unsafe {
+                interp_exceptions::w_exception_set_written(roots.get(base), value);
             }
-            // idx 2 = filename, idx 3 = winerror (unread off Windows),
-            // idx 4 = filename2.
-            let w_filename = arg_opt(2).filter(|&f| !pyre_object::is_none(f));
-            // For an exact `BlockingIOError` a numeric third argument is
-            // `characters_written`, not a filename — it stays in `args_w`
-            // and the tuple is not trimmed.
-            //
-            // [3.14-spec] `W_OSError._init_error` tries `space.int_w` and
-            // falls back to the filename when it raises, so `3.0` or an
-            // `__int__`-only object becomes the filename; `exceptions.c
-            // oserror_init` at v3.14.6 picks the branch on `PyNumber_Check`
-            // and then converts with `PyNumber_AsSsize_t(filename,
-            // PyExc_ValueError)`, so such a value raises out of the
-            // constructor. Evidence is the C source at the tag. The fallback
-            // is consistent upstream only because `_init_error` never trims
-            // `args_w` on that branch.
-            let is_written_arg = exc_is_blocking_io_error(exc())
-                && w_filename.is_some_and(|f| crate::baseobjspace::number_check(f));
-            if is_written_arg {
-                let value = crate::baseobjspace::getindex_w_written(
-                    w_filename.expect("is_written_arg implies a third argument"),
-                )?;
-                interp_exceptions::w_exception_set_written(exc(), value);
-            } else if let Some(fname) = w_filename {
-                interp_exceptions::w_exception_set_filename(exc(), fname);
-                if let Some(f2) = arg_opt(4).filter(|&f| !pyre_object::is_none(f)) {
-                    interp_exceptions::w_exception_set_filename2(exc(), f2);
+        } else {
+            unsafe {
+                interp_exceptions::w_exception_set_filename(roots.get(base), roots.get(base + 5));
+            }
+            let w_filename2 = roots.get(base + 6);
+            if !w_filename2.is_null() && !unsafe { pyre_object::is_none(w_filename2) } {
+                unsafe {
+                    interp_exceptions::w_exception_set_filename2(roots.get(base), w_filename2);
                 }
-                // `_init_error`: filename is removed from the args tuple.
-                trimmed = true;
             }
+            trimmed = true;
         }
     }
-    // Assembled from the root stack, after the last `__index__`: the caller's
-    // slice is a pre-move view of the operands by then.
-    // A `for` rather than `Iterator::once` / `Range::map`: Charon emits
-    // `core::iter::sources::once::once`, which is not in CallRegistry
-    // (`cutover.rs`).
-    let args_w: Vec<PyObjectRef> = match (errno(), trimmed) {
-        (Some(w_errno), true) => vec![w_errno, arg(1)],
-        (Some(w_errno), false) => {
-            let mut items = Vec::with_capacity(nargs.max(1));
-            items.push(w_errno);
-            for index in 1..nargs {
-                items.push(arg(index));
-            }
-            items
+    let args_list = if trimmed {
+        interp_exceptions::w_exception_args_new2(roots.get(base + 2), roots.get(base + 4))
+    } else {
+        let args_w = roots.get(base + 1) as *mut pyre_object::FixedObjectArray;
+        let w_errno = roots.get(base + 2);
+        let first = unsafe { (*args_w).as_slice()[0] };
+        if std::ptr::eq(w_errno, first) {
+            return Ok(());
         }
-        (None, _) => {
-            let mut items = Vec::with_capacity(nargs);
-            for index in 0..nargs {
-                items.push(arg(index));
-            }
-            items
-        }
+        os_error_args_with_errno(w_errno, args_w)
     };
-    let args_list = interp_exceptions::w_exception_args_new(&args_w);
-    unsafe { interp_exceptions::w_exception_set_args(exc(), args_list) };
+    if args_list.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    let args_slot = roots.pin_roots(&[args_list as PyObjectRef]);
+    unsafe {
+        interp_exceptions::w_exception_set_args(
+            roots.get(base),
+            roots.get(args_slot) as *mut pyre_object::FixedObjectArray,
+        );
+    }
     Ok(())
+}
+
+/// Rebuild `args_w` with a derived errno as item 0. Used when a Windows
+/// error code replaced the first argument and the tuple is not trimmed.
+fn os_error_args_with_errno(
+    w_errno: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> *mut pyre_object::FixedObjectArray {
+    let roots = pyre_object::gc_roots::push_roots();
+    let errno_slot = roots.pin_roots(&[w_errno, args_w as PyObjectRef]);
+    let src = roots.get(errno_slot + 1) as *mut pyre_object::FixedObjectArray;
+    let arr = crate::argument::copy_args_list(unsafe { (*src).as_slice() });
+    if arr.is_null() {
+        return arr;
+    }
+    unsafe { (*arr).set_ref(0, roots.get(errno_slot)) };
+    arr
 }
 
 /// `ESHUTDOWN` is a POSIX errno absent from the MSVC runtime's own `errno.h`,
@@ -9596,23 +9616,36 @@ pub fn io_error_posix_errno(e: &std::io::Error, default: i32) -> i32 {
     e.raw_os_error().unwrap_or(default)
 }
 
-/// `_parse_init_args` yields an errno only for a 2..=5 argument call whose
-/// first argument is an int; map that errno to its OSError subclass name. A
-/// Windows error code in the fourth argument has already replaced that errno
-/// (`os_error_parsed_errno`), so `OSError(22, 'm', 'f', 5)` lands on the
-/// subclass its *derived* `EACCES` names rather than the one it was passed.
-fn os_error_errno_subclass_for(
-    args: &[PyObjectRef],
-) -> Result<Option<&'static str>, crate::PyError> {
-    let Some(w_errno) = os_error_parsed_errno(args)? else {
-        return Ok(None);
-    };
-    if !unsafe { pyre_object::is_int(w_errno) } {
-        return Ok(None);
+/// `interp_exceptions.py W_OSError.descr_new` `ERRNO_MAP` retarget: only
+/// the exact `OSError` type remaps a recognised integer errno onto the
+/// matching subclass. A Windows error code in the fourth argument has
+/// already replaced that errno, so `OSError(22, 'm', 'f', 5)` lands on the
+/// subclass its derived `EACCES` names rather than the one it was passed.
+fn os_error_remap_exact(
+    w_subtype: PyObjectRef,
+    w_errno: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if w_errno.is_null() {
+        return Ok(w_subtype);
     }
-    Ok(os_error_errno_subclass(unsafe {
-        pyre_object::w_int_get_value(w_errno)
-    }))
+    // `space.is_w(w_subtype, space.gettypeobject(W_OSError.typedef))`.
+    // `lookup_exc_class_for_kind` is `@jit.elidable` on the process-global
+    // class table (`exc_instance_is_user_layout`); `lookup_exc_class` is
+    // `dont_look_inside`.
+    let w_os = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+        pyre_object::interp_exceptions::ExcKind::OSError,
+    );
+    if w_os.is_null() || !std::ptr::eq(w_subtype, w_os) {
+        return Ok(w_subtype);
+    }
+    if !unsafe { pyre_object::is_int(w_errno) } {
+        return Ok(w_subtype);
+    }
+    let errno = unsafe { pyre_object::w_int_get_value(w_errno) };
+    match os_error_errno_subclass(errno) {
+        Some(name) => Ok(lookup_exc_class(name).unwrap_or(w_subtype)),
+        None => Ok(w_subtype),
+    }
 }
 
 /// `W_OSError._use_init` (`interp_exceptions.py`): the slots are
@@ -9624,9 +9657,10 @@ fn os_error_errno_subclass_for(
 /// (`descr_init` early-return at line 618-620).
 ///
 /// The base `__init__` / `__new__` are read from the registered runtime
-/// `OSError` class object (`lookup_exc_class`), not the static layout
-/// `PyType`, which carries no namespace dict; comparing them by identity
-/// against the instance type's MRO-resolved entries detects an override.
+/// `OSError` class object (`lookup_exc_class_for_kind`), not the static
+/// layout `PyType`, which carries no namespace dict; comparing them by
+/// identity against the instance type's MRO-resolved entries detects an
+/// override.
 fn os_error_use_init(w_self: PyObjectRef) -> bool {
     let Some(w_type) = crate::typedef::r#type(w_self) else {
         return false;
@@ -9637,9 +9671,12 @@ fn os_error_use_init(w_self: PyObjectRef) -> bool {
 /// `_use_init` keyed on the type object directly (the `__new__` half has the
 /// subtype, not yet an instance).
 fn os_error_type_use_init(w_type: PyObjectRef) -> bool {
-    let Some(w_os_error) = lookup_exc_class("OSError") else {
+    let w_os_error = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+        pyre_object::interp_exceptions::ExcKind::OSError,
+    );
+    if w_os_error.is_null() {
         return false;
-    };
+    }
     // The exact OSError type is never `_use_init` (line 542-543).
     if std::ptr::eq(w_type, w_os_error) {
         return false;
@@ -9675,6 +9712,7 @@ fn os_error_type_use_init(w_type: PyObjectRef) -> bool {
 
 /// `_PyArg_NoKeywords(type_name, kwds)` message — `OSError` and its family
 /// take only positional arguments.
+#[cold]
 fn os_error_no_keywords_error(w_type: Option<PyObjectRef>) -> crate::PyError {
     let type_name = match w_type {
         Some(t) => unsafe { pyre_object::w_type_get_name(t) }.to_string(),
@@ -9683,30 +9721,36 @@ fn os_error_no_keywords_error(w_type: Option<PyObjectRef>) -> crate::PyError {
     crate::PyError::type_error(format!("{type_name}() takes no keyword arguments"))
 }
 
-/// `interp_exceptions.py W_OSError._parse_init_args` as the
-/// `descr_init` half: re-stamp the errno/strerror/filename slots and the
-/// trimmed `args_w` onto an already-allocated `self`.  Installed as
-/// `OSError.__init__` so the inherited `W_BaseException.descr_init` (which
-/// would overwrite `args_w` with the full, untrimmed argument list) does
-/// not run for the OSError family.  `args[0]` is `self`.
-fn exc_os_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let w_self = *args.first().ok_or_else(|| {
-        crate::PyError::type_error("__init__() missing 1 required positional argument: 'self'")
-    })?;
-    // `descr_init` early-return (line 618-620): when the type does not
-    // override `OSError.__init__`, every slot is already filled by `__new__`
-    // (`os_error_fill_slots`), so re-stamping here would corrupt the args/errno
-    // that construction already set.
+/// `interp_exceptions.py W_OSError.descr_init`. No-op unless `_use_init`:
+/// when the type does not override `OSError.__init__`, every slot is already
+/// filled by `__new__`. Installed as `OSError.__init__` so the inherited
+/// `W_BaseException.descr_init` (which would overwrite `args_w` with the
+/// full, untrimmed argument list) does not run for the OSError family.
+fn exc_os_error_descr_init(
+    w_self: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<PyObjectRef, crate::PyError> {
     if !os_error_use_init(w_self) {
         return Ok(pyre_object::w_none());
     }
-    // `W_OSError.descr_init`: `args_w, kwds_w = __args__.unpack()` then
-    // reject a non-empty `kwds_w`. The wrap is positional, so `kwds_w` is
-    // empty and `args_w` is the rest of the incoming list; keyword calls
-    // enter `exc_os_error_init_args`. `os_error_fill_slots` roots both.
-    os_error_fill_slots(w_self, &args[1..])?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let self_slot = roots.pin_roots(&[w_self, args_w as PyObjectRef]);
+    let parsed =
+        os_error_parse_init_args(roots.get(self_slot + 1) as *mut pyre_object::FixedObjectArray)?;
+    let parsed_base = roots.pin_roots(&[parsed.0, parsed.1, parsed.2, parsed.3, parsed.4]);
+    os_error_init_error(
+        roots.get(self_slot),
+        roots.get(self_slot + 1) as *mut pyre_object::FixedObjectArray,
+        roots.get(parsed_base),
+        roots.get(parsed_base + 1),
+        roots.get(parsed_base + 2),
+        roots.get(parsed_base + 3),
+        roots.get(parsed_base + 4),
+    )?;
     Ok(pyre_object::w_none())
 }
+
+exc_descr_init_wrapper!(__majit_wrap_exc_os_error_init, exc_os_error_descr_init);
 
 pub fn exc_os_error_init_args(
     w_self: PyObjectRef,
@@ -9720,8 +9764,7 @@ pub fn exc_os_error_init_args(
             crate::typedef::r#type(w_self).map(|p| p.as_ptr()),
         ));
     }
-    os_error_fill_slots(w_self, args.args_slice())?;
-    Ok(pyre_object::w_none())
+    exc_os_error_descr_init(w_self, args.arguments_w)
 }
 
 /// `BaseException___reduce___impl` returns `(cls, args, dict)` whenever
@@ -10406,190 +10449,142 @@ fn exc_attribute_error_init_from(
     Ok(pyre_object::w_none())
 }
 
-fn exc_os_error(
-    cls: Option<PyObjectRef>,
-    stamp: Option<PyObjectRef>,
-    args: &[PyObjectRef],
+/// `interp_exceptions.py W_OSError.descr_new`. `_use_init` first; parse if
+/// not; remap a recognised errno when the subtype is exact `OSError`;
+/// `allocate_instance` through `w_exception_setup_empty`; fill unless
+/// `_use_init` on the (possibly remapped) subtype. `kind` is a constant at
+/// each gateway so `w_exception_setup_empty` records one malloc arm.
+fn os_error_descr_new_kind(
+    kind: pyre_object::interp_exceptions::ExcKind,
+    w_subtype: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
 ) -> Result<PyObjectRef, crate::PyError> {
-    Ok(os_error_build(
-        pyre_object::interp_exceptions::ExcKind::OSError,
-        cls,
-        stamp,
-        args,
-    ))
-}
-
-fn exc_file_not_found_error(
-    cls: Option<PyObjectRef>,
-    stamp: Option<PyObjectRef>,
-    args: &[PyObjectRef],
-) -> Result<PyObjectRef, crate::PyError> {
-    Ok(os_error_build(
-        pyre_object::interp_exceptions::ExcKind::FileNotFoundError,
-        cls,
-        stamp,
-        args,
-    ))
-}
-
-/// `interp_exceptions.py W_OSError.descr_new` — the `__new__` shared
-/// by `OSError` and every errno subclass.  For the exact `OSError` type it
-/// rejects keyword arguments (line 591-593) and remaps a recognised errno to
-/// the matching subclass (line 596-608), so `OSError(ENOENT, ...)`
-/// constructs a `FileNotFoundError`.  The remap runs before `allocate_instance`
-/// (`descr_new` retargets `w_subtype`, then `_new`).  `ctor` builds the object
-/// with the called type's `ExcKind` (`OSError` for the base type and every
-/// errno subclass, `FileNotFoundError` for that dedicated kind).
-fn os_error_family_new(
-    args: &[PyObjectRef],
-    ctor: impl Fn(
-        Option<PyObjectRef>,
-        Option<PyObjectRef>,
-        &[PyObjectRef],
-    ) -> Result<PyObjectRef, crate::PyError>,
-) -> Result<PyObjectRef, crate::PyError> {
-    os_error_family_construct(args, false, ctor)
-}
-
-fn os_error_family_new_args(
-    w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
-    ctor: impl Fn(
-        Option<PyObjectRef>,
-        Option<PyObjectRef>,
-        &[PyObjectRef],
-    ) -> Result<PyObjectRef, crate::PyError>,
-) -> Result<PyObjectRef, crate::PyError> {
-    // `unpack` answers `self.arguments_w`, and `W_OSError.descr_new` only
-    // tests `kwds_w` for emptiness. The callee roots the flat slice before
-    // its first safepoint.
-    crate::passthrough1_call!(w_type, args, |flat| os_error_family_construct(
-        flat,
-        arguments_has_keywords(args),
-        ctor
-    ))
-}
-
-fn os_error_family_construct(
-    args: &[PyObjectRef],
-    has_keywords: bool,
-    ctor: impl Fn(
-        Option<PyObjectRef>,
-        Option<PyObjectRef>,
-        &[PyObjectRef],
-    ) -> Result<PyObjectRef, crate::PyError>,
-) -> Result<PyObjectRef, crate::PyError> {
-    // `W_OSError.descr_new` keeps `w_subtype` live across
-    // `__args__.unpack()`. Pin the flat slice before that call.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let n = args.len();
-    let base = pyre_object::gc_roots::pin_roots(args);
-    let cls = if n == 0 {
-        None
+    let roots = pyre_object::gc_roots::push_roots();
+    let sub_slot = roots.pin_roots(&[w_subtype, args_w as PyObjectRef]);
+    let args_slot = sub_slot + 1;
+    let w_subtype = roots.get(sub_slot);
+    let use_init = !w_subtype.is_null() && os_error_type_use_init(w_subtype);
+    let parsed = if !use_init {
+        os_error_parse_init_args(roots.get(args_slot) as *mut pyre_object::FixedObjectArray)?
     } else {
-        Some(pyre_object::gc_roots::shadow_stack_get(base))
+        (
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+        )
     };
-    let is_exact_os_error = matches!(
-        (cls, lookup_exc_class("OSError")),
-        (Some(c), Some(w_os)) if std::ptr::eq(c, w_os)
+    let parsed_base = roots.pin_roots(&[parsed.0, parsed.1, parsed.2, parsed.3, parsed.4]);
+    let mut w_target = os_error_remap_exact(roots.get(sub_slot), roots.get(parsed_base))?;
+    if w_target.is_null() {
+        w_target = pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind);
+    }
+    let target_slot = roots.pin_roots(&[w_target]);
+    let layout = pyre_object::interp_exceptions::exception_layout_kind_for_class(
+        kind,
+        roots.get(target_slot),
     );
-    let cls = if n == 0 {
-        None
-    } else {
-        Some(pyre_object::gc_roots::shadow_stack_get(base))
-    };
-    let use_init = matches!(cls, Some(c) if os_error_type_use_init(c));
-    // `W_OSError.descr_new`: `args_w, kwds_w = __args__.unpack()`, then
-    // reject keywords only when `_use_init` is false (exact OSError and
-    // builtin subclasses). A user subclass overriding `__init__` while
-    // keeping the inherited `__new__` defers both to `__init__`.
-    let positional: Vec<PyObjectRef> = if n <= 1 {
-        Vec::new()
-    } else {
-        (1..n)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
-            .collect()
-    };
-    let cls = if n == 0 {
-        None
-    } else {
-        Some(pyre_object::gc_roots::shadow_stack_get(base))
-    };
-    if !use_init && has_keywords {
-        return Err(os_error_no_keywords_error(cls));
+    let exc =
+        pyre_object::interp_exceptions::w_exception_setup_empty(layout, roots.get(target_slot));
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
-    // When `_use_init`, `__new__` allocates without parsing the args — the
-    // errno/strerror/filename slots and `args_w` stay unset for `__init__` to
-    // fill.  Otherwise `__new__` parses them itself.
-    // `ctor` is `allocate_instance` plus `exc.args_w = args_w` (`descr_new`);
-    // both readers below consult the arguments again afterwards.  A minor
-    // rewrites shadow slots rather than that Vec, so the operands are taken
-    // off the root stack once the Python is done.
-    // `exc` joins them because `os_error_fill_slots` runs `int_w`, which is
-    // Python of its own.
-    let positional_len = positional.len();
-    let positional_base = pyre_object::gc_roots::pin_roots(&positional);
-    let cls = if n == 0 {
-        None
-    } else {
-        Some(pyre_object::gc_roots::shadow_stack_get(base))
-    };
-    // Full positional list, including when `_use_init` leaves `__new__`'s
-    // own args empty: `ERRNO_MAP` still sees the original arguments.
-    let positional: Vec<PyObjectRef> = (0..positional_len)
-        .map(|index| pyre_object::gc_roots::shadow_stack_get(positional_base + index))
-        .collect();
-    // Only the exact OSError type remaps the errno to a subclass. Resolve it
-    // before allocation so the user layout is chosen from that class.
-    let w_target = if is_exact_os_error {
-        os_error_errno_subclass_for(&positional)?
-            .and_then(lookup_exc_class)
-            .or(cls)
-    } else {
-        cls
-    };
-    let mut live_positional = Vec::new();
-    if !use_init {
-        live_positional.clone_from(&positional);
+    let exc_slot = roots.pin_roots(&[exc]);
+    if !roots.get(target_slot).is_null() && os_error_type_use_init(roots.get(target_slot)) {
+        return Ok(roots.get(exc_slot));
     }
-    let exc = ctor(cls, w_target, &live_positional)?;
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(exc);
-    let exc = || pyre_object::gc_roots::shadow_stack_get(exc_slot);
-    // The constructor collected. Re-read the arguments before filling slots.
-    let positional: Vec<PyObjectRef> = (0..positional.len())
-        .map(|index| pyre_object::gc_roots::shadow_stack_get(positional_base + index))
-        .collect();
-    // `os_error_fill_slots` reads the resolved class (`BlockingIOError`'s
-    // numeric-filename special-case) off `w_class`, which allocation stamped.
-    if !use_init {
-        os_error_fill_slots(exc(), &positional)?;
-    }
-    Ok(exc())
+    os_error_init_error(
+        roots.get(exc_slot),
+        roots.get(args_slot) as *mut pyre_object::FixedObjectArray,
+        roots.get(parsed_base),
+        roots.get(parsed_base + 1),
+        roots.get(parsed_base + 2),
+        roots.get(parsed_base + 3),
+        roots.get(parsed_base + 4),
+    )?;
+    Ok(roots.get(exc_slot))
 }
 
-pub fn exc_os_error_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    os_error_family_new(args, exc_os_error)
+fn exc_os_error_descr_new(
+    w_subtype: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<PyObjectRef, crate::PyError> {
+    os_error_descr_new_kind(
+        pyre_object::interp_exceptions::ExcKind::OSError,
+        w_subtype,
+        args_w,
+    )
 }
 
-pub fn exc_os_error_new_args(
+fn exc_file_not_found_error_descr_new(
+    w_subtype: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<PyObjectRef, crate::PyError> {
+    os_error_descr_new_kind(
+        pyre_object::interp_exceptions::ExcKind::FileNotFoundError,
+        w_subtype,
+        args_w,
+    )
+}
+
+/// Positional wrap of `W_OSError.descr_new`. Keywords are refused on the
+/// `*_args` companion unless `_use_init`.
+pub fn __majit_wrap_exc_os_error_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if args.is_empty() {
+        return exc_os_error_descr_new(
+            pyre_object::PY_NULL,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+        );
+    }
+    split_first_and_args_w!(args => w_subtype, args_w);
+    exc_os_error_descr_new(w_subtype, args_w)
+}
+crate::builtin_wrapper_descriptor!(
+    __majit_wrap_exc_os_error_new_target,
+    __majit_wrap_exc_os_error_new
+);
+
+pub fn __majit_wrap_exc_os_error_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    os_error_family_new_args(w_type, args, exc_os_error)
+    let use_init = !w_type.is_null() && os_error_type_use_init(w_type);
+    if !use_init && arguments_has_keywords(args) {
+        return Err(os_error_no_keywords_error(Some(w_type)));
+    }
+    exc_os_error_descr_new(w_type, args.arguments_w)
 }
 
-pub(crate) fn exc_file_not_found_error_new(
+pub use __majit_wrap_exc_os_error_new as exc_os_error_new;
+pub use __majit_wrap_exc_os_error_new_args as exc_os_error_new_args;
+
+pub fn __majit_wrap_exc_file_not_found_error_new(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, crate::PyError> {
-    os_error_family_new(args, exc_file_not_found_error)
+    if args.is_empty() {
+        return exc_file_not_found_error_descr_new(
+            pyre_object::PY_NULL,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+        );
+    }
+    split_first_and_args_w!(args => w_subtype, args_w);
+    exc_file_not_found_error_descr_new(w_subtype, args_w)
 }
+crate::builtin_wrapper_descriptor!(
+    __majit_wrap_exc_file_not_found_error_new_target,
+    __majit_wrap_exc_file_not_found_error_new
+);
 
-pub fn exc_file_not_found_error_new_args(
+pub fn __majit_wrap_exc_file_not_found_error_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    os_error_family_new_args(w_type, args, exc_file_not_found_error)
+    let use_init = !w_type.is_null() && os_error_type_use_init(w_type);
+    if !use_init && arguments_has_keywords(args) {
+        return Err(os_error_no_keywords_error(Some(w_type)));
+    }
+    exc_file_not_found_error_descr_new(w_type, args.arguments_w)
 }
 
 /// Shared `__new__` allocation for Unicode*Error: layout follows `cls`,
@@ -11595,8 +11590,8 @@ fn exc_new_passthrough_args(
     one!(__majit_wrap_exc_unicode_encode_error_descr_new);
     one!(__majit_wrap_exc_unicode_decode_error_descr_new);
     one!(__majit_wrap_exc_unicode_translate_error_descr_new);
-    one!(exc_os_error_new);
-    one!(exc_file_not_found_error_new);
+    one!(__majit_wrap_exc_os_error_new);
+    one!(__majit_wrap_exc_file_not_found_error_new);
     None
 }
 
@@ -24455,14 +24450,11 @@ pub fn sort_list_in_place(
         }
     }
     unsafe {
-        // Hold the detached values in shadow-stack slots, not a bare Rust Vec,
-        // while key and comparison calls can collect.  The receiver is empty
-        // for the whole operation, so user code cannot alter this sorting
-        // slice through the visible list.
-        //
-        // `descr_sort` snapshots via `getitems()` and holds that snapshot in
-        // `sorter.list`.  Pin each getitem result before the next box, then
-        // TimSort only moves integer indices.
+        // `descr_sort` hands `self.getitems()` to the sorter and empties the
+        // receiver, so user code cannot alter this sorting slice through the
+        // visible list. `sorter.list` is one GC array under one root: a
+        // minor collection scans it once, and not again until an item is
+        // stored into it. TimSort only moves integer indices.
         let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
         // [3.15-spec] `list_sort_impl` restores `saved_ob_item`/`saved_allocated`
         // so `__sizeof__` after sort equals before. Read the 3.15 allocation
@@ -24472,27 +24464,15 @@ pub fn sort_list_in_place(
         // `self.__init__(space, [])`. Capture before clear; the green
         // `strategy_type` is `type(strategy)`.
         let strategy = pyre_object::listobject::w_list_strategy(list);
-        // Snapshot through getitem + pin, not a bare Vec: integer/float/range
-        // strategies box each element (`getitems_copy`), and a Rust Vec of
-        // those boxes is invisible to the collector.  `listsort.py` TimSort
-        // plus `descr_sort`'s `sorter.list` are GC objects; the shadow stack
-        // is the equivalent registered area, re-read after every `lt`.
         let saved_len = pyre_object::listobject::w_list_len(list);
-        let item_base = pyre_object::gc_roots::shadow_stack_len();
-        for i in 0..saved_len {
-            let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
-            let item = pyre_object::listobject::w_list_getitem(list, i as i64)
-                .unwrap_or(pyre_object::PY_NULL);
-            let _ = pyre_object::gc_roots::pin_root(item);
-        }
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        // `self.__init__(space, [])` leaves EmptyListStrategy.
+        // `W_ListObject.clear` keeps a non-Empty strategy ([3.15-spec]).
+        let items = pyre_object::listobject::w_list_detach_items(list);
+        if items.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
-        // `descr_sort`: `self.__init__(space, [])` → EmptyListStrategy.
-        // `W_ListObject.clear` keeps a non-Empty strategy ([3.15-spec]), so
-        // the detach is `__init__` via `w_list_init_items`, not `w_list_clear`.
-        pyre_object::listobject::w_list_init_items(list, Vec::new());
+        let items_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(items as PyObjectRef);
 
         let key_obj = pyre_object::gc_roots::shadow_stack_get(key_slot);
         let key_fn = if key_obj.is_null() {
@@ -24500,7 +24480,7 @@ pub fn sort_list_in_place(
         } else {
             Some(key_obj)
         };
-        let (order, sorted) = sort_rooted_items(item_base, saved_len, key_fn, reverse, strategy);
+        let (order, sorted) = sort_rooted_items(items_slot, saved_len, key_fn, reverse, strategy);
         let sort_error_slot = match sorted {
             Ok(()) => None,
             Err(mut error) => Some(error.pin(&_roots)),
@@ -24515,9 +24495,10 @@ pub fn sort_list_in_place(
         // discarding whatever the user stored into the receiver meanwhile.
         let restored = order
             .into_iter()
-            .map(|index| pyre_object::gc_roots::shadow_stack_get(item_base + index))
+            .map(|index| sorter_item(items_slot, index))
             .collect();
         pyre_object::listobject::w_list_init_items(list, restored);
+        sorter_release_items(items_slot);
         let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
         let live = pyre_object::listobject::w_list_len(list);
         let saved = saved_allocated.max(0) as usize;
@@ -25003,16 +24984,42 @@ pub fn sortkey_portal(
     Ok(())
 }
 
-/// Sort rooted item slots and return the resulting permutation.  All object
-/// references that survive a Python call live in the shadow stack; the sort
-/// itself only moves integer indices.
+/// `sorter.list[index]`, where `items_slot` is the shadow-stack slot of the
+/// items block.
+#[inline]
+unsafe fn sorter_item(items_slot: usize, index: usize) -> PyObjectRef {
+    pyre_object::object_array::items_block_get_ref(
+        pyre_object::gc_roots::shadow_stack_get(items_slot)
+            as *mut pyre_object::object_array::ItemsBlock,
+        index,
+    )
+}
+
+/// Drop the sorter's reference to the items block rooted at `items_slot`. The
+/// collector reclaims a block of its own; a host block is freed here.
+unsafe fn sorter_release_items(items_slot: usize) {
+    let block = pyre_object::gc_roots::shadow_stack_get(items_slot);
+    // The query can wait behind a collection: the slot keeps the block until
+    // the answer is known.
+    if pyre_object::gc_hook::try_gc_owns_object(block as pyre_object::gc_hook::GCREF) {
+        return;
+    }
+    pyre_object::gc_roots::shadow_stack_set(items_slot, pyre_object::PY_NULL);
+    pyre_object::object_array::dealloc_list_items_block(
+        block as *mut pyre_object::object_array::ItemsBlock,
+    );
+}
+
+/// Sort the first `item_len` items of the block rooted at `items_slot` and
+/// return the resulting permutation.  The block stays in place across every
+/// Python call; the sort itself only moves integer indices.
 ///
 /// The permutation comes back even when a key call or a comparison raises,
 /// because `descr_sort` puts `sorter.list` back from a `finally` — an
 /// interrupted sort leaves the list holding its elements in whatever order the
 /// merge had reached, not the order it started in.
-pub(crate) fn sort_rooted_items(
-    item_base: usize,
+fn sort_rooted_items(
+    items_slot: usize,
     item_len: usize,
     key_fn: Option<PyObjectRef>,
     reverse: bool,
@@ -25020,13 +25027,11 @@ pub(crate) fn sort_rooted_items(
 ) -> (Vec<usize>, Result<(), crate::PyError>) {
     let mut order: Vec<usize> = (0..item_len).collect();
     let _key_roots = pyre_object::gc_roots::push_roots();
-    let key_base = pyre_object::gc_roots::shadow_stack_len();
-    let key_fn_slot = key_fn.map(|key| {
+    let keyed = key_fn.is_some();
+    let mut sorter_slot = items_slot;
+    if let Some(key) = key_fn {
+        let key_fn_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(key);
-        key_base
-    });
-    let mut key_base = key_base + usize::from(key_fn_slot.is_some());
-    if let Some(key_fn_slot) = key_fn_slot {
         // listobject.py `_compute_keys_for_sorting` before the reverse flip.
         // Raising key leaves the input order. `sorter.list` holds
         // `KeyContainer` after the portal returns.
@@ -25040,7 +25045,7 @@ pub(crate) fn sort_rooted_items(
             unsafe {
                 pyre_object::listobject::w_list_append(
                     pyre_object::gc_roots::shadow_stack_get(list_w_slot),
-                    pyre_object::gc_roots::shadow_stack_get(item_base + index),
+                    sorter_item(items_slot, index),
                 );
             }
         }
@@ -25051,17 +25056,16 @@ pub(crate) fn sort_rooted_items(
         ) {
             return (order, Err(err));
         }
-        key_base = pyre_object::gc_roots::shadow_stack_len();
-        for index in 0..item_len {
-            let w_keyitem = unsafe {
-                pyre_object::listobject::w_list_getitem(
-                    pyre_object::gc_roots::shadow_stack_get(list_w_slot),
-                    index as i64,
-                )
-            }
-            .unwrap_or(pyre_object::PY_NULL);
-            let _ = pyre_object::gc_roots::pin_root(w_keyitem);
+        let containers = unsafe {
+            pyre_object::listobject::w_list_detach_items(pyre_object::gc_roots::shadow_stack_get(
+                list_w_slot,
+            ))
+        };
+        if containers.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return (order, Err(crate::runtime_ops::fetch_memory_error()));
         }
+        sorter_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(containers as PyObjectRef);
     }
 
     // `descr_sort` reverses before and after a stable ascending sort for
@@ -25071,12 +25075,7 @@ pub(crate) fn sort_rooted_items(
     if reverse {
         order.reverse();
     }
-    let base = if key_fn_slot.is_some() {
-        key_base
-    } else {
-        item_base
-    };
-    let mut compare = sort_compare_for(base, item_len, key_fn_slot.is_some());
+    let mut compare = sort_compare_for(sorter_slot, item_len, keyed);
     let result = crate::listsort::sort_with(&mut order, &mut compare);
     // Second half of the reverse/ascending-sort/reverse pair `descr_sort` uses
     // for `reverse=True`, which runs on the raising
@@ -25089,28 +25088,35 @@ pub(crate) fn sort_rooted_items(
     }
     // listobject.py descr_sort finally: `sorter.list[i] = w_obj.w_item` when
     // `isinstance(w_obj, KeyContainer)`. Write unwrapped items into the
-    // snapshot in permutation order so the caller restores from `item_base`.
-    // The containers are read from `key_base`, so no write is read back.
-    if key_fn_slot.is_some() {
+    // snapshot in permutation order so the caller restores from
+    // `items_slot`. The containers are in a block of their own, so no write
+    // is read back.
+    if keyed {
         for (i, &idx) in order.iter().enumerate() {
-            let obj = pyre_object::gc_roots::shadow_stack_get(key_base + idx);
-            let w_item = unsafe {
-                if pyre_object::listobject::is_key_container(obj) {
+            unsafe {
+                let obj = sorter_item(sorter_slot, idx);
+                let w_item = if pyre_object::listobject::is_key_container(obj) {
                     pyre_object::listobject::key_container_w_item(obj)
                 } else {
                     obj
-                }
-            };
-            pyre_object::gc_roots::shadow_stack_set(item_base + i, w_item);
+                };
+                pyre_object::object_array::items_block_set_ref(
+                    pyre_object::gc_roots::shadow_stack_get(items_slot)
+                        as *mut pyre_object::object_array::ItemsBlock,
+                    i,
+                    w_item,
+                );
+            }
         }
         order = (0..item_len).collect();
+        unsafe { sorter_release_items(sorter_slot) };
     }
     (order, result)
 }
 
 /// The comparison primitive `listsort.py`'s TimSort drives, holding the
-/// shadow-stack base of the values being compared (the keys under `key=`,
-/// otherwise the items themselves).
+/// shadow-stack slot of the block being sorted (the `KeyContainer`s under
+/// `key=`, otherwise the items themselves).
 ///
 /// `descr_sort` (`listobject.py`) resolves the sorter class from the
 /// list's storage strategy, so an integer-strategy list sorts through
@@ -25122,7 +25128,7 @@ enum SortCompare {
     Float(usize),
     Str(usize),
     Generic(usize),
-    /// listobject.py `CustomKeySort` — slots hold `KeyContainer`.
+    /// listobject.py `CustomKeySort` — the block holds `KeyContainer`s.
     CustomKey(usize),
 }
 
@@ -25141,13 +25147,12 @@ fn custom_key_sort_lt(left: PyObjectRef, right: PyObjectRef) -> Result<bool, cra
 
 impl crate::listsort::SortLt<usize> for SortCompare {
     fn lt(&mut self, a: usize, b: usize) -> Result<bool, crate::PyError> {
-        let (Self::Int(base)
-        | Self::Float(base)
-        | Self::Str(base)
-        | Self::Generic(base)
-        | Self::CustomKey(base)) = *self;
-        let left = pyre_object::gc_roots::shadow_stack_get(base + a);
-        let right = pyre_object::gc_roots::shadow_stack_get(base + b);
+        let (Self::Int(slot)
+        | Self::Float(slot)
+        | Self::Str(slot)
+        | Self::Generic(slot)
+        | Self::CustomKey(slot)) = *self;
+        let (left, right) = unsafe { (sorter_item(slot, a), sorter_item(slot, b)) };
         // Each arm is what `compare_slot` reaches for that exact pair, taken
         // directly: `int_lt`'s `int_value`, `float_lt`'s unwrapped `<`, and the
         // WTF-8 byte order the str arm compares on.
@@ -25205,13 +25210,13 @@ impl crate::listsort::SortLt<usize> for SortCompare {
 /// `is_plain_int1` is -- the exact-class test alone would let a bigint into a
 /// comparator that reads a machine word.  A `key=` sort is `CustomKeySort`,
 /// generic upstream as well.
-fn sort_compare_for(base: usize, len: usize, keyed: bool) -> SortCompare {
+fn sort_compare_for(slot: usize, len: usize, keyed: bool) -> SortCompare {
     if keyed {
-        return SortCompare::CustomKey(base);
+        return SortCompare::CustomKey(slot);
     }
     let (mut all_int, mut all_float, mut all_str) = (true, true, true);
     for index in 0..len {
-        let item = pyre_object::gc_roots::shadow_stack_get(base + index);
+        let item = unsafe { sorter_item(slot, index) };
         unsafe {
             // `bool` is admitted alongside `int` because it cannot be
             // subclassed, so it can never carry an overriding `__lt__`, and
@@ -25230,17 +25235,17 @@ fn sort_compare_for(base: usize, len: usize, keyed: bool) -> SortCompare {
             all_str &= pyre_object::is_exact_type(item, &pyre_object::STR_TYPE);
         }
         if !(all_int || all_float || all_str) {
-            return SortCompare::Generic(base);
+            return SortCompare::Generic(slot);
         }
     }
     if all_int {
-        SortCompare::Int(base)
+        SortCompare::Int(slot)
     } else if all_float {
-        SortCompare::Float(base)
+        SortCompare::Float(slot)
     } else if all_str {
-        SortCompare::Str(base)
+        SortCompare::Str(slot)
     } else {
-        SortCompare::Generic(base)
+        SortCompare::Generic(slot)
     }
 }
 

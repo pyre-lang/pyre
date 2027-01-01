@@ -10649,6 +10649,98 @@ fn dont_look_inside_return_token_stamps_precise_integer_width() {
     assert_eq!(token(int("I64")).as_deref(), Some("i64"));
 }
 
+/// A tuple of `*mut` pointers to a declared-GC `{usize, [ptr; 0]}`
+/// wrapper keeps that wrapper's spelling (`lltype.py` `GcArray`).
+/// A tuple of object pointers stays `Tuple<ref,ref>` (`rtuple.py`).
+#[test]
+fn tuple_residual_return_token_spells_gcarray_wrapper_pair() {
+    let object_ptr = serde_json::json!({"RawPtr": [adt_node(0), "Mut"]});
+    let wrapper_ptr = serde_json::json!({"RawPtr": [adt_node(1), "Mut"]});
+    let object = type_decl_struct(
+        0,
+        &["fixture", "pyobject", "PyObject"],
+        vec![struct_field_json("ob_type", usize_ty())],
+    );
+    let wrapper = type_decl_struct(
+        1,
+        &["fixture", "object_array", "FixedObjectArray"],
+        vec![
+            struct_field_json("len", usize_ty()),
+            struct_field_json(
+                "_items",
+                serde_json::json!({"Array": [object_ptr.clone(), 0, null]}),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![object, wrapper],
+        vec![],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(0), gctype_impl_row(1)],
+    );
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw = std::collections::HashSet::<String>::new();
+    let spec = crate::ErrorCarrierSpec::default();
+    let pair = |elem: serde_json::Value| {
+        fixture_ty(serde_json::json!({
+            "Adt": {
+                "builtin": "Tuple",
+                "generics": {"types": [elem.clone(), elem]}
+            }
+        }))
+    };
+    let root = super::registered_gc_ptr_class_root_with(
+        &fixture_ty(wrapper_ptr.clone()),
+        &llbc,
+        no_tombstoned_leaves(),
+        &gc,
+        &raw,
+    )
+    .expect("declared-GC wrapper pointer has a class root");
+    assert_eq!(root, "object_array::FixedObjectArray");
+    let mut fields = crate::front::StructFieldRegistry::default();
+    fields.fields.insert(
+        root.clone(),
+        vec![
+            ("len".to_string(), "usize".to_string()),
+            (
+                "_items".to_string(),
+                "[*mut pyobject::PyObject; 0]".to_string(),
+            ),
+        ],
+    );
+    fields.note_declared_gc_name(&root);
+    let item =
+        crate::annotator::bookkeeper::gcarray_wrapper_residual_ptr_token(&root, Some(&fields))
+            .expect("wrapper element keeps its spelling");
+    let expected = format!("Tuple<{item},{item}>");
+    assert_eq!(
+        super::tuple_residual_return_token(
+            &pair(wrapper_ptr),
+            &llbc,
+            spec,
+            &gc,
+            &raw,
+            Some(&fields),
+        )
+        .as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        super::tuple_residual_return_token(
+            &pair(object_ptr),
+            &llbc,
+            spec,
+            &gc,
+            &raw,
+            Some(&fields),
+        )
+        .as_deref(),
+        Some("Tuple<ref,ref>")
+    );
+}
+
 /// FrameBox is the PyFrame instance. The stub projectors consult
 /// `erased_tyref_lowering` before classifying, so FUNC.RESULT is `ref`
 /// and the class root is `pyframe::PyFrame` — matching FrameAnchor.
@@ -42482,4 +42574,148 @@ fn interned_gc_instance_and_call_sig_raw_cannot_disagree() {
         );
         assert!(interned, "id={id} intern's as InstanceRepr");
     }
+}
+
+#[test]
+fn intern_suffix_keeps_cast_leaf_caches_duplicate_non_copy_structs() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [
+            {
+                "def_id": 0,
+                "item_meta": meta(&["a", "Dup"]),
+                "kind": {"Struct": [field(Some("x"), usize_ty.clone())]}
+            },
+            {
+                "def_id": 1,
+                "item_meta": meta(&["b", "Dup"]),
+                "kind": {"Struct": [field(Some("x"), usize_ty.clone())]}
+            },
+            {
+                "def_id": 2,
+                "item_meta": meta(&["a", "OnlyOne"]),
+                "kind": {"Struct": [field(Some("x"), usize_ty.clone())]}
+            },
+            {
+                "def_id": 3,
+                "item_meta": meta(&["a", "CopyDup"]),
+                "kind": {"Struct": [field(Some("x"), usize_ty.clone())]}
+            },
+            {
+                "def_id": 4,
+                "item_meta": meta(&["b", "CopyDup"]),
+                "kind": {"Struct": [field(Some("x"), usize_ty)]}
+            }
+        ]}),
+    );
+    let mut llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    llbc.type_decls_mut()
+        .find(|td| td.def_id == 4)
+        .unwrap()
+        .published_struct_copy = true;
+    assert!(super::intern_suffix_keeps_cast_leaf(&llbc, "Dup"));
+    assert!(super::intern_suffix_keeps_cast_leaf(&llbc, "Dup"));
+    assert!(!super::intern_suffix_keeps_cast_leaf(&llbc, "OnlyOne"));
+    assert!(!super::intern_suffix_keeps_cast_leaf(&llbc, "CopyDup"));
+}
+
+#[test]
+fn string_return_class_private_formal_external_callers() {
+    let (_str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let unit_ty = serde_json::json!({"Tuple": []});
+    let make_callee = || {
+        set_fun_public(
+            string_identity_fun(
+                2,
+                "callee",
+                1,
+                vec![string_ty.clone()],
+                string_ty.clone(),
+                vec![
+                    interior_local(0, None, &string_ty),
+                    interior_local(1, Some("s"), &string_ty),
+                ],
+                vec![
+                    interior_bb(
+                        vec![interior_assign(
+                            interior_place(0, &string_ty),
+                            serde_json::json!({"Use": [interior_copy(interior_place(1, &string_ty)), "No"]}),
+                        )],
+                        interior_return(),
+                    ),
+                    interior_bb(vec![], interior_unwind()),
+                ],
+            ),
+            false,
+        )
+    };
+    let make_ext_caller = |def_id: u64, name: &str, arg_ty: &serde_json::Value| {
+        string_identity_fun(
+            def_id,
+            name,
+            1,
+            vec![arg_ty.clone()],
+            unit_ty.clone(),
+            vec![
+                interior_local(0, None, &unit_ty),
+                interior_local(1, Some("arg"), arg_ty),
+                interior_local(2, None, &string_ty),
+            ],
+            vec![
+                interior_bb(
+                    vec![],
+                    interior_call_with_types(
+                        2,
+                        vec![interior_copy(interior_place(1, arg_ty))],
+                        interior_place(2, &string_ty),
+                        1,
+                        2,
+                        vec![],
+                    ),
+                ),
+                interior_bb(vec![], interior_return()),
+                interior_bb(vec![], interior_unwind()),
+            ],
+        )
+    };
+
+    let llbc_str =
+        string_return_dataflow_llbc(vec![make_callee(), make_ext_caller(3, "ext_str", &recv)]);
+    let spec = crate::ErrorCarrierSpec::default();
+    let empty = Default::default();
+    let classes_str = super::StringReturnClasses::new(Vec::new());
+    let fd_str = fn_by_name(&llbc_str, "callee");
+    assert!(super::fun_decl_string_return_is_ll_str_identity(
+        &llbc_str,
+        fd_str,
+        spec,
+        &empty,
+        Some(&classes_str),
+    ));
+    assert!(super::fun_decl_string_return_is_ll_str_identity(
+        &llbc_str, fd_str, spec, &empty, None,
+    ));
+
+    let llbc_mixed = string_return_dataflow_llbc(vec![
+        make_callee(),
+        make_ext_caller(3, "ext_str", &recv),
+        make_ext_caller(4, "ext_heap", &string_ty),
+    ]);
+    let classes_mixed = super::StringReturnClasses::new(Vec::new());
+    let fd_mixed = fn_by_name(&llbc_mixed, "callee");
+    assert!(!super::fun_decl_string_return_is_ll_str_identity(
+        &llbc_mixed,
+        fd_mixed,
+        spec,
+        &empty,
+        Some(&classes_mixed),
+    ));
+    assert!(!super::fun_decl_string_return_is_ll_str_identity(
+        &llbc_mixed,
+        fd_mixed,
+        spec,
+        &empty,
+        None,
+    ));
 }

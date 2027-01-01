@@ -6674,6 +6674,10 @@ macro_rules! base_setslice {
         get = |$from:ident, $src:ident| $get:expr,
         set = |$to:ident, $dst:ident, $value:ident| $set:expr $(,)?
     ) => {
+        // Keep the native strategy body in its jit_base_setslice ABI adapter.
+        // The loop in AbstractUnwrappedStrategy.setslice still makes this a
+        // single residual call in the trace.
+        #[inline(always)]
         pub(crate) fn $name(
             mut obj: PyObjectRef,
             mut start: i64,
@@ -6681,6 +6685,67 @@ macro_rules! base_setslice {
             slicelength: i64,
             mut w_other: PyObjectRef,
         ) -> Result<(), PyError> {
+            // Keep the root brackets of AbstractUnwrappedStrategy.setslice's
+            // resizing arms out of the native frame for an equal-length copy.
+            // Both lists can move while the storage is being resized.
+            #[inline(never)]
+            unsafe fn resize(
+                mut obj: PyObjectRef,
+                mut w_other: PyObjectRef,
+                oldsize: i64,
+                start: i64,
+                len2: i64,
+                delta: i64,
+            ) -> Result<(PyObjectRef, PyObjectRef), PyError> {
+                unsafe {
+                    if delta < 0 {
+                        let delta = -delta;
+                        let newsize = oldsize + delta;
+                        // `items += [self._none_value] * delta`
+                        let $delta = delta;
+                        let mut none_items = pyre_object::with_roots!(obj, w_other => {
+                            $none as PyObjectRef
+                        });
+                        if none_items.is_null() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                        pyre_object::with_roots!(obj, w_other, none_items => {
+                            $extend(obj, none_items as *mut _, delta)
+                        });
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                        let $list = obj as *mut pyre_object::listobject::W_ListObject;
+                        let items = $items;
+                        let lim = start + len2;
+                        let mut i = newsize - 1;
+                        while i >= lim {
+                            let $from = items;
+                            let $src = (i - delta) as usize;
+                            let $value = $get;
+                            let $to = items;
+                            let $dst = i as usize;
+                            $set;
+                            i -= 1;
+                        }
+                    } else {
+                        // start < 0 is only possible with slicelength == 0
+                        debug_assert!(start >= 0);
+                        pyre_object::with_roots!(obj, w_other => {
+                            pyre_object::listobject::w_list_delslice(
+                                obj,
+                                start as usize,
+                                (start + delta) as usize,
+                            )
+                        });
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                    }
+                }
+                Ok((obj, w_other))
+            }
+
             debug_assert!(slicelength >= 0);
             unsafe {
                 if $strategy == ListStrategy::Object {
@@ -6715,49 +6780,8 @@ macro_rules! base_setslice {
                 if step == 1 {
                     // Support list resizing for non-extended slices.
                     let delta = slicelength - len2;
-                    if delta < 0 {
-                        let delta = -delta;
-                        let newsize = oldsize + delta;
-                        // `items += [self._none_value] * delta`
-                        let $delta = delta;
-                        let mut none_items = pyre_object::with_roots!(obj, w_other => {
-                            $none as PyObjectRef
-                        });
-                        if none_items.is_null() {
-                            return Err(crate::runtime_ops::fetch_memory_error());
-                        }
-                        pyre_object::with_roots!(obj, w_other, none_items => {
-                            $extend(obj, none_items as *mut _, delta)
-                        });
-                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                            return Err(crate::runtime_ops::fetch_memory_error());
-                        }
-                        let $list = obj as *mut pyre_object::listobject::W_ListObject;
-                        let items = $items;
-                        let lim = start + len2;
-                        let mut i = newsize - 1;
-                        while i >= lim {
-                            let $from = items;
-                            let $src = (i - delta) as usize;
-                            let $value = $get;
-                            let $to = items;
-                            let $dst = i as usize;
-                            $set;
-                            i -= 1;
-                        }
-                    } else if delta > 0 {
-                        // start < 0 is only possible with slicelength == 0
-                        debug_assert!(start >= 0);
-                        pyre_object::with_roots!(obj, w_other => {
-                            pyre_object::listobject::w_list_delslice(
-                                obj,
-                                start as usize,
-                                (start + delta) as usize,
-                            )
-                        });
-                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                            return Err(crate::runtime_ops::fetch_memory_error());
-                        }
+                    if delta != 0 {
+                        (obj, w_other) = resize(obj, w_other, oldsize, start, len2, delta)?;
                     }
                 } else if len2 != slicelength {
                     // No resize for extended slices.
@@ -7925,7 +7949,29 @@ pub fn getdict(obj: PyObjectRef) -> PyResult {
     // exceptions/interp_exceptions.py W_BaseException.getdict
     // override — lazily allocates the instance dict on the typed slot.
     if unsafe { pyre_object::is_exception(obj) } {
-        return Ok(unsafe { pyre_object::interp_exceptions::w_exception_getdict(obj) });
+        let existing = unsafe { pyre_object::interp_exceptions::w_exception_peek_dict(obj) };
+        if !existing.is_null() {
+            return Ok(existing);
+        }
+        // `make_instance_dict` allocates. The receiver is pinned and the
+        // store goes through the forwarded address (`w_exception_install_dict`).
+        let _roots = pyre_object::gc_roots::push_roots();
+        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(obj);
+        let w_dict = crate::objspace::std::mapdict::make_instance_dict();
+        let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_dict);
+        unsafe {
+            pyre_object::interp_exceptions::w_exception_install_dict(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+            );
+        }
+        return Ok(unsafe {
+            pyre_object::interp_exceptions::w_exception_peek_dict(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            )
+        });
     }
     // interp_iobase.py W_IOBase.getdict
     if crate::module::_io::is_iobase(obj) {
@@ -7966,6 +8012,33 @@ unsafe fn getdict_answers_a_dict(obj: PyObjectRef, w_type: PyObjectRef) -> bool 
             || pyre_object::function::is_staticmethod(obj)
             || pyre_object::function::is_classmethod(obj)
             || pyre_object::w_type_get_hasdict(w_type)
+    }
+}
+
+/// Whether `W_Root.getdictvalue` is forced to None: `getdict` is None, so no
+/// instance attribute can shadow a type lookup. The answer is fixed by the
+/// class of the receiver — a layout that never grows a dictionary.
+///
+/// User instances, exceptions, `_thread._local` (`Local.getdict` runs
+/// Python), and IOBase (typed `w_dict` that starts null) are not this
+/// layout. An instance of `class L(list)` keeps its attributes in its map and
+/// is not either.
+///
+/// Pure reads only: no allocation, no Python.
+///
+/// # Safety
+/// `w_obj` must be a live object pointer.
+pub unsafe fn receiver_has_no_instance_dict(w_obj: PyObjectRef) -> bool {
+    if is_instance(w_obj)
+        || pyre_object::is_exception(w_obj)
+        || crate::module::thread::is_local(w_obj)
+        || crate::module::_io::is_iobase(w_obj)
+    {
+        return false;
+    }
+    match crate::typedef::r#type(w_obj) {
+        Some(w_type) => !getdict_answers_a_dict(w_obj, w_type.as_ptr()),
+        None => false,
     }
 }
 
@@ -10577,7 +10650,7 @@ pub(crate) fn type_del_doc(obj: PyObjectRef) -> PyResult {
 /// `typedef.py descr_get_dict` on `W_BaseException`.  `PY_NULL` is never
 /// returned: every exception owns the slot.
 pub(crate) fn exception_descr_get_dict(obj: PyObjectRef) -> PyResult {
-    Ok(unsafe { pyre_object::interp_exceptions::w_exception_getdict(obj) })
+    getdict(obj)
 }
 
 /// `typedef.py descr_set_dict` — replaces the whole instance dict.
@@ -14488,10 +14561,11 @@ pub unsafe fn load_method_fast_path(
     }
     // callmethod.py:59 `_pure_lookup_where_with_method_cache(name, vt)`.
     let w_descr = lookup_in_type(w_type, name)?;
-    // callmethod.py:66 `space.type(w_descr).flag_method_descriptor`: only a
-    // method-descriptor type (the `function` typedef, typedef.py:807) binds
-    // `self` here; builtin functions, staticmethod / classmethod / property
-    // / member / type descriptors all carry the `False` default.
+    // callmethod.py:66 `space.type(w_descr).flag_method_descriptor`.
+    // `Function.typedef` sets `method_descriptor` True, and
+    // `FunctionWithFixedCode` uses that typedef, so `lst.append` binds
+    // `self` here. `BuiltinFunction.typedef` carries the False default;
+    // staticmethod / classmethod / property / member do too.
     let w_descr_type = crate::typedef::r#type(w_descr)?;
     if !pyre_object::typeobject::w_type_get_flag_method_descriptor(w_descr_type.as_ptr()) {
         return None;
@@ -14813,10 +14887,11 @@ unsafe fn instance_dict_does_not_shadow_wtf8(w_obj: PyObjectRef, name: &Wtf8) ->
             .is_null()
             .then_some(());
     }
-    // Every other layout keeps its instance attributes somewhere this probe
-    // does not read.  Adding one means adding its non-allocating dictionary
+    // What is left has no dictionary at all (`list`, `int`, `str`, ...), so
+    // `W_Root.getdictvalue` is None, or keeps one where this probe does not
+    // read.  Adding such a layout means adding its non-allocating dictionary
     // peek here and the matching shadowing guard on the tracer side.
-    None
+    receiver_has_no_instance_dict(w_obj).then_some(())
 }
 
 unsafe fn instance_dict_does_not_shadow(w_obj: PyObjectRef, name: &str) -> Option<()> {
@@ -14826,16 +14901,15 @@ unsafe fn instance_dict_does_not_shadow(w_obj: PyObjectRef, name: &str) -> Optio
 /// The `getattr(w_obj, name)` shape that reduces, purely, to
 /// `w_method_new(w_descr, w_obj, w_type)` — the bound method
 /// `object.__getattribute__` builds when the name resolves to a plain
-/// builtin-code function on the type and nothing shadows it.
+/// function or method descriptor on the type and nothing shadows it.
 ///
-/// This is the case [`load_method_fast_path`] deliberately does NOT take:
-/// upstream restricts the `[w_descr, w_obj]` push to `flag_method_descriptor`
-/// types (only `Function.typedef`, typedef.py:807), so `lst.append` falls
-/// through to `space.getattr` and materialises a `Method` in both engines.
-/// PyPy's tracer then sees through that `getattr` — it is ordinary RPython —
-/// and the resulting `Method` virtualizes away, leaving LOAD_METHOD with zero
-/// ops in a steady-state loop. pyre's `getattr` is an opaque residual instead,
-/// so the tracer needs this predicate to reproduce the same fold.
+/// This predicate serves the bare read `g = o.m`, which has no
+/// `load_method_self` after it to take `callmethod.py`'s `[w_descr, w_obj]`
+/// push. `FunctionWithFixedCode` has `Function.typedef`, whose
+/// `method_descriptor` is True, so a fused method call (`o.m(...)`) is
+/// [`load_method_fast_path`]'s to answer. PyPy traces through
+/// `space.getattr` for the bare read; pyre's `getattr` is an opaque residual,
+/// so the tracer needs this predicate to reproduce that fold.
 ///
 /// Returns `(w_type, version_tag, w_descr)` when the reduction holds, `None`
 /// otherwise. Every ingredient is a pure read: the caller pins `w_type` on
@@ -14888,12 +14962,7 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
     if !has_object_getattribute(w_type) {
         return None;
     }
-    // `Local.getdict` runs app-level code (os_local.py), which a fold
-    // precondition must not.
-    if crate::module::thread::is_local(w_obj) {
-        return None;
-    }
-    // `callmethod.py:60-64` admits a dict-bearing receiver and merely checks
+    // `callmethod.py` admits a dict-bearing receiver and merely checks
     // that `name` is absent from it.  A mapdict instance is admitted on those
     // terms because the caller has a guard for the precondition — pinning the
     // map makes a later `obj.<name> = ...` grow the chain and side-exit — and
@@ -14901,9 +14970,8 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
     // matching guard (`ExceptionDictIsNull` on the still-unallocated `w_dict`
     // slot).  `instance_dict_does_not_shadow_wtf8` peeks that slot; calling
     // `getdict` here would allocate it and then decline the very receiver the
-    // guard was written for (`e.__reduce__()`).  Every other layout keeps its
-    // instance attributes where no such guard reaches, so a receiver with no
-    // dictionary at all is the only remaining admission.
+    // guard was written for (`e.__reduce__()`).  Every other receiver has to
+    // pass [`receiver_has_no_instance_dict`].
     let owes_shadow_guard = is_instance(w_obj)
         || pyre_object::is_exception(w_obj)
         || crate::objspace::std::mapdict::has_mapdict_dict_support(w_obj);
@@ -14913,14 +14981,7 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
         unsafe {
             instance_dict_does_not_shadow_wtf8(pyre_object::gc_roots::shadow_stack_get(base), name)?
         };
-    } else if crate::module::_io::is_iobase(pyre_object::gc_roots::shadow_stack_get(base)) {
-        // interp_iobase.py W_IOBase.getdictvalue leaves a null w_dict
-        // untouched. No tracer guard covers the slot, so the fold declines.
-        return None;
-    } else if getdict_answers_a_dict(
-        pyre_object::gc_roots::shadow_stack_get(base),
-        pyre_object::gc_roots::shadow_stack_get(base + 1),
-    ) {
+    } else if !receiver_has_no_instance_dict(pyre_object::gc_roots::shadow_stack_get(base)) {
         return None;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(base);

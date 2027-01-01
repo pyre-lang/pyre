@@ -7742,13 +7742,13 @@ fn charon_layout_key() -> String {
     if target.is_empty() {
         "fixture-one-target".to_string()
     } else {
-        target
+        target.to_string()
     }
 }
 
 /// A triple that is never `layout_target()` in this process.
 fn layout_triple_other_than_target() -> String {
-    match super::layout_target().as_str() {
+    match super::layout_target() {
         "wasm32-unknown-unknown" => "aarch64-apple-darwin".to_string(),
         _ => "wasm32-unknown-unknown".to_string(),
     }
@@ -8468,7 +8468,8 @@ fn foreign_instantiation_exact_layout_ignores_foreign_triple_only() {
     let target = super::layout_target();
     let foreign = layout_triple_other_than_target();
     assert_ne!(
-        target, foreign,
+        target,
+        foreign.as_str(),
         "fixture layout key must differ from layout_target()"
     );
     if target.is_empty() {
@@ -8626,7 +8627,8 @@ fn foreign_instantiation_repr_c_align16_size_from_declaration_walk() {
     let target = super::layout_target();
     let foreign = layout_triple_other_than_target();
     assert_ne!(
-        target, foreign,
+        target,
+        foreign.as_str(),
         "fixture layout key must differ from layout_target()"
     );
     if !target.is_empty() {

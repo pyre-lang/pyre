@@ -295,6 +295,25 @@ def sum_two_extras_are_too_many_arguments():
     )
 
 
+def a_builtin_used_as_new_counts_the_class():
+    class Sorted:
+        __new__ = sorted
+
+    class Sum:
+        __new__ = sum
+
+    _check(
+        "Sorted(1, 2)",
+        lambda: Sorted(1, 2),
+        ("TypeError", "sorted expected 1 argument, got 3"),
+    )
+    _check(
+        "Sum(1, 2, 3)",
+        lambda: Sum(1, 2, 3),
+        ("TypeError", "sum() takes at most 2 arguments (4 given)"),
+    )
+
+
 def dict_get_takes_no_keyword_arguments():
     _check(
         "{}.get(**{K:1})",
@@ -350,6 +369,7 @@ int_rejects_an_unknown_keyword()
 str_rejects_an_unknown_keyword()
 type_init_subclass_names_the_class()
 sum_two_extras_are_too_many_arguments()
+a_builtin_used_as_new_counts_the_class()
 dict_get_takes_no_keyword_arguments()
 list_append_takes_no_keyword_arguments()
 sorted_reports_sort_for_an_unknown_keyword()

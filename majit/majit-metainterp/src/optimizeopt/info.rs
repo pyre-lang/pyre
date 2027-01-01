@@ -185,6 +185,8 @@ pub enum EnsuredPtrInfo {
         gcref: GcRef,
         /// Optional runtime hook for `getstrlen1(mode)` lookups.
         string_length_resolver: Option<StringLengthResolver>,
+        /// Runtime CPU fallback when `string_length_resolver` is absent or returns `None`.
+        cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
     },
     /// `arg0.get_forwarded()` — operand-routed mutable handle. Each
     /// `as_mut()` call re-borrows the inner `RefCell`. Produced when the
@@ -194,60 +196,56 @@ pub enum EnsuredPtrInfo {
 
 impl EnsuredPtrInfo {
     /// `info.py PtrInfo.getlenbound(mode)` — direct delegation to the underlying
-    /// PtrInfo. For `Constant` the call routes through the optional
-    /// `string_length_resolver` so an exact constant length can be returned
-    /// when the runtime knows it (PyPy `ConstPtrInfo.getlenbound` →
-    /// `getstrlen1(mode)` → `_unpack_str(mode)` at info.py).
-    pub fn getlenbound(&mut self, mode: Option<u8>) -> Option<IntBound> {
+    /// PtrInfo, returning the live shared `IntBoundRc` cell. For `Constant`,
+    /// routes through the optional `string_length_resolver` with fallback to
+    /// `cpu.bh_strlen` / `cpu.bh_unicodelen` (PyPy `ConstPtrInfo.getlenbound` →
+    /// `getstrlen1(mode)` → `_unpack_str(mode)`).
+    pub fn getlenbound(
+        &mut self,
+        mode: Option<u8>,
+        arena: &majit_ir::compile_arena::CompileArena,
+    ) -> Option<majit_ir::intbound::IntBoundRc> {
         match self {
             EnsuredPtrInfo::Constant {
                 gcref,
                 string_length_resolver,
+                cpu,
             } => {
-                // info.py ConstPtrInfo.getlenbound(mode):
-                //
-                //     def getlenbound(self, mode):
-                //         length = self.getstrlen1(mode)
-                //         if length < 0:
-                //             return IntBound.nonnegative()
-                //         return IntBound.from_constant(length)
-                //
-                // info.py ConstPtrInfo.getstrlen1(mode):
-                //
-                //     def getstrlen1(self, mode):
-                //         if mode is vstring.mode_string:    ...
-                //         elif mode is vstring.mode_unicode: ...
-                //         else:
-                //             return -1
-                //
-                // PyPy returns `IntBound.nonnegative()` regardless of
-                // mode whenever `getstrlen1` cannot supply an exact
-                // length. The Rust port mirrors that:
-                //   * mode == None        → getstrlen1 returns -1 →
-                //                           nonnegative()
-                //   * mode == Some(0|1)   → resolver returns Some(len) →
-                //                           from_constant(len);
-                //                           else nonnegative()
+                // info.py ConstPtrInfo.getlenbound(mode) / getstrlen1(mode):
+                // return IntBound.nonnegative() when exact length is unavailable.
                 let length = match mode {
                     Some(mode_value) => {
                         if gcref.is_null() {
                             -1
-                        } else if let Some(resolver) = string_length_resolver.as_deref() {
-                            resolver(*gcref, mode_value).unwrap_or(-1)
                         } else {
-                            -1
+                            string_length_resolver
+                                .as_deref()
+                                .and_then(|resolver| resolver(*gcref, mode_value))
+                                .or_else(|| match mode_value {
+                                    crate::optimizeopt::vstring::mode_string => {
+                                        cpu.bh_strlen(*gcref)
+                                    }
+                                    crate::optimizeopt::vstring::mode_unicode => {
+                                        cpu.bh_unicodelen(*gcref)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(-1)
                         }
                     }
-                    // info.py:823-824 `else: return -1` for mode == None.
+                    // info.py `else: return -1` for mode == None.
                     None => -1,
                 };
-                if length < 0 {
-                    Some(IntBound::nonnegative())
+                let bound = if length < 0 {
+                    IntBound::nonnegative()
                 } else {
-                    Some(IntBound::from_constant(length))
-                }
+                    IntBound::from_constant(length)
+                };
+                Some(majit_ir::intbound::IntBoundRc::new_in(arena, bound))
             }
-            EnsuredPtrInfo::Forwarded(o) => o.with_ptr_info_mut(|p| p.getlenbound(mode)).flatten(),
+            EnsuredPtrInfo::Forwarded(o) => o
+                .with_ptr_info_mut(|p| p.getlenbound(mode, arena))
+                .flatten(),
         }
     }
 
@@ -861,24 +859,26 @@ impl PtrInfoExt for PtrInfo {
                 // gate above.  Nothing is lost by skipping it — with no length
                 // in memory there is no length any guard could establish.
                 let has_length = ad.len_descr().is_some();
-                if has_length && !info.lenbound.is_unbounded() {
-                    let lenop = OpRc::new_in(
-                        &ctx.arena,
-                        Op::with_descr(
-                            OpCode::ArraylenGc,
-                            std::slice::from_ref(&op_b),
-                            info.descr.clone(),
-                        ),
-                    );
-                    ctx.arena.adopt_op(&lenop);
-                    // ArrayPtrInfo.make_guards `lenop = ResOperation(
-                    // ARRAYLEN_GC, [op])` followed by
-                    // `lenbound.make_guards(lenop, ...)`: the `lenop` object
-                    // is the chained guards' box arg.
-                    lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
-                    short.push(lenop.clone());
-                    info.lenbound
-                        .make_guards(&Operand::from_bound_op(&lenop), short, ctx);
+                if has_length && let Some(ref bound_rc) = info.lenbound {
+                    let bound = bound_rc.borrow().clone();
+                    if !bound.is_unbounded() {
+                        let lenop = OpRc::new_in(
+                            &ctx.arena,
+                            Op::with_descr(
+                                OpCode::ArraylenGc,
+                                std::slice::from_ref(&op_b),
+                                info.descr.clone(),
+                            ),
+                        );
+                        ctx.arena.adopt_op(&lenop);
+                        // ArrayPtrInfo.make_guards `lenop = ResOperation(
+                        // ARRAYLEN_GC, [op])` followed by
+                        // `lenbound.make_guards(lenop, ...)`: the `lenop` object
+                        // is the chained guards' box arg.
+                        lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
+                        short.push(lenop.clone());
+                        bound.make_guards(&Operand::from_bound_op(&lenop), short, ctx);
+                    }
                 }
             }
             // info.py `AbstractRawPtrInfo.make_guards`:
@@ -919,24 +919,27 @@ impl PtrInfoExt for PtrInfo {
                 );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
-                if let Some(ref bound) = sinfo.lenbound
-                    && bound.lower >= 1
-                {
-                    let lenop_code = if sinfo.mode == 0 {
-                        OpCode::Strlen
-                    } else {
-                        OpCode::Unicodelen
-                    };
-                    // StrPtrInfo.make_guards `lenop = ResOperation(STRLEN,
-                    // [op])` is the box of `bound.make_guards(lenop, ...)`,
-                    // which chains INT_GE/INT_LE/INT_AND →
-                    // GUARD_TRUE/GUARD_VALUE pairs against it.
-                    let lenop =
-                        OpRc::new_in(&ctx.arena, Op::new(lenop_code, std::slice::from_ref(&op_b)));
-                    ctx.arena.adopt_op(&lenop);
-                    lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
-                    short.push(lenop.clone());
-                    bound.make_guards(&Operand::from_bound_op(&lenop), short, ctx);
+                if let Some(ref bound_rc) = sinfo.lenbound {
+                    let bound = bound_rc.borrow().clone();
+                    if bound.lower >= 1 {
+                        let lenop_code = if sinfo.mode == 0 {
+                            OpCode::Strlen
+                        } else {
+                            OpCode::Unicodelen
+                        };
+                        // StrPtrInfo.make_guards `lenop = ResOperation(STRLEN,
+                        // [op])` is the box of `bound.make_guards(lenop, ...)`,
+                        // which chains INT_GE/INT_LE/INT_AND →
+                        // GUARD_TRUE/GUARD_VALUE pairs against it.
+                        let lenop = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(lenop_code, std::slice::from_ref(&op_b)),
+                        );
+                        ctx.arena.adopt_op(&lenop);
+                        lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
+                        short.push(lenop.clone());
+                        bound.make_guards(&Operand::from_bound_op(&lenop), short, ctx);
+                    }
                 }
             }
             // Virtuals/Virtualizable: no guards needed in short preamble
@@ -988,7 +991,26 @@ impl PtrInfoExt for PtrInfo {
             PtrInfo::Constant(gcref) if !gcref.is_null() => ctx
                 .string_content_resolver
                 .as_deref()
-                .and_then(|resolver| resolver(*gcref, mode)),
+                .and_then(|resolver| resolver(*gcref, mode))
+                .or_else(|| match mode {
+                    crate::optimizeopt::vstring::mode_string => {
+                        let len = usize::try_from(ctx.cpu.bh_strlen(*gcref)?).ok()?;
+                        let mut chars = Vec::with_capacity(len);
+                        for i in 0..len {
+                            chars.push(ctx.cpu.bh_strgetitem(*gcref, i as i64)?);
+                        }
+                        Some(chars)
+                    }
+                    crate::optimizeopt::vstring::mode_unicode => {
+                        let len = usize::try_from(ctx.cpu.bh_unicodelen(*gcref)?).ok()?;
+                        let mut chars = Vec::with_capacity(len);
+                        for i in 0..len {
+                            chars.push(ctx.cpu.bh_unicodegetitem(*gcref, i as i64)?);
+                        }
+                        Some(chars)
+                    }
+                    _ => None,
+                }),
             PtrInfo::Constant(_) => None,
             _ => None,
         }
@@ -1564,7 +1586,10 @@ fn force_box_emit(
             let len = vinfo.items.len();
             let preserved = PtrInfo::Array(ArrayPtrInfo {
                 descr: vinfo.descr.clone(),
-                lenbound: IntBound::from_constant(len as i64),
+                lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &ctx.arena,
+                    IntBound::from_constant(len as i64),
+                )),
                 items: Vec::new(),
                 last_guard_pos: -1,
             });
@@ -1636,7 +1661,10 @@ fn force_box_emit(
             let num_elements = vinfo.element_fields.len();
             let preserved = PtrInfo::Array(ArrayPtrInfo {
                 descr: vinfo.descr.clone(),
-                lenbound: IntBound::from_constant(num_elements as i64),
+                lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &ctx.arena,
+                    IntBound::from_constant(num_elements as i64),
+                )),
                 items: Vec::new(),
                 last_guard_pos: -1,
             });
@@ -2087,15 +2115,18 @@ mod tests {
     /// The short-preamble guards `ArrayPtrInfo::make_guards` emits for an array
     /// whose length bound was narrowed.
     fn array_short_preamble_opcodes(with_length: bool) -> Vec<OpCode> {
+        let mut ctx = OptContext::new(8);
         let info = PtrInfo::Array(majit_ir::ptr_info::ArrayPtrInfo {
             descr: byte_array_descr(with_length),
             // What a constant-index element read leaves behind:
-            // `getlenbound().make_gt_const(index)` (`heap.py:676-681`).
-            lenbound: IntBound::from_constant(8),
+            // `getlenbound().make_gt_const(index)` (`heap.py`).
+            lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                &ctx.arena,
+                IntBound::from_constant(8),
+            )),
             items: Vec::new(),
             last_guard_pos: -1,
         });
-        let mut ctx = OptContext::new(8);
         let array_box = field_op(Type::Ref, 3);
         let mut short = Vec::new();
         info.make_guards(&array_box, &mut short, &mut ctx);
@@ -2297,7 +2328,7 @@ mod tests {
         let mut rehydrated_array = SimpleArrayDescr::new(2, 16, 8, 0, Type::Int);
         rehydrated_array.set_cache_key(key);
         let rehydrated_array: DescrRef = Arc::new(rehydrated_array);
-        let array_info = PtrInfo::array(rehydrated_array.clone(), IntBound::unbounded());
+        let array_info = PtrInfo::array(rehydrated_array.clone(), None);
 
         let mut ctx = OptContext::new(8);
         let mut struct_guards = Vec::new();
@@ -2325,7 +2356,7 @@ mod tests {
     fn make_guards_declines_an_unresolved_gc_layout() {
         let mut descr = SimpleArrayDescr::new(0, 16, 8, 0, Type::Int);
         descr.set_cache_key(0xFFFF_FF00_0000_0043);
-        let info = PtrInfo::array(Arc::new(descr), IntBound::unbounded());
+        let info = PtrInfo::array(Arc::new(descr), None);
         let mut guards = Vec::new();
         let mut ctx = OptContext::new(4);
 
@@ -2363,10 +2394,18 @@ mod tests {
             "forced array keeps the virtual array descr"
         );
         assert!(
-            array.lenbound.is_constant(),
+            array
+                .lenbound
+                .as_ref()
+                .expect("forced array lenbound must be populated")
+                .borrow()
+                .is_constant(),
             "forced array length is the constant virtual length"
         );
-        assert_eq!(array.lenbound.get_constant_int(), length as i64);
+        assert_eq!(
+            array.lenbound.as_ref().unwrap().borrow().get_constant_int(),
+            length as i64
+        );
         assert!(
             array.items.is_empty(),
             "forced array forgets cached items, got {:?}",
@@ -2433,10 +2472,18 @@ mod tests {
             "forced array struct keeps the virtual array descr"
         );
         assert!(
-            array.lenbound.is_constant(),
+            array
+                .lenbound
+                .as_ref()
+                .expect("forced array struct lenbound must be populated")
+                .borrow()
+                .is_constant(),
             "forced array struct length is the constant virtual length"
         );
-        assert_eq!(array.lenbound.get_constant_int(), length as i64);
+        assert_eq!(
+            array.lenbound.as_ref().unwrap().borrow().get_constant_int(),
+            length as i64
+        );
         assert!(
             array.items.is_empty(),
             "forced array struct forgets cached items, got {:?}",
@@ -2929,11 +2976,12 @@ mod tests {
         // runtime `string_length_resolver`. Callers that bypass
         // EnsuredPtrInfo (and thus skip the resolver) must not get a
         // misleading nonnegative answer here.
+        let arena = CompileArena::new();
         let mut info = PtrInfo::constant(GcRef(0x1000));
 
-        assert_eq!(info.getlenbound(Some(0)), None);
-        assert_eq!(info.getlenbound(Some(1)), None);
-        assert_eq!(info.getlenbound(None), None);
+        assert!(info.getlenbound(Some(0), &arena).is_none());
+        assert!(info.getlenbound(Some(1), &arena).is_none());
+        assert!(info.getlenbound(None, &arena).is_none());
     }
 
     #[test]
@@ -3198,7 +3246,7 @@ mod tests {
         // info.py `ArrayPtrInfo._setitem_index`:
         // `if not reasonable_array_index(index): return`.
         let descr: DescrRef = Arc::new(TestDescr);
-        let mut info = PtrInfo::array(descr, crate::optimizeopt::intutils::IntBound::nonnegative());
+        let mut info = PtrInfo::array(descr, None);
         info.setitem(150_001, field_op(Type::Int, 1));
         assert!(info.getitem(150_001).is_none());
         info.setitem(2, field_op(Type::Int, 30));
@@ -3212,7 +3260,7 @@ mod tests {
     fn test_preamble_item_keeps_regular_array_item_visible() {
         let arena = CompileArena::new();
         let descr: DescrRef = Arc::new(TestDescr);
-        let mut info = PtrInfo::array(descr, crate::optimizeopt::intutils::IntBound::nonnegative());
+        let mut info = PtrInfo::array(descr, None);
         info.setitem(1, field_op(Type::Int, 77));
         assert_eq!(
             info.getitem(1).and_then(|e| e.as_opref()),

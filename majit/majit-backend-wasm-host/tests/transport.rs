@@ -166,3 +166,45 @@ fn func_sig_codec_golden() {
         })
     );
 }
+
+#[test]
+fn repeated_traces_keep_their_own_constants_and_table_slots() {
+    with_caller(|caller| {
+        let mut compiler = TraceCompiler::default();
+        let trace = |a: i32, b: i64, op: &str| {
+            wat::parse_str(format!(
+                r#"(module
+                (import "env" "memory" (memory 1))
+                (func (export "trace") (param i32) (result i32)
+                    i32.const {a} i64.const {b} i32.wrap_i64 {op}))"#
+            ))
+            .unwrap()
+        };
+        let mut slots = vec![];
+        for (a, b, count) in [(11, 1000, 0), (22, 2000, 2), (-33, 3000, 2)] {
+            let bytes = trace(a, b, "i32.add");
+            let (module, values) = compiler.compile(caller.engine(), &bytes).unwrap();
+            assert_eq!(values.len(), count);
+            let (func, wide, _) =
+                instantiate_with_constants(caller, &module, values, |_, _, _| Ok(())).unwrap();
+            slots.push(publish(caller, func, wide).unwrap());
+        }
+        for (slot, expected) in slots.into_iter().zip([1011, 2022, 2967]) {
+            assert_eq!(execute(caller, slot, 0).unwrap(), expected);
+        }
+        // Truncate a two-byte signed LEB. The leftover byte must not be
+        // silently consumed as part of the template's constant.
+        let mut invalid = trace(22, 2000, "i32.add");
+        let pos = invalid
+            .windows(3)
+            .position(|w| w == [0x42, 0xd0, 0x0f])
+            .unwrap();
+        invalid[pos + 1] = 0;
+        invalid[pos + 2] = 0xff;
+        assert!(compiler.compile(caller.engine(), &invalid).is_err());
+        let (_, values) = compiler
+            .compile(caller.engine(), &trace(22, 2000, "i32.sub"))
+            .unwrap();
+        assert!(values.is_empty());
+    });
+}

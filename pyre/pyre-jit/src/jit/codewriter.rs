@@ -18186,6 +18186,11 @@ impl CodeWriter {
         // canonical `flatten_graph` reads it, in the upstream `all_passes`
         // relative order:
         //
+        //   transform_dead_op_vars   (drop the link args / inputargs nothing
+        //                             reads: the dispatch loop head and the
+        //                             opcode arms carry the whole FrameState,
+        //                             and the arms read locals and stack
+        //                             through `locals_cells_stack_w`)
         //   eliminate_empty_blocks   (collapse the empty forwarding blocks
         //                             `mergeblock` supersede left behind)
         //   constfold_exitswitch     (no-op today — the walker folds constant
@@ -18197,10 +18202,9 @@ impl CodeWriter {
         // The remaining active `all_passes` entries are deliberately NOT wired
         // here:
         //
-        //   - `transform_dead_op_vars` and `remove_identical_vars_SSA` prune a
-        //     dead graph inputarg / dedup a duplicate phi.  They need the
-        //     splice resume-liveness machinery validated against the pruned
-        //     graph before they can be wired.
+        //   - `remove_identical_vars_SSA` dedups a duplicate phi.  It needs the
+        //     splice resume-liveness machinery validated against the renamed
+        //     Variables before it can be wired.
         //   - `ssa_to_ssi` runs CORRECTLY on walker graphs (the
         //     `ssa.rs` stop-at-startblock adaptation), but is
         //     overhead-only: it threads values the walker already routes
@@ -18211,6 +18215,7 @@ impl CodeWriter {
         // The other `all_passes` entries are structural no-ops on the walker's
         // empty-`operations` blocks (see their classification in
         // `simplify.rs`).
+        super::simplify::transform_dead_op_vars(&graph);
         eliminate_empty_blocks(&graph);
         super::simplify::constfold_exitswitch(&graph);
         // Port-boundary guard: after the collapse, no link reachable from

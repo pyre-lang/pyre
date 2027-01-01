@@ -1992,7 +1992,7 @@ pub(crate) unsafe fn exception_kind_str_wtf8(
             // `OSError_str` and `W_OSError.descr_str` read only the
             // slots. The 2-argument form renders as `"[Errno N] strerror"`,
             // extended with `": 'filename'"` and `" -> 'filename2'"`
-            // when those slots are set. Constructor `os_error_fill_slots`
+            // when those slots are set. Constructor `os_error_init_error`
             // fills errno and strerror for the 2..=5 argument forms.
             // `OSError_str` tests `myerrno && strerror` as pointers, so a
             // deleted `_Py_T_OBJECT` member (`PyMember_SetOne` stores
@@ -2021,7 +2021,7 @@ pub(crate) unsafe fn exception_kind_str_wtf8(
                 // pointer, and `W_OSError.descr_str` is true for `space.w_None`
                 // because that object is not the null slot. Only `PY_NULL` is
                 // absent, which is why a constructor argument of `None` (never
-                // stored by `os_error_fill_slots`) still renders without a suffix.
+                // stored by `os_error_init_error`) still renders without a suffix.
                 let w_winerror = pyre_object::interp_exceptions::w_exception_get_winerror(obj());
                 let w_filename = present(pyre_object::interp_exceptions::w_exception_get_filename(
                     obj(),

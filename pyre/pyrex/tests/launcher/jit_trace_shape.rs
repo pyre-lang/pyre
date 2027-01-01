@@ -447,3 +447,118 @@ print(collect(4000))
             .join("\n"),
     );
 }
+
+/// `CallMayForce*` lines in a peeled or simple-loop dump, so a finish-trace
+/// residual (`print`) is not a false positive.
+fn optimized_loop_call_may_force(stderr: &str) -> Vec<String> {
+    let mut in_loop = false;
+    let mut hits = Vec::new();
+    for line in stderr.lines() {
+        if line.starts_with("--- ") {
+            in_loop =
+                line.starts_with("--- peeled trace") || line.starts_with("--- simple loop trace");
+            continue;
+        }
+        if in_loop && line.contains("CallMayForce") {
+            hits.push(line.chars().take(200).collect());
+        }
+    }
+    hits
+}
+
+/// A hot `s.__add__(i)` / `y.__mul__(1.0)` enters `BuiltinCode2.fastcall_2`,
+/// so the optimized loop has no residual `CallMayForce`. `int.__add__(1.5, 2)`
+/// raises `receiver_mismatch` with the same TypeError before and inside the
+/// loop: the foreign-receiver error lives in the fastfunc body.
+#[test]
+fn builtin_fastfunc_2_call_is_traced_through_its_body() {
+    let int_src = r#"
+def f(n):
+    s = 0
+    i = 0
+    while i < n:
+        s = s.__add__(i)
+        i += 1
+    return s
+
+print(f(4000))
+"#;
+    let (stdout, stderr) = run_source(int_src);
+    assert_eq!(
+        stdout.trim(),
+        "7998000",
+        "int.__add__ succeeded but stdout, trimmed, was {stdout:?}; expected 7998000",
+    );
+    let shape = classify(&stderr);
+    assert!(
+        matches!(shape, Shape::Peeled | Shape::SimpleLoop),
+        "int.__add__ classified as {shape:?}; expected Peeled or SimpleLoop so \
+         the CallMayForce check is not vacuously true of a run that compiled nothing",
+    );
+    let offending = optimized_loop_call_may_force(&stderr);
+    assert!(
+        offending.is_empty(),
+        "int.__add__: the call was recorded as a residual CallMayForce\n{}",
+        offending.join("\n"),
+    );
+
+    let float_src = r#"
+def f(n):
+    y = 1.5
+    i = 0
+    while i < n:
+        y = y.__mul__(1.0)
+        i += 1
+    return y
+
+print(f(4000))
+"#;
+    let (stdout, stderr) = run_source(float_src);
+    assert_eq!(
+        stdout.trim(),
+        "1.5",
+        "float.__mul__ succeeded but stdout, trimmed, was {stdout:?}; expected 1.5",
+    );
+    let shape = classify(&stderr);
+    assert!(
+        matches!(shape, Shape::Peeled | Shape::SimpleLoop),
+        "float.__mul__ classified as {shape:?}; expected Peeled or SimpleLoop so \
+         the CallMayForce check is not vacuously true of a run that compiled nothing",
+    );
+    let offending = optimized_loop_call_may_force(&stderr);
+    assert!(
+        offending.is_empty(),
+        "float.__mul__: the call was recorded as a residual CallMayForce\n{}",
+        offending.join("\n"),
+    );
+
+    let typeerror_src = r#"
+def boom():
+    try:
+        int.__add__(1.5, 2)
+    except TypeError as e:
+        return str(e)
+    raise SystemExit("expected TypeError")
+
+cold = boom()
+i = 0
+hot = None
+while i < 4000:
+    hot = boom()
+    i += 1
+if cold != hot:
+    raise SystemExit("mismatch: %r vs %r" % (cold, hot))
+print(cold)
+"#;
+    let (stdout, stderr) = run_source(typeerror_src);
+    assert!(
+        !stdout.trim().is_empty(),
+        "int.__add__(1.5, 2) printed no TypeError message",
+    );
+    let shape = classify(&stderr);
+    assert!(
+        matches!(shape, Shape::Peeled | Shape::SimpleLoop),
+        "int.__add__(1.5, 2) classified as {shape:?}; expected Peeled or SimpleLoop \
+         so the TypeError comparison is not only the interpreter path",
+    );
+}

@@ -520,6 +520,26 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "_orig_compare_tuples",
         "tupleobject.py _compare_tuples look_inside_iff(_unroll_condition_cmp)",
     ),
+    // One function per ordering, as `_make_tuple_comparison(name)` makes them.
+    //
+    // Evidence: the dynasm synthetic corpus keeps `fbw_rolled_back_with_effects`
+    // at 0, and no recorded baseline moves because of them.
+    (
+        "_orig_tuple_descr_lt",
+        "tupleobject.py _make_tuple_comparison('lt') look_inside_iff(_unroll_condition_cmp)",
+    ),
+    (
+        "_orig_tuple_descr_le",
+        "tupleobject.py _make_tuple_comparison('le') look_inside_iff(_unroll_condition_cmp)",
+    ),
+    (
+        "_orig_tuple_descr_gt",
+        "tupleobject.py _make_tuple_comparison('gt') look_inside_iff(_unroll_condition_cmp)",
+    ),
+    (
+        "_orig_tuple_descr_ge",
+        "tupleobject.py _make_tuple_comparison('ge') look_inside_iff(_unroll_condition_cmp)",
+    ),
     // `intobject.py _pow_mod` / `_pow_nomod` are
     // `@jit.look_inside_iff(... jit.isconstant(iw) ...)`. With the descent,
     // no synth fixture's recorded `fbw_rolled_back_with_effects` moved.

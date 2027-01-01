@@ -4016,6 +4016,7 @@ fn every_exception_constructor_gateway_has_a_jitcode() {
         "__majit_wrap_exc_base_exception_new",
         "__majit_wrap_exc_eof_error_new",
         "__majit_wrap_exc_exception_new",
+        "__majit_wrap_exc_file_not_found_error_new",
         "__majit_wrap_exc_generator_exit_new",
         "__majit_wrap_exc_import_error_init",
         "__majit_wrap_exc_import_error_new",
@@ -4027,6 +4028,8 @@ fn every_exception_constructor_gateway_has_a_jitcode() {
         "__majit_wrap_exc_name_error_new",
         "__majit_wrap_exc_not_implemented_error_new",
         "__majit_wrap_exc_overflow_error_new",
+        "__majit_wrap_exc_os_error_init",
+        "__majit_wrap_exc_os_error_new",
         "__majit_wrap_exc_recursion_error_new",
         "__majit_wrap_exc_reference_error_new",
         "__majit_wrap_exc_runtime_error_new",
@@ -9702,6 +9705,39 @@ fn random_core_residuals_use_registered_genrand32_address() {
         1,
         "the two unsigned-to-float conversions share the registered support-helper address"
     );
+}
+
+/// `int.__add__(x, 1)` reaches `int_add` through `add_builtin`. Neither looks
+/// the special method of `x` up, so neither is the operator `+`.
+#[test]
+fn space_binop_tag_names_only_the_graphs_that_look_the_special_method_up() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let tag = |leaf: &str| {
+        let path = format!("pyre_interpreter::objspace::descroperation::{leaf}");
+        let jitcode = crate::jitcode_runtime::pathed_jitcode_cached(&path)
+            .unwrap_or_else(|| panic!("{path} has no jitcode"));
+        let index = jitcode.index();
+        let body =
+            super::sub_jitcode_body_by_index(index).unwrap_or_else(|| panic!("{path} has no body"));
+        super::specialize::space_binop_tag(super::RawDescrPool::Global, index, &body)
+    };
+    for (path, op) in super::specialize::SPACE_BINOPS {
+        let leaf = path.rsplit("::").next().unwrap();
+        assert_eq!(
+            tag(leaf),
+            pyre_interpreter::runtime_ops::binary_op_tag(*op),
+            "{path}",
+        );
+    }
+    for leaf in [
+        "int_add",
+        "int_sub",
+        "int_mul",
+        "add_builtin",
+        "sub_builtin",
+    ] {
+        assert_eq!(tag(leaf), None, "{leaf}");
+    }
 }
 
 #[test]
@@ -29875,6 +29911,7 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
         &child_body,
         &[wrapper_item],
         &[ConcreteValue::Null],
+        super::inline_call::BuiltinEntryArgs::ArgsArray,
         0,
         'r',
         pyre_object::w_none(),
@@ -30030,6 +30067,7 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
         &child_body,
         &[item],
         &[item_concrete],
+        super::inline_call::BuiltinEntryArgs::ArgsArray,
         0,
         'r',
         pyre_object::w_none(),
@@ -40181,6 +40219,7 @@ fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         &sub_body,
         &[],
         &[],
+        super::inline_call::BuiltinEntryArgs::ArgsArray,
         0,
         'r',
         std::ptr::null_mut(),

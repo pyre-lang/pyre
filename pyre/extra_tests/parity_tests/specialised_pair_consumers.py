@@ -379,6 +379,116 @@ def expected_in_named_handler():
     return total
 
 
+class LtOnly:
+    """`eq` is by identity; `<` allocates and counts its calls."""
+
+    calls = 0
+
+    def __init__(self, value):
+        self.value = value
+
+    def __lt__(self, other):
+        LtOnly.calls += 1
+        return [self.value, "x" * 20] < [other.value, "y"]
+
+
+class RaisingEq:
+    def __eq__(self, other):
+        raise ZeroDivisionError("eq")
+
+
+def orderings():
+    """`_compare_tuples` over every pair of layouts, and as a sort key that
+    wraps the slots of an ii / ff pair on each comparison."""
+    nan = float("nan")
+    pairs = [
+        (1000, 2000), (1000, 2001), (1000.0, 2000.0), (1000.0, 2000.5),
+        (1000, 2000.0), (1000, True), (1000,), (1000, 2000, 0), (), (BIG, 1000),
+        (nan, 1.0), (nan, 2.0), (-0.0, 1.0), (0.0, 1.0), Pair((1000, 2000)),
+    ]
+    bits = []
+    for a in pairs:
+        for b in pairs:
+            bits.append("".join("01"[r] for r in (a < b, a <= b, a > b, a >= b, a == b, a != b)))
+    print(" ".join(bits))
+
+    n = 20000
+    ints = [(i * 7919 % 1009 + 1000, i + 1000) for i in range(n)]
+    ints.sort()
+    assert ints == sorted(ints, key=lambda p: p[0] * 1000000 + p[1])
+    assert all(ints[i] < ints[i + 1] for i in range(n - 1))
+    floats = [(i * 7919 % 1009 + 0.5, i + 0.25) for i in range(n)]
+    floats.sort(reverse=True)
+    assert all(floats[i] > floats[i + 1] for i in range(n - 1))
+    objects = [(LtOnly(i * 7919 % 2003), i) for i in range(2003)]
+    objects.sort()
+    assert [p[0].value for p in objects] == list(range(2003))
+    assert LtOnly.calls > 2003
+    for bad in ((RaisingEq(), 1), (RaisingEq(), 1, 2)):
+        try:
+            bad < (3, 4)
+        except ZeroDivisionError as error:
+            assert str(error) == "eq"
+        else:
+            raise AssertionError("eq did not raise")
+    try:
+        (1000, "a") < (1000, 5)
+    except TypeError as error:
+        print(error)
+
+
+class Truth:
+    def __init__(self, value):
+        self.value = value
+
+    def __bool__(self):
+        Counted.calls["bool"] += 1
+        return self.value
+
+
+class Counted:
+    """Every comparison is counted, so a call run twice or skipped shows."""
+
+    calls = {"eq": 0, "lt": 0, "gt": 0, "bool": 0}
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        Counted.calls["eq"] += 1
+        if self.value == 777:
+            raise ValueError("eq")
+        same = self.value == other.value
+        return Truth(same) if self.value % 3 == 0 else same
+
+    def __lt__(self, other):
+        Counted.calls["lt"] += 1
+        if self.value == 1500:
+            raise KeyError("lt")
+        return self.value < other.value
+
+    def __gt__(self, other):
+        Counted.calls["gt"] += 1
+        return "yes" if self.value > other.value else ""
+
+
+def orderings_in_hot_loop(make, fixed):
+    total = errors = 0
+    for i in range(3000):
+        pair = make(i)
+        try:
+            if pair < fixed:
+                total += 1
+            if pair > fixed:
+                total += 10
+            if (i % 7, pair) <= (3, fixed):
+                total += 100
+        except (ValueError, KeyError, TypeError) as error:
+            errors += 1
+            total += len(str(error))
+    print(total, errors, Counted.calls)
+
+
 produced_pairs()
 index_guards()
 assert unpack_in_named_handler() == expected_in_named_handler()
@@ -392,4 +502,12 @@ one_tuple_class()
 pair_type_dispatch()
 for _ in range(N):
     identity()
+orderings()
+orderings_in_hot_loop(lambda i: (Counted(i), i), (Counted(1000), 5))
+orderings_in_hot_loop(lambda i: (i % 3, Counted(i % 50)), (1, Counted(25)))
+orderings_in_hot_loop(lambda i: (Counted(i % 5), Counted(i % 11), i), (Counted(2), Counted(4), 1500))
+orderings_in_hot_loop(lambda i: (i, "x") if i % 500 else ("s", i), (1000, "x"))
+orderings_in_hot_loop(lambda i: (i % 4, i * 1.5), (2, float("nan")))
+orderings_in_hot_loop(lambda i: ((i % 3, (i % 5, Counted(i % 9))), 1), ((1, (2, Counted(4))), 0))
+orderings_in_hot_loop(lambda i: tuple(range(i % 14)), (0, 1, 2, 3, 4, 5, 6))
 print("OK")

@@ -2413,6 +2413,7 @@ pub fn funcrun_except_arg_err(func: PyObjectRef, mut err: crate::PyError) -> cra
 #[majit_macros::dont_look_inside]
 fn funcrun_binding_error(
     func: PyObjectRef,
+    w_firstarg: PyObjectRef,
     arguments_w: *mut pyre_object::FixedObjectArray,
     keyword_names_w: *mut pyre_object::FixedObjectArray,
     err: &crate::PyError,
@@ -2423,10 +2424,11 @@ fn funcrun_binding_error(
         func,
         arguments_w as PyObjectRef,
         keyword_names_w as PyObjectRef,
+        w_firstarg,
     ]);
     let mut err = err.clone();
     let err_slot = err.pin(&roots);
-    roots.normalize(base, 3);
+    roots.normalize(base, 4);
     err.reload(&roots, err_slot);
     let err = funcrun_except_arg_err(roots.get(base), err);
     if !is_arg_err {
@@ -2441,13 +2443,15 @@ fn funcrun_binding_error(
             .map(|&w_name| keyword_name_text(w_name))
             .collect()
     };
+    // `argument.py _match_signature` counts `w_firstarg` with the positionals.
+    let w_firstarg = roots.get(base + 3);
     let arguments_w = roots.get(base + 1) as *mut pyre_object::FixedObjectArray;
-    crate::builtins::applevel_binding_error(
-        roots.get(base),
-        unsafe { (*arguments_w).as_slice() },
-        &kw_names,
-        err,
-    )
+    let positional: Vec<PyObjectRef> = (!w_firstarg.is_null())
+        .then_some(w_firstarg)
+        .into_iter()
+        .chain(unsafe { (*arguments_w).as_slice() }.iter().copied())
+        .collect();
+    crate::builtins::applevel_binding_error(roots.get(base), &positional, &kw_names, err)
 }
 
 /// `pycode.py PyCode.funcrun` writes `parse_into_scope` into
@@ -2515,6 +2519,7 @@ fn parse_into_fresh_frame(
     ) {
         return Err(funcrun_binding_error(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
+            pyre_object::gc_roots::shadow_stack_get(first_slot),
             pyre_object::gc_roots::shadow_stack_get(args_gc_slot)
                 as *mut pyre_object::FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(args_gc_slot + 1)
@@ -4841,24 +4846,29 @@ fn function_new_self(w_func: PyObjectRef) -> PyObjectRef {
     unsafe { (*(w_func as *const crate::function::Function)).w_new_self }
 }
 
-/// [`function_new_self`] for the `__new__` of a C type.
-#[cfg(all(
-    feature = "cpyext",
-    not(feature = "sandbox"),
-    any(target_os = "macos", target_os = "linux")
-))]
+/// typeobject.py hack_which_new_to_call checks for W_PyCFunctionObject.
+/// stamp_objclass sets the owner once before publication. Keep the elidable
+/// call at the shared boundary so a host graph also names a function on
+/// targets without cpyext, where no descriptor can be a C wrapper.
+#[majit_macros::elidable]
 fn c_function_new_self(w_func: PyObjectRef) -> PyObjectRef {
-    crate::cpyext::typeobject::tp_new_wrapper_self(w_func)
-}
-
-/// A build without the C API has no other builtin `__new__`.
-#[cfg(not(all(
-    feature = "cpyext",
-    not(feature = "sandbox"),
-    any(target_os = "macos", target_os = "linux")
-)))]
-fn c_function_new_self(_w_func: PyObjectRef) -> PyObjectRef {
-    pyre_object::PY_NULL
+    #[cfg(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    {
+        crate::cpyext::typeobject::tp_new_wrapper_self(w_func)
+    }
+    #[cfg(not(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    )))]
+    {
+        let _ = w_func;
+        pyre_object::PY_NULL
+    }
 }
 
 /// The nearest class on the `__base__` chain of `w_type` whose `tp_new` is not

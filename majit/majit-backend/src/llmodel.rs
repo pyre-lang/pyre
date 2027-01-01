@@ -113,7 +113,7 @@ pub unsafe fn get_int_value_direct(ptr: *const JitFrame, slot: usize) -> isize {
 ///
 /// `resume.py ResumeDataDirectReader.decode_int` / `decode_ref` call
 /// `cpu.get_int_value(self.deadframe, num)` / `get_ref_value` on the
-/// deadframe GCREF. The reader stores that GCREF plus `rd_locs` and
+/// deadframe GCREF. The reader keeps the owner slot and `rd_locs` and
 /// hits this instead of matching [`FailArgSource`] per TAGBOX slot.
 #[inline(always)]
 pub unsafe fn get_int_value_at(
@@ -123,9 +123,8 @@ pub unsafe fn get_int_value_at(
     locs_empty: bool,
 ) -> i64 {
     let ptr = deadframe as *mut JitFrame;
-    // `ResumeDataDirectReader::bind_deadframe_root` registers the reader's
-    // `deadframe` field, so a collection rewrites it in place; the frame a
-    // guard failure returned carries no `jf_forward` link.
+    // `ResumeDataDirectReader::live_deadframe` reads the owner's forwarded
+    // slot or the stable address of a frame allocated outside the GC heap.
     debug_assert_eq!(unsafe { JitFrame::resolve(ptr) }, ptr);
     match decode_rd_loc_slot_from_locs(locs, index, locs_empty) {
         Some(slot) => unsafe { get_int_value_direct(ptr as *const JitFrame, slot) as i64 },

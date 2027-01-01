@@ -1,22 +1,16 @@
-# pyre-check: max-pypy-ratio=25
-# Native backends read 7.0-9.4x on dynasm (macOS, ubuntu-24.04, windows) and
-# 9.1-12.2x on cranelift; the ceiling is about twice the slowest reading.
-# Generatorentry guards compile bridges the way `compile.py handle_fail` does.
+# pyre-check: max-pypy-ratio=18
+# macOS arm64 measured 4.8–5.2x on dynasm and 6.7x on cranelift.
+# The generator driver inlines gen at its resume points. The calls to
+# force at helper depths 15 and 11 have no matching portal frame, so
+# _opimpl_recursive_call in pyjitpl.py inlines them too. The generator
+# now has seven bridges and no separate entries at 6, 31, 56 or 1.
+# The two hot run_gen guards account for 71,300 failures, matching the
+# forced frames. Other guards include the name comparison traced through
+# FrameLocalsProxy.locals_plus_value when gen reads its second local.
+# The vable escape still aborts exactly once, as on PyPy.
+# A minor collection can still move a JitCounter decay relative to a
+# bridge threshold (counter.py invoke_after_minor_collection).
 # pyre-check: jitstats-band=bridges_compiled=1,guard_failures=8
-# The native backends read 10 loops / 15 bridges / 73943. The first bridge of
-# `run_gen` descends `FrameLocalsProxy.locals_plus_value` (`unroll_safe`) for
-# `frame.f_locals[name]`. Its name comparison is a guard, and `gen` looks up
-# two names in turn, so the guard fails for the second one and gets a bridge
-# of its own. The `run_rec` entry trace descends the call to `rec` through
-# `call_builtin_code_positional` instead of a residual CALL_MAY_FORCE, as the
-# oracle's `run_rec` loop records the nested `rec -> step -> rec` frames
-# (`pycode.py PyCode.funcrun`; the oracle reads 8 loops / 15 bridges).
-# All other counters are identical. One TY_NONE guard's `must_compile` crosses the
-# threshold a second time only after its `JitCounter` slot decays.
-# `decay_all_counters` runs on minor collections (`counter.py`), so the
-# allocation done while compiling the previous bridge decides whether the
-# force at `LoadFastBorrow` closes a loop (`reached_loop_header` ->
-# `compile_loop`) or finishes an entry bridge.
 # Regression oracle: a callee entered through a CALL_ASSEMBLER fold reads a
 # local out of a frame the trace is being recorded for, forcing it.  The
 # recording stops there and execution goes on from behind the call, with the

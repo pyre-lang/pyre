@@ -465,9 +465,16 @@ pub fn decode_instruction_forward_pc(code: &CodeObject, pc: usize) -> usize {
     }
 }
 
+/// The distance [`decode_instruction_forward_packed`] answers when the distance
+/// does not fit its field, and for corruption.
+pub const PACKED_DISTANCE_SATURATED: u64 = u64::MAX >> 40;
+
 /// Scalar opcode/oparg half of [`decode_instruction_forward`] for JIT dispatch.
-/// `u64::MAX` is the corruption sentinel; valid results use bits 0..8 for the
-/// opcode and bits 8..40 for the accumulated oparg.
+/// Bits 0..8 are the opcode, bits 8..40 the accumulated oparg and the bits from
+/// 40 the distance from `pc` to the opcode, the prefix units in between.
+/// `u64::MAX` is the corruption sentinel. A caller that reads
+/// [`PACKED_DISTANCE_SATURATED`] asks [`decode_instruction_forward_pc`], which
+/// tells corruption from a prefix chain longer than the field.
 #[inline]
 #[majit_macros::unroll_safe]
 pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
@@ -501,7 +508,11 @@ pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
         {
             return u64::MAX;
         }
-        return u64::from(word & 0xff) | (u64::from(op_arg) << 8);
+        let mut distance = (opcode_pc - pc) as u64;
+        if distance > PACKED_DISTANCE_SATURATED {
+            distance = PACKED_DISTANCE_SATURATED;
+        }
+        return u64::from(word & 0xff) | (u64::from(op_arg) << 8) | (distance << 40);
     }
 }
 
@@ -2198,11 +2209,12 @@ pub fn label_arg_to_usize(
     delta.get(op_arg).as_usize()
 }
 
-/// Decode a forward jump target as one residual scalar call. The
+/// pyopcode.py dispatch_bytecode and POP_JUMP_IF_FALSE consume a green
+/// target. The cache span depends only on the immutable instruction stream. The
 /// `CodeUnits::deref` slice stays inside the helper body and never
 /// crosses the two-phase residual ABI.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn jump_target_forward_decoded(
     code: &CodeObject,
     next_instr: usize,
@@ -2215,7 +2227,7 @@ pub fn jump_target_forward_decoded(
 /// Forward jump helper for opcodes whose target is already the raw
 /// instruction oparg, not an `Arg<Label>` field.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn jump_target_forward_from_oparg(
     code: &CodeObject,
     next_instr: usize,
@@ -2227,7 +2239,7 @@ pub fn jump_target_forward_from_oparg(
 
 /// Backward jump counterpart of [`jump_target_forward_decoded`].
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn jump_target_backward_decoded(
     code: &CodeObject,
     next_instr: usize,
@@ -2237,9 +2249,10 @@ pub fn jump_target_backward_decoded(
     jump_target_backward(&code.instructions, next_instr, delta.get(op_arg).as_usize())
 }
 
-/// Decode `BINARY_OP`'s enum oparg behind a first-party residual helper.
+/// pyopcode.py dispatch_bytecode decodes the operand from green co_code.
+/// Keep the enum conversion pure, like load_fast_var_num_to_index.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn binary_op_arg(
     op: crate::bytecode::Arg<crate::bytecode::oparg::BinaryOperator>,
     op_arg: OpArg,
@@ -2247,9 +2260,9 @@ pub fn binary_op_arg(
     op.get(op_arg)
 }
 
-/// Decode `COMPARE_OP`'s enum oparg behind a first-party residual helper.
+/// pyopcode.py COMPARE_OP branches on the same green operand.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn comparison_op_arg(
     opname: crate::bytecode::Arg<crate::bytecode::oparg::ComparisonOperator>,
     op_arg: OpArg,
@@ -4310,9 +4323,9 @@ pub fn skip_caches(instructions: &[CodeUnit], mut pos: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_instruction_at, decode_instruction_for_dispatch, decode_instruction_forward,
-        decode_instruction_forward_dispatch, decode_instruction_forward_packed,
-        decode_instruction_forward_pc, dispatch_pc_past_caches,
+        PACKED_DISTANCE_SATURATED, decode_instruction_at, decode_instruction_for_dispatch,
+        decode_instruction_forward, decode_instruction_forward_dispatch,
+        decode_instruction_forward_packed, decode_instruction_forward_pc, dispatch_pc_past_caches,
     };
     use crate::CodeObject;
     use crate::bytecode::{CodeUnit, CodeUnits, Instruction, OpArgByte};
@@ -4548,10 +4561,41 @@ mod tests {
         assert_eq!(decode_instruction_forward_pc(&code, 0), 2);
         assert_eq!(decode_instruction_forward_pc(&code, 2), 2);
         let expected = u64::from(u8::from(Instruction::Reserved)) | (0x01_02_03u64 << 8);
-        assert_eq!(decode_instruction_forward_packed(&code, 0), expected);
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 0),
+            expected | (2 << 40)
+        );
         assert_eq!(decode_instruction_forward_packed(&code, 2), expected);
         assert_eq!(decode_instruction_forward_dispatch(&code, 0), (2, expected));
         assert_eq!(decode_instruction_forward_dispatch(&code, 2), (2, expected));
+    }
+
+    #[test]
+    fn packed_decode_saturates_the_distance_of_a_long_prefix_chain() {
+        let mut code = compile_exec("x = 1").expect("compile failed");
+        let prefixes = PACKED_DISTANCE_SATURATED as usize + 1;
+        let mut units = vec![CodeUnit::new(Instruction::ExtendedArg, OpArgByte::new(0)); prefixes];
+        units.push(CodeUnit::new(Instruction::Reserved, OpArgByte::new(0x03)));
+        code.instructions = CodeUnits::from(units);
+        let expected = u64::from(u8::from(Instruction::Reserved)) | (0x03 << 8);
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 0),
+            expected | (PACKED_DISTANCE_SATURATED << 40)
+        );
+        assert_eq!(decode_instruction_forward_pc(&code, 0), prefixes);
+        // Two units further on, the distance fits its field again.
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 2),
+            expected | ((prefixes as u64 - 2) << 40)
+        );
+
+        // A chain without an opcode is corruption, and both answers say so.
+        code.instructions =
+            CodeUnits::from([CodeUnit::new(Instruction::ExtendedArg, OpArgByte::new(0))]);
+        let corrupt = decode_instruction_forward_packed(&code, 0);
+        assert_eq!(corrupt, u64::MAX);
+        assert_eq!(corrupt >> 40, PACKED_DISTANCE_SATURATED);
+        assert_eq!(decode_instruction_forward_pc(&code, 0), usize::MAX);
     }
 
     #[test]

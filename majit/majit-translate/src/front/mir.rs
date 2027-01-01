@@ -1778,16 +1778,6 @@ fn intern_enums_from_unstructured_with_mask(
     }
 }
 
-fn intern_enqueue_generic_calls(
-    llbc: &Llbc,
-    u: &Unstructured,
-    queue: &mut Vec<(u64, Vec<Value>, Vec<Value>, Vec<Value>)>,
-    seen: &mut std::collections::HashSet<(u64, String)>,
-) {
-    let forward_blocks = forward_reachable_mask(llbc, u);
-    intern_enqueue_generic_calls_with_mask(llbc, u, &forward_blocks, queue, seen);
-}
-
 fn intern_enqueue_generic_calls_with_mask(
     llbc: &Llbc,
     u: &Unstructured,
@@ -3380,7 +3370,7 @@ fn ensure_enum_variant_instance_layout(
         return Ok(());
     }
     let name = td.item_meta.name_path();
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     let enum_layout = td.layout_for_target(llbc, &target)?;
     let fieldless = type_decl_is_fieldless_enum(td, llbc);
     let discr_ty = enum_layout
@@ -4380,7 +4370,7 @@ fn collect_foreign_generic_adt_nodes_compute(
         for ty in sig.inputs.iter().chain(std::iter::once(&sig.output)) {
             push_foreign_generic_adt_node(ty, llbc, &mut found, &mut visited_dedup);
         }
-        if let Some(u) = crate::front::clause_spec::substituted_unstructured(
+        if let Some((u, forward_blocks)) = crate::front::clause_spec::substituted_locals_and_terms(
             callee,
             llbc,
             &trait_refs,
@@ -4390,7 +4380,15 @@ fn collect_foreign_generic_adt_nodes_compute(
             for local in &u.locals.locals {
                 push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
             }
-            intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+            if !u.body.is_empty() {
+                intern_enqueue_generic_calls_terms(
+                    llbc,
+                    &u.body,
+                    &forward_blocks,
+                    &mut queue,
+                    &mut seen,
+                );
+            }
         }
     }
     found
@@ -5420,7 +5418,7 @@ impl CrateLoweringState {
         // `PyObjectRef` leaf paints the identity FieldRead actually uses.
         register_alias_instantiation_layouts(
             llbc,
-            &std::env::var("TARGET").unwrap_or_default(),
+            layout_target(),
             &mut struct_fields,
             &mut struct_ids,
             &mut exact_layouts,
@@ -10156,7 +10154,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
     // take the sole entry. A cross-target request reads this artefact's
     // own sidecar. Enumeration maps AbsentOnTarget to no layout;
     // PresentUnresolvedOnTarget panics.
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     let mut known_struct_names = std::collections::HashSet::new();
     let mut known_trait_names = std::collections::HashSet::new();
     let mut struct_fields = crate::front::semantic::StructFieldRegistry::default();
@@ -13517,7 +13515,7 @@ pub(crate) use self::lltype::{
     collect_foreign_opaque_method_externals, collect_policy_opaque_fn_stubs_from_llbc,
 };
 pub use self::lltype::{collect_unsafe_fn_stubs_from_llbc, slice_array_type_id};
-pub(crate) use self::malloc::forward_identity;
+pub(crate) use self::malloc::{forward_identity, stamp_int_type};
 #[cfg(test)]
 pub(crate) use self::operation::push_cast_ptr_to_int;
 pub(crate) use self::operation::{
@@ -15382,7 +15380,7 @@ fn push_forward_successors(term: &TermKind, n: usize, out: &mut Vec<usize>) {
     }
 }
 
-fn forward_reachable_mask_terms(
+pub(in crate::front) fn forward_reachable_mask_terms(
     llbc: &Llbc,
     blocks: &[majit_charon_reader::ullbc::BasicBlockTerminator],
 ) -> Vec<bool> {
