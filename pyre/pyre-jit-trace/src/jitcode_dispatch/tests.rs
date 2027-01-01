@@ -32909,6 +32909,17 @@ fn a_level_resuming_on_an_abort_op_may_stop_the_blackhole() {
         majit_metainterp::MIFrame::new(std::sync::Arc::new(runtime_jc), pc)
     };
 
+    let mut permanent = live();
+    permanent.push(insns_opname_to_byte()["abort_permanent/"]);
+    assert!(
+        super::level_may_stop_blackhole(
+            &frame_at("permanent-after-live", permanent, 0),
+            false,
+            None
+        ),
+        "a non-root frame cannot hand its abort_permanent coordinate to the root"
+    );
+
     let mut abort_code = live();
     let abort_pc = abort_code.len();
     abort_code.extend(abort_op());
