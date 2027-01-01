@@ -2695,6 +2695,7 @@ fn transform_function(config: &JitInterpConfig, func: &ItemFn, trace: bool) -> T
                 // side first for the same reason, and the two paths have to
                 // agree or a warm run observes a different order from a cold one.
                 *expr = if let Some(header) = header {
+                    let items = crate::header_items(&element);
                     syn::parse_quote! {
                         {
                             let __majit_arr_val = #rhs;
@@ -2707,9 +2708,7 @@ fn transform_function(config: &JitInterpConfig, func: &ItemFn, trace: bool) -> T
                                 >(
                                     (*(__majit_arr_obj as *const #struct_path)).#member,
                                 );
-                                let __majit_arr_items = (__majit_arr_block as *mut u8).add(
-                                    core::mem::offset_of!(#header, items),
-                                ) as *mut #element;
+                                let __majit_arr_items = #items;
                                 *__majit_arr_items.add(__majit_arr_idx as usize) = __majit_arr_val;
                             }
                         }
@@ -2753,6 +2752,7 @@ fn transform_function(config: &JitInterpConfig, func: &ItemFn, trace: bool) -> T
                 let mut idx = (*index_expr.index).clone();
                 self.visit_expr_mut(&mut idx);
                 *expr = if let Some(header) = header {
+                    let items = crate::header_items(&element);
                     syn::parse_quote! {
                         {
                             let __majit_arr_obj = #base;
@@ -2764,9 +2764,7 @@ fn transform_function(config: &JitInterpConfig, func: &ItemFn, trace: bool) -> T
                                 >(
                                     (*(__majit_arr_obj as *const #struct_path)).#member,
                                 );
-                                let __majit_arr_items = (__majit_arr_block as *mut u8).add(
-                                    core::mem::offset_of!(#header, items),
-                                ) as *mut #element;
+                                let __majit_arr_items = #items;
                                 *__majit_arr_items.add(__majit_arr_idx as usize)
                             }
                         }

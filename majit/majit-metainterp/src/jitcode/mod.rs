@@ -1346,7 +1346,9 @@ impl std::fmt::Display for JitCode {
 /// function so the call sites can keep `jitcode.trailing_return_info()`
 /// syntax via the existing trait impl below.
 pub trait JitCodeRuntimeExt {
-    /// Inspect the trailing typed return opcode of a helper jitcode.
+    /// The caller needs only the result bank, including for an inline constant.
+    fn trailing_return_kind(&self) -> Option<JitArgKind>;
+    /// Result bank and source register of a register-backed return.
     fn trailing_return_info(&self) -> Option<(JitArgKind, u16)>;
 }
 
@@ -1437,6 +1439,15 @@ pub fn is_inline_call_opcode(opcode: u8) -> bool {
 }
 
 impl JitCodeRuntimeExt for JitCode {
+    fn trailing_return_kind(&self) -> Option<JitArgKind> {
+        // assembler.py USE_C_FORM includes int_return. Its signed byte is
+        // a value, so it cannot be returned as a source register.
+        match self.try_body()?.code.as_slice() {
+            [.., insns::BC_INT_RETURN_C, _] => Some(JitArgKind::Int),
+            _ => self.trailing_return_info().map(|(kind, _)| kind),
+        }
+    }
+
     fn trailing_return_info(&self) -> Option<(JitArgKind, u16)> {
         let body = self.try_body()?;
         let code = &body.code;
@@ -1533,6 +1544,20 @@ impl JitCode {
 mod tests {
     use super::*;
     use majit_jitcode::jitcode::{JitCode as BuildJitCode, JitCodeBody as BuildJitCodeBody};
+
+    #[test]
+    fn pipeline_constant_return_has_an_int_result_without_a_register() {
+        for byte in [0, 127, 128, insns::BC_VOID_RETURN, 255] {
+            let code = BuildJitCode::new("constant_return");
+            code.set_body(BuildJitCodeBody {
+                code: vec![insns::BC_INT_RETURN_C, byte],
+                ..Default::default()
+            });
+            let code = JitCode::from_canonical(code);
+            assert_eq!(code.trailing_return_kind(), Some(JitArgKind::Int));
+            assert_eq!(code.trailing_return_info(), None);
+        }
+    }
 
     #[test]
     fn resolved_call_entry_reuses_its_descriptor_and_preserves_result_abi() {

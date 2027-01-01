@@ -2134,8 +2134,8 @@ impl<'c> Lowerer<'c> {
                             // `InferenceFailureMode::Panic` the enclosing
                             // builder has no `None` to return and this stays a
                             // panic, as every other rejection there does.
-                            let (__sub_return_kind, _) =
-                                match __sub_jitcode.trailing_return_info() {
+                            let __sub_return_kind =
+                                match __sub_jitcode.trailing_return_kind() {
                                     Some(__info) => __info,
                                     None => {
                                         #untyped_return
