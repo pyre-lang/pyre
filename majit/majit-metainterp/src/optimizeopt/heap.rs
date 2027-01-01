@@ -521,6 +521,11 @@ impl ArrayCachedItem {
         // once in case box1 and box2 alias).
         let b1 = ctx.resolve_operand_operand(box1);
         let b2 = ctx.resolve_operand_operand(box2);
+        let both_arrays = b1.with_ptr_info(|info| matches!(info, Some(PtrInfo::Array(_))))
+            && b2.with_ptr_info(|info| matches!(info, Some(PtrInfo::Array(_))));
+        if !both_arrays {
+            return false;
+        }
         let lb1 = ctx
             .with_ptr_info_mut(&b1, |info| match info {
                 PtrInfo::Array(a) => Some(a.getlenbound_rc(&ctx.arena)),
@@ -9625,6 +9630,42 @@ mod tests {
         assert!(
             super::ArrayCachedItem::_cannot_alias_via_content(&op1_box, &op2_box, &mut ctx),
             "arrays with different constant at index 1 cannot alias"
+        );
+    }
+
+    #[test]
+    fn test_cannot_alias_via_classes_or_lengths_skips_lenbound_init_for_mixed_infos() {
+        let _test_gil = crate::test_gil();
+        use crate::optimizeopt::OptContext;
+        use crate::optimizeopt::info::ArrayPtrInfo;
+
+        let mut ctx = OptContext::with_inputarg_types(64, &[Type::Ref, Type::Ref]);
+        let arr_box = ctx.inputargs[0].clone();
+        let other_box = ctx.inputargs[1].clone();
+        ctx.set_ptr_info(
+            &arr_box,
+            PtrInfo::Array(ArrayPtrInfo {
+                descr: descr(51),
+                lenbound: None,
+                items: Vec::new(),
+                last_guard_pos: -1,
+            }),
+        );
+        ctx.set_ptr_info(&other_box, PtrInfo::nonnull());
+
+        assert!(
+            !super::ArrayCachedItem::_cannot_alias_via_classes_or_lengths(
+                &arr_box, &other_box, &mut ctx
+            ),
+            "mixed Array vs non-Array must return UNKNOWN_ALIAS (false)"
+        );
+        let arr_lenbound_is_none = arr_box.with_ptr_info(|info| match info {
+            Some(PtrInfo::Array(a)) => a.lenbound.is_none(),
+            _ => false,
+        });
+        assert!(
+            arr_lenbound_is_none,
+            "heap.py ArrayCachedItem._cannot_alias_via_classes_or_lengths must check both infos before calling getlenbound"
         );
     }
 
