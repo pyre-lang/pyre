@@ -6222,34 +6222,21 @@ fn forwarded_shell_base(
             .inputargs
             .iter()
             .position(|arg| arg == var)?;
-        let preds = graph.predecessors(BlockId(block));
-        if preds.is_empty() {
-            return None;
-        }
+        // mkentrymap ignores match arms detached by the caller rewrite.
         let mut base: Option<String> = None;
-        for pred in preds {
-            let mut found_link = false;
-            for link in graph.blocks[pred.0]
-                .exits
-                .iter()
-                .filter(|link| link.target == BlockId(block))
+        for (pred, exit) in reachable_predecessor_exits(graph, block) {
+            let link = &graph.blocks[pred].exits[exit];
+            let LinkArg::Value(incoming) = link.args.get(slot)? else {
+                return None;
+            };
+            let incoming_base =
+                forwarded_shell_base(graph, pred, incoming, spec, ok_payloads, seen)?;
+            if let Some(prev) = &base
+                && prev != &incoming_base
             {
-                let LinkArg::Value(incoming) = link.args.get(slot)? else {
-                    return None;
-                };
-                let incoming_base =
-                    forwarded_shell_base(graph, pred.0, incoming, spec, ok_payloads, seen)?;
-                if let Some(prev) = &base
-                    && prev != &incoming_base
-                {
-                    return None;
-                }
-                base = Some(incoming_base);
-                found_link = true;
-            }
-            if !found_link {
                 return None;
             }
+            base = Some(incoming_base);
         }
         base
     })()?;
@@ -6423,43 +6410,30 @@ fn stored_field_shell_base(
             .inputargs
             .iter()
             .position(|arg| aliases.iter().any(|alias| alias == arg))?;
-        let preds = graph.predecessors(BlockId(block));
-        if preds.is_empty() {
-            return None;
-        }
+        // mkentrymap ignores match arms detached by the caller rewrite.
         let mut found_base: Option<String> = None;
-        for pred in preds {
-            let mut found_link = false;
-            for link in graph.blocks[pred.0]
-                .exits
-                .iter()
-                .filter(|link| link.target == BlockId(block))
+        for (pred, exit) in reachable_predecessor_exits(graph, block) {
+            let link = &graph.blocks[pred].exits[exit];
+            let LinkArg::Value(incoming) = link.args.get(slot)? else {
+                return None;
+            };
+            let incoming_base = stored_field_shell_base(
+                graph,
+                pred,
+                graph.blocks[pred].operations.len(),
+                incoming,
+                field,
+                spec,
+                ok_payloads,
+                seen,
+                field_seen,
+            )?;
+            if let Some(prev) = &found_base
+                && prev != &incoming_base
             {
-                let LinkArg::Value(incoming) = link.args.get(slot)? else {
-                    return None;
-                };
-                let incoming_base = stored_field_shell_base(
-                    graph,
-                    pred.0,
-                    graph.blocks[pred.0].operations.len(),
-                    incoming,
-                    field,
-                    spec,
-                    ok_payloads,
-                    seen,
-                    field_seen,
-                )?;
-                if let Some(prev) = &found_base
-                    && prev != &incoming_base
-                {
-                    return None;
-                }
-                found_base = Some(incoming_base);
-                found_link = true;
-            }
-            if !found_link {
                 return None;
             }
+            found_base = Some(incoming_base);
         }
         found_base
     })();
