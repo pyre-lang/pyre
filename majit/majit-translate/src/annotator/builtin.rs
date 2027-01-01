@@ -2175,18 +2175,10 @@ fn ptr_null_constant(
                     "ptr::null()/ptr::null_mut() take no arguments",
                 ));
             };
-            // `llannotation.py` `lltype_to_annotation` answers `SomePtr`
-            // for `Ptr(GcArray)`. Here `project_struct_field_type` types
-            // every such array pointer as the wrapper's shared SomeList,
-            // so the null takes that annotation too: a `SomePtr` does not
-            // union with it. `getuniqueclassdef_for_struct_root` refuses
-            // the wrapper (`struct_root_is_gcarray_ptr_wrapper`) and
-            // would yield a classdef-less SomeInstance.
-            // `SomeList.can_be_none` is True (`model.py`), so a null is a
-            // valid value of the list (`rlist.py`
-            // `AbstractBaseListRepr.convert_const(None)`).
-            if let Some(s_list) = bk.gcarray_wrapper_ptr_annotation(spelling) {
-                return Ok(s_list);
+            // `llannotation.py` `lltype_to_annotation`: nullptr(T) and a
+            // live pointer to T have the same annotation.
+            if let Some(s_ptr) = bk.gcarray_wrapper_ptr_annotation(spelling) {
+                return Ok(s_ptr);
             }
             match bk.getuniqueclassdef_for_struct_root(spelling) {
                 Ok(classdef) => Ok(SomeValue::Instance(super::model::SomeInstance::new(
@@ -2694,11 +2686,8 @@ fn project_cast_root(
     // (`Bookkeeper.newlist` / `getlistdef`). `project_struct_field_type`
     // mints a fresh list, and the next reflow's `setbinding` refuses it:
     // the new list does not contain the one already bound.
-    // Named structs that *model* as a list (`FixedObjectArray._items`)
-    // keep the attribute identity (`ClassDef.about_attribute`); rebinding
-    // those to `getlistdef` of the CAST position makes
-    // `enforce_signature_return` see two ListDefs (`signature.py`
-    // `s_sig.contains`, `listdef.py` `same_as`).
+    // Named array casts already use stable_projected_root at this
+    // position. Separate fields and allocation sites have distinct lists.
     if let SomeValue::List(list) = &projected
         && bk.position_entered.get()
         && majit_ir::descr::is_list_container_spelling(root)
@@ -2897,8 +2886,7 @@ fn cast_instance_intrinsic(
                 // (`_prim_direct_read` / `_direct_write`); a manufactured
                 // view must not be foldable. Tuple `wrappeditems[*]` recovers
                 // PURE through `rewrite_op_getarrayitem` `from_star_field`.
-                // Named-struct list models (`FixedObjectArray._items`) keep
-                // the intern ListDef.
+                // Named fixed arrays keep the list of this cast site.
                 if majit_ir::descr::is_list_container_spelling(&root) {
                     list.listdef.mutate()?;
                 }
@@ -4976,13 +4964,8 @@ mod tests {
         assert!(merged_i.can_be_none, "union is nullable");
     }
 
-    /// Spelled `null_mut` of a declared-Gc `{integer, [T; 0]}` wrapper
-    /// is the SomeList `project_struct_field_type` already builds
-    /// (`llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)`).
-    /// `unionof` with that projection is the same list
-    /// (`annmodel.SomeList.noneify`).
     #[test]
-    fn spelled_gcarray_wrapper_null_is_somelist() {
+    fn spelled_gcarray_wrapper_null_is_typed_pointer() {
         use crate::annotator::model::{SomeObjectTrait, SomeValue, unionof};
         use crate::flowspace::model::{ConstValue, Constant};
         use crate::front::StructFieldRegistry;
@@ -5007,29 +4990,13 @@ mod tests {
         s_ty.set_const_box(Constant::new(ConstValue::byte_str("storage::ObjBlock")));
         let s_null = ptr_null_constant(&bk, &[Some(s_ty)], &std::collections::HashMap::new())
             .expect("spelled gcarray-wrapper null_mut");
-        let SomeValue::List(null_list) = &s_null else {
-            panic!("spelled wrapper null_mut must be SomeList, got {s_null:?}");
-        };
-        assert!(
-            s_null.can_be_none(),
-            "SomeList.can_be_none is True, got {s_null:?}"
-        );
-        let projected = bk.project_struct_field_type("*mut storage::ObjBlock");
-        let SomeValue::List(projected_list) = &projected else {
-            panic!("*mut wrapper must project SomeList, got {projected:?}");
-        };
-        assert!(
-            null_list.listdef.same_as(&projected_list.listdef),
-            "null and field projection must share the wrapper ListDef"
-        );
-        let merged = unionof([&s_null, &projected]).expect("null ∪ projected SomeList");
-        let SomeValue::List(merged_list) = &merged else {
-            panic!("union must stay SomeList, got {merged:?}");
-        };
-        assert!(
-            merged_list.listdef.same_as(&projected_list.listdef),
-            "unionof(null, projected) must be that SomeList"
-        );
+        assert!(matches!(s_null, SomeValue::Ptr(_)));
+        assert!(!s_null.can_be_none());
+        let projected = bk
+            .gcarray_wrapper_ptr_annotation("*mut storage::ObjBlock")
+            .unwrap();
+        assert_eq!(s_null, projected);
+        assert_eq!(unionof([&s_null, &projected]).unwrap(), projected);
     }
 
     /// Spelled `null_fn` is `s_None`; it noneifies a function-PBC
@@ -7456,9 +7423,6 @@ mod tests {
 
     #[test]
     fn cast_instance_intrinsic_instance_to_itemsblock_root_is_list() {
-        // Reverse of List→PyObject: dest ItemsBlock is the two-field
-        // `{capacity, [PyObjectRef; 0]}` GcArray `project_struct_field_type`
-        // models as SomeList (`FixedSizeListRepr`).
         use crate::front::StructFieldRegistry;
         let bk = bk();
         let mut reg = StructFieldRegistry::default();
@@ -9377,11 +9341,7 @@ mod tests {
     }
 
     #[test]
-    fn cast_instance_intrinsic_fixed_object_array_keeps_intern_listdef() {
-        // `FixedObjectArray._items` is the class-attr ListDef
-        // (`ClassDef.about_attribute`). CAST dest must not rebind it to
-        // `Bookkeeper.getlistdef` of the op (`signature.py`
-        // `enforce_signature_return` / `listdef.py` `same_as`).
+    fn cast_instance_intrinsic_fixed_object_array_is_position_local() {
         use crate::annotator::bookkeeper::PositionKey;
         use crate::front::StructFieldRegistry;
         let bk = bk();
@@ -9402,68 +9362,50 @@ mod tests {
         );
         reg.note_declared_gc_name("pyre_object::object_array::FixedObjectArray");
         bk.set_struct_fields(Rc::new(reg));
-        let intern =
-            bk.project_struct_field_type("*mut pyre_object::object_array::FixedObjectArray");
-        let intern2 =
-            bk.project_struct_field_type("*mut pyre_object::object_array::FixedObjectArray");
-        let SomeValue::List(intern_list) = &intern else {
-            panic!("*mut FixedObjectArray intern must be SomeList, got {intern:?}");
-        };
-        let SomeValue::List(intern_list2) = &intern2 else {
-            panic!("second intern must be SomeList, got {intern2:?}");
-        };
-        assert!(
-            intern_list.listdef.same_as(&intern_list2.listdef),
-            "two intern projections of *mut FixedObjectArray share one ListDef"
-        );
-        let _guard = bk.at_position(Some(PositionKey::new(4, 5, 6)));
+        let guard = bk.at_position(Some(PositionKey::new(4, 5, 6)));
         let s_ptr = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
         let s_root = bk
             .immutablevalue(&ConstValue::byte_str(
                 "*mut pyre_object::object_array::FixedObjectArray",
             ))
             .expect("FixedObjectArray root constant");
-        let out = call_builtin(
-            &bk,
-            crate::runtime_names::shims::CAST_INSTANCE,
-            &[Some(s_ptr), Some(s_root)],
-            &no_kwds(),
-        )
-        .expect("CAST dest of *mut FixedObjectArray");
-        let SomeValue::List(cast_list) = out else {
-            panic!("CAST dest must be SomeList, got {out:?}");
+        let cast = || {
+            let SomeValue::List(list) = call_builtin(
+                &bk,
+                crate::runtime_names::shims::CAST_INSTANCE,
+                &[Some(s_ptr.clone()), Some(s_root.clone())],
+                &no_kwds(),
+            )
+            .unwrap() else {
+                panic!("expected fixed list")
+            };
+            list.listdef
         };
-        assert!(
-            intern_list.listdef.same_as(&cast_list.listdef),
-            "CAST dest of FixedObjectArray must keep intern ListDef"
-        );
-        assert!(
-            !cast_list.listdef.same_as(&bk.getlistdef(None)),
-            "CAST dest must not rebind FixedObjectArray onto getlistdef"
-        );
-        // `object_items_list_ptr_null_cast` names the bare class root.
+        let first = cast();
+        assert!(first.same_as(&cast()));
+        drop(guard);
+        let _other = bk.at_position(Some(PositionKey::new(4, 5, 7)));
+        let second = cast();
+        assert!(!first.same_as(&second));
+        first.mutate().unwrap();
+        assert!(!second.listitem_rc().borrow().mutated);
+
+        // The bare root of a null cast must still join the live list.
+        let bare = bk
+            .immutablevalue(&ConstValue::byte_str(
+                "pyre_object::object_array::FixedObjectArray",
+            ))
+            .unwrap();
         let null = call_builtin(
             &bk,
             crate::runtime_names::shims::CAST_INSTANCE,
-            &[
-                Some(SomeValue::Instance(SomeInstance::new(
-                    None,
-                    true,
-                    Default::default(),
-                ))),
-                Some(
-                    bk.immutablevalue(&ConstValue::byte_str(
-                        "pyre_object::object_array::FixedObjectArray",
-                    ))
-                    .expect("bare FixedObjectArray root constant"),
-                ),
-            ],
+            &[Some(s_ptr), Some(bare)],
             &no_kwds(),
         )
-        .expect("NULL dest of *mut FixedObjectArray");
-        let merged = crate::annotator::model::union(&null, &intern)
-            .expect("NULL FixedObjectArray unions with the live list");
-        assert!(matches!(merged, SomeValue::List(_)), "got {merged:?}");
+        .unwrap();
+        let live = SomeValue::List(crate::annotator::model::SomeList::new(second));
+        let merged = crate::annotator::model::union(&null, &live).unwrap();
+        assert!(matches!(merged, SomeValue::List(_)));
     }
 
     fn some_list_of_object(bk: &Rc<Bookkeeper>) -> SomeValue {

@@ -5846,11 +5846,10 @@ fn residual_return_annotation(
         .or_else(|| crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in("fn", None));
     }
     // Tuple element stamped by `gcarray_wrapper_residual_ptr_token`.
-    // `gcarray_wrapper_ptr_annotation` is the field-row wrapper
-    // (`SomeList` or scalar `SomePtr`, `llannotation.py`
-    // `lltype_to_annotation`). `project_struct_field_type` also covers a
-    // `GcArray<ITEM>` array id (`gcarray_identity_annotation`). Only
-    // List and Ptr are that projection. Anything else, including the
+    // The low-level array pointer keeps its ITEM type (`llannotation.py`
+    // `lltype_to_annotation`). An explicit source container is handled by
+    // `gcarray_item_tuple_annotation`. Unresolved layouts can still have
+    // a list projection. Anything else, including the
     // no-bookkeeper admission shell, is the classdef-less instance
     // `"ref"` already returns: a `None` shell makes `install_source_graph`
     // look inside the residual.
@@ -6273,10 +6272,9 @@ fn declared_return_annotation(
 /// `model.py` `SomeTuple` of a declared tuple result with a `GcArray` pointer
 /// item (`FunctionGraph::return_container_root` is its `(A,B)` spelling).
 ///
-/// `llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)` is what a null
-/// of that type and a field of that type are annotated with
-/// (`Bookkeeper::gcarray_wrapper_ptr_annotation`). Every other item keeps the
-/// annotation of its FUNC.RESULT token.
+/// `kwargsdict.py` `view_as_kwargs` returns two independent fixed lists.
+/// The source container spelling preserves this distinction from the
+/// low-level FUNC.RESULT used when no container is declared.
 fn gcarray_item_tuple_annotation(
     registry: &CallRegistry,
     graph: &LegacyGraph,
@@ -6299,7 +6297,8 @@ fn gcarray_item_tuple_annotation(
         .into_iter()
         .zip(tokens)
         .map(|(spelling, token)| {
-            bk.gcarray_wrapper_ptr_annotation(spelling)
+            bk.gcarray_wrapper_items(spelling)
+                .map(|_| bk.project_struct_field_type(spelling))
                 .or_else(|| raw_ptr_token_annotation(registry, Some(token)))
                 .or_else(|| residual_return_annotation(Some(token), Some(bk)))
         })
@@ -29391,10 +29390,9 @@ mod tests {
         }
     }
 
-    /// `llannotation.py` `lltype_to_annotation(FUNC.RESULT)` keeps the item
-    /// types of a tuple result, so `(null, null)` unions with it.
+    /// `kwargsdict.py` `view_as_kwargs` copies two lists independently.
     #[test]
-    fn declared_tuple_of_gcarray_pointers_keeps_the_item_lists() {
+    fn declared_gcarray_tuple_keeps_independent_source_lists() {
         use crate::annotator::model::{SomeTuple, SomeValue, union};
         use crate::front::StructFieldRegistry;
 
@@ -29430,21 +29428,16 @@ mod tests {
         let SomeValue::Tuple(tuple) = &s_result else {
             panic!("a tuple result is SomeTuple, got {s_result:?}");
         };
-        assert!(
-            matches!(
-                tuple.items.as_slice(),
-                [
-                    SomeValue::List(_),
-                    SomeValue::List(_),
-                    SomeValue::Integer(_)
-                ]
-            ),
-            "got {:?}",
-            tuple.items
-        );
-        let s_null = bk
-            .gcarray_wrapper_ptr_annotation(ARRAY)
-            .expect("null of the array pointer");
+        let [
+            SomeValue::List(keys),
+            SomeValue::List(values),
+            SomeValue::Integer(_),
+        ] = tuple.items.as_slice()
+        else {
+            panic!("expected two lists and an integer, got {:?}", tuple.items);
+        };
+        assert!(!keys.listdef.same_as(&values.listdef));
+        let s_null = crate::annotator::model::s_none();
         let s_nulls = SomeValue::Tuple(SomeTuple::new(vec![
             s_null.clone(),
             s_null,
@@ -29454,7 +29447,7 @@ mod tests {
     }
 
     #[test]
-    fn gcarray_wrapper_pair_residual_is_list_tuple() {
+    fn gcarray_wrapper_pair_residual_is_pointer_tuple() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::annotator::model::{SomeValue, union};
         use crate::front::StructFieldRegistry;
@@ -29512,21 +29505,17 @@ mod tests {
             .gcarray_wrapper_ptr_annotation("*mut pyre_object::object_array::FixedObjectArray")
             .expect("FixedObjectArray projects");
         for item in &tuple.items {
-            let SomeValue::List(list) = item else {
-                panic!("wrapper item must be SomeList, got {item:?}");
-            };
-            let SomeValue::List(intern_list) = &intern else {
-                panic!("intern must be SomeList");
-            };
-            assert!(
-                list.listdef.same_as(&intern_list.listdef),
-                "residual item shares the intern ListDef"
-            );
+            assert!(matches!(item, SomeValue::Ptr(_)));
+            assert_eq!(item, &intern);
         }
-        let merged = union(&shell, &shell).expect("list tuple unions with itself");
+        let merged = union(&shell, &shell).expect("pointer tuple unions with itself");
         assert!(matches!(merged, SomeValue::Tuple(_)), "got {merged:?}");
-        // The bug: classdef-less Tuple<ref,ref> does not union with the list tuple.
-        assert!(union(&object_shell, &shell).is_err());
+        // A different array ITEM must still be rejected at the join
+        // (`llannotation.py` pairtype(SomePtr, SomePtr).union).
+        let scalar =
+            residual_return_annotation(Some("Tuple<GcArray<i64>,GcArray<i64>>"), Some(&bk))
+                .unwrap();
+        assert!(union(&scalar, &shell).is_err());
     }
 
     #[test]
@@ -29568,7 +29557,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_raw_and_gcarray_wrapper_tuple_decodes_the_list_item() {
+    fn mixed_raw_and_gcarray_wrapper_tuple_decodes_the_pointer_item() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::annotator::model::SomeValue;
         use crate::front::StructFieldRegistry;
@@ -29603,17 +29592,13 @@ mod tests {
             "raw:CCHARP stays SomePtr, got {:?}",
             tuple.items[0]
         );
-        let SomeValue::List(list) = &tuple.items[1] else {
-            panic!("wrapper item must be SomeList, got {:?}", tuple.items[1]);
-        };
+        assert!(matches!(tuple.items[1], SomeValue::Ptr(_)));
         let intern = registry
             .bookkeeper()
             .gcarray_wrapper_ptr_annotation("*mut pyre_object::object_array::FixedObjectArray")
             .expect("FixedObjectArray projects");
-        let SomeValue::List(intern_list) = intern else {
-            panic!("intern must be SomeList");
-        };
-        assert!(list.listdef.same_as(&intern_list.listdef));
+        assert_eq!(tuple.items[1], intern);
+        assert_ne!(tuple.items[0], tuple.items[1]);
     }
 
     #[test]
