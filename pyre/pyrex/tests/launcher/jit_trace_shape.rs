@@ -617,7 +617,7 @@ print(f('latin1', 'latin1'))
 print(f('  UTF ...8!', 'UTF_...8'))
 "#,
     );
-    assert_eq!(stdout.trim(), "latin1\nUTF_...8");
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), ["latin1", "UTF_...8"]);
     assert!(matches!(
         classify(&stderr),
         Shape::Peeled | Shape::SimpleLoop
