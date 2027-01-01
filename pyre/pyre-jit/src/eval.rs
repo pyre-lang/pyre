@@ -6821,6 +6821,7 @@ fn walk_rescan_tls_exception_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)
     walk_jit_exc_value(visitor);
     walk_bh_last_exc_value(visitor);
     walk_guard_exc_value(visitor);
+    pyre_interpreter::baseobjspace::walk_pending_callback_carrier(visitor);
 }
 
 /// The exceptions no thread owns, as one root source.

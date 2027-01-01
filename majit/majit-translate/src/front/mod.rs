@@ -93,6 +93,7 @@ pub(crate) mod repr_binding;
 pub(crate) mod result_exc;
 pub(crate) mod result_map_err;
 pub(crate) mod rfloat_call;
+pub(crate) mod rpyexc_check;
 pub(crate) mod saturating_intrinsic;
 pub(crate) mod saturating_mul;
 pub mod semantic;

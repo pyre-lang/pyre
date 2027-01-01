@@ -5011,10 +5011,9 @@ pub unsafe fn w_dict_store_object_strategy_checked(
 ///
 /// Returns `0` when the entry was written, `1` when a comparison left the
 /// builtin ladder and the caller must rerun through
-/// [`w_dict_object_setitem_reentrant`], and `-1` when `__hash__` or `__eq__`
-/// raised. The concrete exception stays in the pending dict-key slot.
-/// `hash_known == 0` hashes `key` once and writes that digest to `hash_out`
-/// so the reentrant retry does not call `__hash__` again.
+/// [`w_dict_object_setitem_reentrant`], and `-1` when `__eq__` raised or
+/// the insert failed. The concrete exception stays in the pending dict-key slot.
+/// `hash` is the digest of `key`.
 ///
 /// The table probe is residual (`@jit.dont_look_inside`, `rlib/jit.py`): the
 /// entry array and the `ObjectKey` pair stay inside this leaf, and the
@@ -5022,30 +5021,19 @@ pub unsafe fn w_dict_store_object_strategy_checked(
 /// word-ABI trampoline is emitted.
 ///
 /// # Safety
-/// `obj` must point to a valid `W_DictObject`. `hash_out` must be non-null.
-/// When `hash_known != 0`, `hash` is the digest `key` was stored under.
+/// `obj` must point to a valid `W_DictObject`. `hash` is the digest of `key`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_object_setitem_callback_free(
     obj: *mut PyObject,
     key: *mut PyObject,
     hash: i64,
-    hash_known: i64,
     value: *mut PyObject,
-    hash_out: *mut i64,
 ) -> i64 {
     debug_assert!(!value.is_null(), "w_dict_store_object_strategy: null value");
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::pin_roots(&[obj, value]);
     let value_slot = obj_slot + 1;
-    let (object_key, hash) = if hash_known != 0 {
-        (object_key_hashed(key), hash)
-    } else {
-        match object_key_for_checked(object_dict_table(obj), key) {
-            Ok(pair) => pair,
-            Err(_) => return -1,
-        }
-    };
-    *hash_out = hash;
+    let object_key = object_key_hashed(key);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let value = crate::gc_roots::shadow_stack_get(value_slot);
     if let Some(result) = callback_free_dict_op!({
@@ -5127,29 +5115,36 @@ unsafe fn w_dict_store_object_strategy_checked_inner(
     hash_known: i64,
 ) -> Result<(), DictKeyError> {
     debug_assert!(!value.is_null(), "w_dict_store_object_strategy: null value");
-    // `ll_dict_setitem`: one callback-free bucket scan, then the paranoia
-    // restart when a comparison leaves the builtin ladder. Both probes are
-    // residual leaves; this function only branches on the status word.
+    // `ll_dict_setitem`: `d.keyhash(key)`, then one callback-free bucket
+    // scan, then the paranoia restart when a comparison leaves the builtin
+    // ladder. Both probes are residual leaves; this function only branches
+    // on the status word.
     // The digest arrives as a word. Matching `Option<i64>` is a classdef-less
     // `__pos_0` read, which phase A cannot lower.
-    let mut keyhash = hash;
-    // `ll_dict_setitem` keeps `d`, `key` and `value` live across
-    // `d.keyhash(key)`: the probe can run `__hash__` and collect, so the
-    // reentrant step reads the words back from the roots.
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::pin_roots(&[obj, key, value]);
-    let probed =
-        w_dict_object_setitem_callback_free(obj, key, keyhash, hash_known, value, &mut keyhash);
+    let hash = if hash_known != 0 {
+        hash
+    } else {
+        let (_, hash) = object_key_for_checked(object_dict_table(obj), key)?;
+        hash
+    };
+    // `d.keyhash(key)` can run `__hash__` and collect.
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
+    let value = crate::gc_roots::shadow_stack_get(obj_slot + 2);
+    let probed = w_dict_object_setitem_callback_free(obj, key, hash, value);
     if probed < 0 {
         return Err(DictKeyError);
     }
     if probed == 0 {
         return Ok(());
     }
+    // The probe can collect; the reentrant step reads the words back.
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
     let value = crate::gc_roots::shadow_stack_get(obj_slot + 2);
-    if w_dict_object_setitem_reentrant(obj, key, keyhash, value) < 0 {
+    if w_dict_object_setitem_reentrant(obj, key, hash, value) < 0 {
         return Err(DictKeyError);
     }
     Ok(())
@@ -5171,10 +5166,9 @@ unsafe fn w_module_dict_object_setitem_hashed(
     hash: i64,
     value: PyObjectRef,
 ) -> i64 {
-    let mut keyhash = hash;
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::pin_roots(&[obj, key, value]);
-    let probed = w_dict_object_setitem_callback_free(obj, key, keyhash, 1, value, &mut keyhash);
+    let probed = w_dict_object_setitem_callback_free(obj, key, hash, value);
     if probed < 0 {
         return -1;
     }
@@ -5184,7 +5178,7 @@ unsafe fn w_module_dict_object_setitem_hashed(
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
     let value = crate::gc_roots::shadow_stack_get(obj_slot + 2);
-    w_dict_object_setitem_reentrant(obj, key, keyhash, value)
+    w_dict_object_setitem_reentrant(obj, key, hash, value)
 }
 
 /// Internal helper: `ModuleDictStrategy::setitem` body for pyre's

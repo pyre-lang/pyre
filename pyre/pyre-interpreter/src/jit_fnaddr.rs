@@ -8659,15 +8659,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // `rordereddict.py ll_dict_setitem` callback-free / reentrant probes
     // (`@jit.dont_look_inside`, `rlib/jit.py`).
-    publish_upa6(
+    upa4!(
         &mut entries,
         "pyre_object::dictmultiobject::w_dict_object_setitem_callback_free",
         "pyre_object::w_dict_object_setitem_callback_free",
-        |obj, key, hash, hash_known, value, hash_out| unsafe {
-            pyre_object::dictmultiobject::w_dict_object_setitem_callback_free(
-                obj, key, hash, hash_known, value, hash_out,
-            )
-        },
         pyre_object::dictmultiobject::w_dict_object_setitem_callback_free,
     );
     upa4!(

@@ -10411,8 +10411,10 @@ fn place_is_native_vec_header(place: &Place, mark: &[bool], llbc: &Llbc) -> bool
 /// header rather than a 16-byte GC `ListRepr` `Vec<T>` local: `*mut Vec<T>` /
 /// `*const Vec<T>`, `&Vec<T>` / `&mut Vec<T>` parameters or call results
 /// (`w_bytearray_vec_mut`, `w_array_vec_mut`), and aliases/reborrows derived
-/// from them (`&*ba.data`). Owned `Adt(Vec<T>)` locals and `&owned_local`
-/// borrows stay `false`.
+/// from them (`&*ba.data`). A `&mut [u8]` that is `Vec::as_mut_slice` /
+/// `deref_mut` of such a header, or a whole copy / reborrow of one, is the
+/// same header word ([`tyref_is_mut_u8_slice`]). Owned `Adt(Vec<T>)` locals
+/// and `&owned_local` borrows stay `false`.
 pub(in crate::front::mir) fn native_vec_header_locals(
     body: &Unstructured,
     llbc: &Llbc,
@@ -10444,6 +10446,21 @@ pub(in crate::front::mir) fn native_vec_header_locals(
     while changed {
         changed = false;
         for bb in body.body() {
+            if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+                && let PlaceKind::Local(dest) = call.dest.kind
+                && let dest = dest as usize
+                && dest < n
+                && !native[dest]
+                && tyref_is_mut_u8_slice(&call.dest.ty, llbc)
+                && let CallFunc::Regular(reg) = &call.func
+                && regular_call_name_path(reg, llbc)
+                    .is_some_and(|path| path_is_vec_slice_view(&path))
+                && let Some(Operand::Copy(vec) | Operand::Move(vec)) = call.args.first()
+                && place_is_native_vec_header(vec, &native, llbc)
+            {
+                native[dest] = true;
+                changed = true;
+            }
             for st in &bb.statements {
                 let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() else {
                     continue;
@@ -10453,6 +10470,16 @@ pub(in crate::front::mir) fn native_vec_header_locals(
                 };
                 let dest = dest as usize;
                 if dest >= n || native[dest] {
+                    continue;
+                }
+                if tyref_is_mut_u8_slice(&place.ty, llbc) {
+                    if whole_local_copy_source(rvalue)
+                        .or_else(|| atomic_pure_reborrow_source(rvalue))
+                        .is_some_and(|src| native.get(src).copied().unwrap_or(false))
+                    {
+                        native[dest] = true;
+                        changed = true;
+                    }
                     continue;
                 }
                 if !(tyref_is_raw_ptr_native_kind_none_vec(&place.ty, llbc)

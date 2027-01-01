@@ -185,25 +185,17 @@ fn scalar_pointer_params_match_int_callers() {
     let callback = lower_function(llbc, "dictmultiobject::w_dict_object_setitem_callback_free")
         .expect("lower setitem callback");
     let tys = input_types(&callback);
-    assert_eq!(tys.len(), 6, "callback params: {tys:?}");
+    assert_eq!(tys.len(), 4, "callback params: {tys:?}");
     assert!(
         matches!(tys[0], ValueType::Ref(_)),
         "obj: *mut PyObject stays ref, got {:?}",
         tys[0]
     );
     assert!(
-        matches!(tys[1], ValueType::Ref(_)) && matches!(tys[4], ValueType::Ref(_)),
+        matches!(tys[1], ValueType::Ref(_)) && matches!(tys[3], ValueType::Ref(_)),
         "key and value stay ref, got {tys:?}"
     );
-    assert!(
-        int_family(&tys[2]) && int_family(&tys[3]),
-        "hash words stay int, got {tys:?}"
-    );
-    assert!(
-        int_family(&tys[5]),
-        "hash_out: *mut i64 is int, got {:?}",
-        tys[5]
-    );
+    assert!(int_family(&tys[2]), "hash is int, got {tys:?}");
 
     let barrier =
         lower_function(llbc, "gc_hook::try_gc_write_barrier").expect("lower try_gc_write_barrier");
@@ -220,37 +212,6 @@ fn scalar_pointer_params_match_int_callers() {
         int_family(hash_str_tys.first().expect("hash_str_hooked has a param")),
         "*const u8 is int (`rffi.CCHARP`), got {hash_str_tys:?}"
     );
-
-    let caller = lower_function(
-        llbc,
-        "dictmultiobject::w_dict_store_object_strategy_checked_inner",
-    )
-    .expect("lower callback caller");
-    let args = ops(&caller)
-        .find_map(|op| match &op.kind {
-            OpKind::Call { target, args, .. }
-                if call_leaf(target) == Some("w_dict_object_setitem_callback_free") =>
-            {
-                Some(args.clone())
-            }
-            _ => None,
-        })
-        .expect("caller invokes the callback");
-    let hash_out = args[5].as_variable().expect("hash_out value").clone();
-    let hash_word = args[2].as_variable().expect("hash value").clone();
-    assert_ne!(
-        hash_out, hash_word,
-        "hash_out is the address of keyhash, not the hash word"
-    );
-    let produced = root_op(&caller, &hash_out);
-    // `&raw mut *(&mut keyhash)` is spilled to a raw address.
-    // `_rewrite_raw_malloc` types that word Int, the same bank as
-    // `hash_out`. An Input would be the keyhash word (null when
-    // hash_known == 0), which the callee then stores through.
-    match produced {
-        Some(OpKind::RawMalloc { .. }) => {}
-        other => panic!("caller must pass hash_out as the spill pointer, producer {other:?}"),
-    }
 }
 
 /// The key of an `i64` dict is an int word in `hash_of` and `ll_dict_lookup_orig`.

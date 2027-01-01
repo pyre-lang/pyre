@@ -616,15 +616,6 @@ fn real_main() {
                     "runtime_ops",
                     "binary_slice_values_inner",
                 ]),
-                // STORE_SUBSCR of a list slice. The residual
-                // `bh_store_subscr_fn` reaches it, not the portal, so the
-                // descent looks the body up by this graph key
-                // (`specialize.rs try_walker_orthodox_setslice`).
-                majit_translate::CallPath::from_segments([
-                    "pyre_interpreter",
-                    "baseobjspace",
-                    "setitem_list_slice",
-                ]),
                 // STORE_SLICE residual `bh_store_slice_fn`. The portal never
                 // calls this; the descent looks the body up by this graph
                 // key (`specialize.rs try_walker_orthodox_store_slice`).

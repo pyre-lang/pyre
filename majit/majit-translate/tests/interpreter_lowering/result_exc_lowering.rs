@@ -6152,3 +6152,100 @@ fn mapdict_result_after_pending_error_check() {
     }
     assert!(returns > 0);
 }
+
+/// The item store of a `&mut [u8]` over a native
+/// `Vec<u8>` header goes through the `Vec`'s data pointer. The header read as
+/// a GC list gives an items address that is off by the array header.
+#[test]
+fn bytearray_setitem_stores_one_byte_through_the_vec_data_pointer() {
+    let graph = lower_named_with_static_addrs(
+        load_llbc(OBJECT_LLBC),
+        "w_bytearray_setitem",
+        carrier_addrs(),
+    )
+    .expect("w_bytearray_setitem lowers");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    let stores: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::RawStore { itemsize, .. } => Some(*itemsize),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stores, [1], "{}", graph.dump());
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op.kind, OpKind::ArrayWrite { .. })),
+        "{}",
+        graph.dump()
+    );
+    let leaves: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, .. } => target.path_segments()?.last().map(|s| s.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        leaves.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
+        "{leaves:?}"
+    );
+    assert!(
+        !leaves.iter().any(|leaf| leaf.contains("nonmoving_raw_ptr")),
+        "{leaves:?}"
+    );
+}
+
+/// A hash call followed by `rpyexc_occurred()` leaves its block through
+/// `c_last_exception`, and the test is gone.
+#[test]
+fn key_hash_callbacks_leave_through_an_exception_exit() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    for name in [
+        "hash_key_checked",
+        "object_key_for_checked",
+        "object_key_for",
+        "hash_item_space_checked",
+        "hash_item_space",
+    ] {
+        let graph = lower_named_with_static_addrs(llbc, name, carrier_addrs())
+            .unwrap_or_else(|err| panic!("{name} lowers: {err:?}"));
+        let leaf = |kind: &OpKind| match kind {
+            OpKind::Call { target, .. } => target.path_segments()?.last().map(|s| s.to_string()),
+            _ => None,
+        };
+        let hashes: Vec<_> = graph
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.operations.last().is_some_and(|op| {
+                    matches!(
+                        leaf(&op.kind).as_deref(),
+                        Some("space_hash_w" | "ll_keyhash_custom")
+                    )
+                })
+            })
+            .collect();
+        let [hash] = hashes.as_slice() else {
+            panic!("{name}: one block ends in the hash call: {}", graph.dump());
+        };
+        assert_eq!(hash.exitswitch, Some(ExitSwitch::LastException), "{name}");
+        assert!(
+            hash.exits.iter().any(|link| link.catches_all_exceptions()),
+            "{name}"
+        );
+        assert!(
+            !graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| leaf(&op.kind).as_deref() == Some("rpyexc_occurred")),
+            "{name}: {}",
+            graph.dump()
+        );
+    }
+}

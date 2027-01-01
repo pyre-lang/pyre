@@ -10673,37 +10673,26 @@ enum BridgeIterJournalEntry {
 }
 
 thread_local! {
-    /// Undo log for the walked region's eagerly executed list stores:
-    /// `(list, key, displaced_value)` triples pushed by the `STORE_SUBSCR`
-    /// specializations before they mutate the list.  Upstream executes
+    /// Ordered undo log for the walked region's eagerly executed list
+    /// effects, pushed before they mutate the list.  Upstream executes
     /// every traced operation concretely (pyjitpl.py
     /// execute_and_record) and never re-runs the traced region, so the
-    /// walker applies the store at trace time too.  Pyre's transitional
+    /// walker applies the effect at trace time too.  Pyre's transitional
     /// non-commit paths instead RE-RUN the region (the legacy
-    /// replay-from-snapshot), which would re-apply the store against the
-    /// already-mutated heap (a swap re-reads its own output and swaps
-    /// back) — so a walk that does not commit its end state
+    /// replay-from-snapshot), which would re-apply the effect against the
+    /// already-mutated heap — so a walk that does not commit its end state
     /// (`flush_walk_end_state_to_frame`) rolls these entries back in
     /// reverse order, restoring the pre-walk heap the replay expects.  A
     /// committing walk drops the log (the mutation is already applied,
-    /// exactly once).  Dies with the replay paths.  Entries are GC roots
-    /// via [`fbw_store_journal_root_walker`].
-    static FBW_STORE_JOURNAL: std::cell::RefCell<Vec<[pyre_object::PyObjectRef; 3]>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-
-    /// Ordered undo log for eagerly executed list effects. Same transitional
-    /// rationale as [`FBW_STORE_JOURNAL`]: a committing walk drops the log;
-    /// a non-commit walk replays it in reverse push order so several appends
-    /// restore the exact pre-walk list state. Dies with the legacy replay
-    /// paths. Entries' list refs are GC roots via
-    /// [`fbw_store_journal_root_walker`].
+    /// exactly once).  Dies with the replay paths.  Entries' list refs are
+    /// GC roots via [`fbw_store_journal_root_walker`].
     static FBW_LIST_EFFECT_JOURNAL: std::cell::RefCell<Vec<FbwListEffect>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
     /// Undo log for the walked region's eagerly executed module-global
     /// `IntMutableCell` stores: `(cell, intvalue_before)` pairs pushed by the
     /// StoreName/StoreGlobal cell fold before it writes `cell.intvalue` in
-    /// place.  Same rationale as [`FBW_STORE_JOURNAL`] — the walker is the
+    /// place.  Same rationale as [`FBW_LIST_EFFECT_JOURNAL`] — the walker is the
     /// authoritative executor, so a folded store must apply its concrete
     /// effect at walk time (the residual it replaces would have run
     /// `write_cell` via `try_execute_residual_call_via_executor_inner`); a
@@ -10726,7 +10715,7 @@ thread_local! {
     /// from it — advanced, and the replayed tail reports the previous
     /// iteration's data against the next iteration's counters.  Entries restore
     /// the displaced value (or unbind a name the walk created) in reverse push
-    /// order, the way [`FBW_STORE_JOURNAL`] restores list elements.  The
+    /// order, the way [`FBW_LIST_EFFECT_JOURNAL`] rewinds list lengths.  The
     /// displaced value can have lost its only other reference to the store, so
     /// entries are GC roots via [`fbw_store_journal_root_walker`].
     static FBW_NAMESPACE_STORE_JOURNAL: std::cell::RefCell<Vec<FbwNamespaceStore>> =
@@ -10747,7 +10736,7 @@ thread_local! {
     /// applies their concrete effect at walk time
     /// ([`try_walker_lower_exc_info_residual`]) so a following
     /// `get_current_exception` reads the right value.  Same rationale as
-    /// [`FBW_STORE_JOURNAL`]: on a non-commit exit the legacy replay re-runs
+    /// [`FBW_LIST_EFFECT_JOURNAL`]: on a non-commit exit the legacy replay re-runs
     /// the walked region and must find the pre-walk `sys_exc_value`.  Without
     /// this journal an exception that propagates OUT of an except-handler
     /// (the handler body itself raises) aborts the walk BEFORE its paired
@@ -10946,6 +10935,8 @@ enum FbwCellStore {
         size: usize,
         before: Value,
         managed: bool,
+        /// Whether the word is an array item (`setarrayitem_gc`).
+        array_item: bool,
         /// `TracePosition::_count` once the store's op was recorded.  A cut
         /// back past it discards the op, and with it this store
         /// ([`fbw_gc_store_journal_cut`]).
@@ -10999,7 +10990,6 @@ impl FbwNamespaceStore {
 /// [`fbw_state::visit_journalled_frame_roots`], the same helper
 /// [`fbw_state::walk_parked_walk_tls_stack`] calls.
 struct FbwStoreJournalRootArea {
-    stores: *const std::cell::RefCell<Vec<[pyre_object::PyObjectRef; 3]>>,
     list_effects: *const std::cell::RefCell<Vec<FbwListEffect>>,
     cell_stores: *const std::cell::RefCell<Vec<FbwCellStore>>,
     namespace_stores: *const std::cell::RefCell<Vec<FbwNamespaceStore>>,
@@ -11025,7 +11015,6 @@ struct FbwStoreJournalRootArea {
 
 thread_local! {
     static FBW_STORE_JOURNAL_ROOT_AREA: FbwStoreJournalRootArea = FbwStoreJournalRootArea {
-        stores: FBW_STORE_JOURNAL.with(|value| value as *const _),
         list_effects: FBW_LIST_EFFECT_JOURNAL.with(|value| value as *const _),
         cell_stores: FBW_CELL_STORE_JOURNAL.with(|value| value as *const _),
         namespace_stores: FBW_NAMESPACE_STORE_JOURNAL.with(|value| value as *const _),
@@ -11325,12 +11314,6 @@ pub unsafe fn fbw_store_journal_root_walker_area(
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
     let area = unsafe { &*(data as *const FbwStoreJournalRootArea) };
-    let stores = unsafe { &mut *(*area.stores).as_ptr() };
-    for triple in stores.iter_mut() {
-        for slot in triple.iter_mut() {
-            visitor(unsafe { &mut *(slot as *mut pyre_object::PyObjectRef).cast() });
-        }
-    }
     let list_effects = unsafe { &mut *(*area.list_effects).as_ptr() };
     for effect in list_effects.iter_mut() {
         match effect {

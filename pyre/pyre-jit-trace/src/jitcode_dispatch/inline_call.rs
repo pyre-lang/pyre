@@ -7635,8 +7635,8 @@ impl SubWalkRewind {
     /// gateway's rollback arm in [`try_walker_inline_builtin_call`] cannot
     /// flush a `CloseLoop` end after continuing past the rolled-back call.
     /// A mark this descent added is a recorded-but-unexecuted residual
-    /// [`Self::cut`] drops (`fbw_restore_unjournaled_counts`, the same
-    /// restore `decline_frame_locals_setitem` does), so it does not count.
+    /// [`Self::cut`] drops (`fbw_restore_unjournaled_counts`), so it does
+    /// not count.
     pub(crate) fn nothing_applied(&self) -> bool {
         fbw_executed_effect_count() == self.effects_before && !self.unjournaled_before()
     }
@@ -7652,9 +7652,9 @@ impl SubWalkRewind {
     /// Drop this descent's recorded ops and put the unjournaled counts and
     /// `crossed_inline_subwalk` back to the snapshot taken at entry.
     /// Residuals the walk recorded without executing are gone with the cut,
-    /// so the enclosing walk must not keep their poison
-    /// (`decline_frame_locals_setitem`). A recovered decline must not poison
-    /// a later caller-only continuation (`try_adopt_single_frame_blackhole`).
+    /// so the enclosing walk must not keep their poison. A recovered decline
+    /// must not poison a later caller-only continuation
+    /// (`try_adopt_single_frame_blackhole`).
     pub(crate) fn cut<Sym: WalkSym>(&self, ctx: &mut WalkContext<'_, '_, Sym>) {
         cut_declined_subwalk(ctx, self.pre_fold_pos);
         fbw_restore_unjournaled_counts(self.unjournaled_counts_before);
@@ -33228,6 +33228,7 @@ fn apply_test_helper_effect(kind: TestHelperEffectKind) {
                     0,
                     std::mem::size_of::<u64>(),
                     majit_ir::Value::Int(0),
+                    false,
                     u32::MAX / 2,
                 );
             });
@@ -37227,7 +37228,7 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
         match yield_pending_subwalk_frame(frame, pc, is_python_portal)? {}
     }
 
-    let descent_journal_before = fbw_store_journal_len();
+    let descent_journal_before = fbw_cell_store_journal_len();
     let descent_unjournaled_before = fbw_has_unjournaled_effect();
     let mut driver = SubWalkDriver::new(frame, ctx.trace_ctx.get_trace_position());
     let _driver_guard = SubWalkDriverGuard::install(&mut driver.exchange);
@@ -37269,7 +37270,7 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
             if fbw_debug_abort_enabled() {
                 eprintln!(
                     "[subwalk-propagate] jitcode_pc={pc} effects={} unjournaled={} err={error:?}",
-                    fbw_store_journal_len() as i64 - descent_journal_before as i64,
+                    fbw_cell_store_journal_len() as i64 - descent_journal_before as i64,
                     fbw_has_unjournaled_effect() != descent_unjournaled_before,
                 );
             }
