@@ -911,13 +911,11 @@ pub(in crate::front::mir) fn field_store_value(value: Variable, ty: &ValueType) 
         return value;
     }
     let have = FunctionGraph::concretetype_of(&value);
-    if have == want {
-        return value;
-    }
     if have == crate::model::ConcreteType::Unknown {
         FunctionGraph::set_concretetype_of_inline(&value, want);
-        stamp_int_type(&value, ty);
     }
+    // A matching register bank can still be the generic Signed stamp.
+    stamp_int_type(&value, ty);
     value
 }
 
@@ -2900,6 +2898,26 @@ mod tests {
         stamp_and_check(Some(ptr.clone()), ValueType::Bool, Some(ptr.clone()));
         stamp_and_check(Some(ptr.clone()), ValueType::Unsigned, Some(ptr.clone()));
         stamp_and_check(Some(ptr.clone()), ValueType::Int, Some(ptr));
+    }
+
+    #[test]
+    fn field_store_refines_the_integer_bank_without_retyping_a_pointer() {
+        for (ty, exact) in [
+            (ValueType::Bool, LowLevelType::Bool),
+            (ValueType::Unsigned, LowLevelType::Unsigned),
+        ] {
+            for initial in [None, Some(LowLevelType::Signed)] {
+                let var = Variable::new();
+                var.set_concretetype(initial);
+                let stored = super::field_store_value(var.clone(), &ty);
+                assert_eq!(stored, var);
+                assert_eq!(stored.concretetype(), Some(exact.clone()));
+            }
+            let var = Variable::new();
+            let ptr = (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone();
+            var.set_concretetype(Some(ptr.clone()));
+            assert_eq!(super::field_store_value(var, &ty).concretetype(), Some(ptr));
+        }
     }
 
     #[test]

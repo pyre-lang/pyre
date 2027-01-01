@@ -6509,7 +6509,7 @@ pub(crate) fn list_setslice(
         ListStrategy::Bytes => bytes_base_setslice(obj, start, step, slicelength, w_other),
         ListStrategy::Ascii => ascii_base_setslice(obj, start, step, slicelength, w_other),
         ListStrategy::Object => object_base_setslice(obj, start, step, slicelength, w_other),
-        ListStrategy::CPy => cpy_list_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::CPy => switch_to_object_and_setslice(obj, start, step, slicelength, w_other),
     }
 }
 
@@ -6554,8 +6554,10 @@ fn range_list_setslice(
     integer_list_setslice(obj, start, step, slicelength, w_other)
 }
 
-/// `CPyListStrategy.setslice`.
-fn cpy_list_setslice(
+/// `CPyListStrategy.setslice` and the same strategy switch in
+/// `AbstractUnwrappedStrategy.setslice` for an incompatible donor.
+#[inline(never)]
+fn switch_to_object_and_setslice(
     mut obj: PyObjectRef,
     start: i64,
     step: i64,
@@ -6754,7 +6756,6 @@ macro_rules! base_setslice {
             unsafe fn resize(
                 mut obj: PyObjectRef,
                 mut w_other: PyObjectRef,
-                oldsize: i64,
                 start: i64,
                 len2: i64,
                 delta: i64,
@@ -6762,6 +6763,8 @@ macro_rules! base_setslice {
                 unsafe {
                     if delta < 0 {
                         let delta = -delta;
+                        let list = &*(obj as *const pyre_object::listobject::W_ListObject);
+                        let oldsize = list.length_relaxed() as i64;
                         let newsize = oldsize + delta;
                         // `items += [self._none_value] * delta`
                         let $delta = delta;
@@ -6811,25 +6814,17 @@ macro_rules! base_setslice {
 
             #[inline(never)]
             unsafe fn different_strategy(
-                mut obj: PyObjectRef,
+                obj: PyObjectRef,
                 start: i64,
                 step: i64,
                 slicelength: i64,
-                mut w_other: PyObjectRef,
+                w_other: PyObjectRef,
             ) -> Result<(), PyError> {
                 unsafe {
                     if w_list_len(w_other) == 0 {
                         return assign(obj, start, step, slicelength, w_other, 0);
                     }
-                    let w_list = pyre_object::with_roots!(obj, w_other => {
-                        pyre_object::listobject::switch_to_object_strategy(
-                            &mut *(obj as *mut pyre_object::listobject::W_ListObject),
-                        )
-                    });
-                    if w_list.is_null() {
-                        return Err(crate::runtime_ops::fetch_memory_error());
-                    }
-                    object_base_setslice(obj, start, step, slicelength, w_other)
+                    switch_to_object_and_setslice(obj, start, step, slicelength, w_other)
                 }
             }
 
@@ -6843,14 +6838,11 @@ macro_rules! base_setslice {
                 len2: i64,
             ) -> Result<(), PyError> {
                 unsafe {
-                    // `items = self.unerase(w_list.lstorage)`, `oldsize = len(items)`.
-                    let list = &*(obj as *const pyre_object::listobject::W_ListObject);
-                    let oldsize = list.length_relaxed() as i64;
                     if step == 1 {
                         // Support list resizing for non-extended slices.
                         let delta = slicelength - len2;
                         if delta != 0 {
-                            return resize(obj, w_other, oldsize, start, len2, delta);
+                            return resize(obj, w_other, start, len2, delta);
                         }
                     } else if len2 != slicelength {
                         // No resize for extended slices.
@@ -30375,6 +30367,27 @@ mod tests {
                     }
                 })
                 .collect()
+        }
+    }
+
+    #[test]
+    fn setslice_preserves_the_tail_across_resize_and_strategy_change() {
+        let list = int_list(&[0, 1, 2, 3]);
+        setslice(list, 1, 2, int_list(&[4, 5, 6]));
+        assert_eq!(list_as_floats(list), [0., 4., 5., 6., 2., 3.]);
+        setslice(list, 1, 4, int_list(&[7]));
+        assert_eq!(list_as_floats(list), [0., 7., 2., 3.]);
+        assert_eq!(unsafe { w_list_strategy(list) }, ListStrategy::Integer);
+
+        let donor = w_list_new(vec![w_none(), w_none()]);
+        setslice(list, 1, 2, donor);
+        unsafe {
+            assert_eq!(w_list_strategy(list), ListStrategy::Object);
+            assert_eq!(w_list_len(list), 5);
+            assert_eq!(w_list_getitem(list, 1).unwrap(), w_none());
+            assert_eq!(w_list_getitem(list, 2).unwrap(), w_none());
+            assert_eq!(w_int_get_value(w_list_getitem(list, 3).unwrap()), 2);
+            assert_eq!(w_int_get_value(w_list_getitem(list, 4).unwrap()), 3);
         }
     }
 

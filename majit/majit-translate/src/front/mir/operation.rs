@@ -11237,7 +11237,9 @@ impl<'a> Lowering<'a> {
             ty,
             &self.raw_alloc_flavor_structs,
         );
-        self.graph.alloc_value_var_with_type(concrete)
+        let result = self.graph.alloc_value_var_with_type(concrete);
+        stamp_int_type(&result, ty);
+        result
     }
 
     /// `flatten.py make_return` reads `getkind(returnblock.inputargs[0].concretetype)`.

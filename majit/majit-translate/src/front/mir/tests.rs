@@ -16641,6 +16641,16 @@ fn mixed_w1_and_window_return_passes_len_slot() {
         "window-return call passes SLICE_LEN_SLOT_NEW / TAKE; leafs={leafs:?} graph={}",
         graph.dump()
     );
+    for op in window_graph_ops(&graph) {
+        if let OpKind::Call { target, .. } = &op.kind
+            && call_target_leaf_starts_with(target, "ll_slice_len_slot_take")
+        {
+            assert_eq!(
+                op.result.as_ref().unwrap().concretetype(),
+                Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Unsigned)
+            );
+        }
+    }
     let window_call_has_slot = window_graph_ops(&graph).iter().any(|op| match &op.kind {
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
@@ -19730,7 +19740,13 @@ fn fat_dyn_formal_metadata_matches_unsize_vtable_kind() {
         .operations
         .iter()
         .filter_map(|op| match &op.kind {
-            OpKind::Input { name, ty, .. } if *name == "imp_len" => Some(ty.clone()),
+            OpKind::Input { name, ty, .. } if *name == "imp_len" => {
+                assert_eq!(
+                    op.result.as_ref().unwrap().concretetype(),
+                    Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed)
+                );
+                Some(ty.clone())
+            }
             _ => None,
         })
         .collect();
@@ -91153,6 +91169,10 @@ fn look_inside_slice_then_scalar_address_args_match_callee_inputs() {
             matches!(param, crate::model::InputParam::Length(1)).then_some(var)
         })
         .expect("caller slice Length(1)");
+    assert_eq!(
+        slice_len.concretetype(),
+        Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Unsigned)
+    );
     let ops = graph_ops(&graph);
     let take_call = ops
         .iter()

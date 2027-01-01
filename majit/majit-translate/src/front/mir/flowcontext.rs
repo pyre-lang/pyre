@@ -1451,12 +1451,13 @@ pub(in crate::front::mir) fn pygraph_initial_block(
             let len_var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
             let len_name = format!("{name}_len");
             graph.name_value_var(&len_var, len_name.clone());
-            paint_str_param_gcref(&len_var, &ValueType::Unsigned);
+            let len_ty = pair_len_input_value_type(&local.ty, llbc);
+            paint_str_param_gcref(&len_var, &len_ty);
             input_ops.push(SpaceOperation {
                 result: Some(len_var.clone()),
                 kind: OpKind::Input {
                     name: len_name,
-                    ty: pair_len_input_value_type(&local.ty, llbc),
+                    ty: len_ty,
                     class_root: None,
                     param: Some(crate::model::InputParam::Length(i)),
                 },
@@ -2485,12 +2486,13 @@ impl<'a> Lowering<'a> {
                 let len_var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                 let len_name = format!("{name}_len");
                 graph.name_value_var(&len_var, len_name.clone());
-                paint_str_param_gcref(&len_var, &ValueType::Unsigned);
+                let len_ty = pair_len_input_value_type(&local.ty, llbc);
+                paint_str_param_gcref(&len_var, &len_ty);
                 input_ops.push(SpaceOperation {
                     result: Some(len_var.clone()),
                     kind: OpKind::Input {
                         name: len_name,
-                        ty: pair_len_input_value_type(&local.ty, llbc),
+                        ty: len_ty,
                         class_root: None,
                         param: Some(crate::model::InputParam::Length(i)),
                     },
