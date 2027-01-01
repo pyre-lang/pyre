@@ -2915,31 +2915,13 @@ fn export_single_value_inner(
                     element_fields,
                 };
             }
-            PtrInfo::VirtualRawBuffer(b) if b.is_virtual() => {
-                // walkvirtual.py: VirtualVisitor.visit_vrawbuffer raises
-                // NotImplementedError. RPython's VirtualStateConstructor
-                // inherits the abstract base and does not override it, so a
-                // virtual raw buffer reaching state export means an earlier
-                // pass (force_at_end_of_preamble) failed to materialize it.
-                panic!(
-                    "export_state: virtual raw buffer reached state export — \
-                     visit_vrawbuffer has no VirtualStateConstructor override \
-                     (walkvirtual.py VirtualVisitor); the buffer must be forced \
-                     before the loop boundary"
-                );
-            }
-            PtrInfo::VirtualRawSlice(s) if !s.parent.is_none() => {
-                // walkvirtual.py: VirtualVisitor.visit_vrawslice raises
-                // NotImplementedError.
-                panic!(
-                    "export_state: virtual raw slice reached state export — \
-                     visit_vrawslice has no VirtualStateConstructor override \
-                     (walkvirtual.py VirtualVisitor); the slice must be forced \
-                     before the loop boundary"
-                );
-            }
             PtrInfo::VirtualRawBuffer(_) | PtrInfo::VirtualRawSlice(_) => {
-                return VirtualStateInfo::NonNull;
+                // virtualstate.py VirtualStateConstructor.create_state: raw
+                // addresses are integer boxes (`box.type == 'i'`), so they
+                // take the non-virtual integer path (`visit_not_virtual` ->
+                // `NotVirtualStateInfoInt`, with `intbound = None` when info
+                // is not an `IntBound`) whether virtual or forced.
+                return VirtualStateInfo::Unknown(Type::Int);
             }
             PtrInfo::NonNull { .. } => {
                 return VirtualStateInfo::NonNull;
@@ -4279,5 +4261,50 @@ mod tests {
             majit_ir::OpRc::ptr_eq(&arg0, news[0]),
             "SETFIELD_GC targets the emitted allocation"
         );
+    }
+
+    #[test]
+    fn raw_buffer_and_raw_slice_export_as_unknown_int() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(4, 0, 0, 10);
+        let virt_buf = rooted_resop_operand(Type::Int, 10);
+        let forced_buf = rooted_resop_operand(Type::Int, 11);
+        let virt_slice = rooted_resop_operand(Type::Int, 12);
+        let forced_slice = rooted_resop_operand(Type::Int, 13);
+
+        ctx.set_ptr_info(
+            &virt_buf,
+            PtrInfo::VirtualRawBuffer(majit_ir::ptr_info::RawBufferPtrInfo::new(0x1000, 16, None)),
+        );
+        ctx.set_ptr_info(
+            &forced_buf,
+            PtrInfo::VirtualRawBuffer(majit_ir::ptr_info::RawBufferPtrInfo::new(0x1000, -1, None)),
+        );
+        ctx.set_ptr_info(
+            &virt_slice,
+            PtrInfo::VirtualRawSlice(majit_ir::ptr_info::RawSlicePtrInfo {
+                offset: 8,
+                parent: virt_buf.clone(),
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+        ctx.set_ptr_info(
+            &forced_slice,
+            PtrInfo::VirtualRawSlice(majit_ir::ptr_info::RawSlicePtrInfo {
+                offset: 8,
+                parent: Operand::None,
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+
+        let state = export_state_operands(&[virt_buf, forced_buf, virt_slice, forced_slice], &ctx);
+        for (idx, node) in state.state.iter().enumerate() {
+            assert!(
+                matches!(node.info, VirtualStateInfo::Unknown(Type::Int)),
+                "raw pointer slot {idx} must export as Unknown(Type::Int), got {:?}",
+                node.info
+            );
+        }
     }
 }

@@ -1748,7 +1748,6 @@ impl OptVirtualize {
         // virtualize.py optimize_VIRTUAL_REF ends with `return self.emit(token)`,
         // so last_emitted_operation is no longer REMOVED.
         self.last_emitted_was_removed.set(false);
-        ctx.set_ptr_info(&Operand::from_bound_op(&token_op), PtrInfo::nonnull());
 
         OptimizationResult::Remove
     }
@@ -9445,9 +9444,9 @@ mod tests {
         assert!(
             forced_buf.with_ptr_info(|i| matches!(
                 i,
-                Some(PtrInfo::VirtualRawBuffer(b)) if b.size == -1 && !b.is_virtual() && b.buffer.is_none()
+                Some(PtrInfo::VirtualRawBuffer(b)) if b.size == -1 && !b.is_virtual() && b.buffer.is_some()
             )),
-            "forced RawBufferPtrInfo must keep identity with size == -1 and buffer == None"
+            "forced RawBufferPtrInfo must keep identity with size == -1 and retained buffer"
         );
 
         let store_buf = OpRc::new(Op::with_descr(

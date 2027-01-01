@@ -438,7 +438,9 @@ pub struct RawBufferPtrInfo {
     pub func: i64,
     /// info.py RawBufferPtrInfo.__init__ self.size — signed size; `-1` marks non-virtual.
     pub size: i64,
-    /// info.py RawBufferPtrInfo.__init__ self.buffer — present iff `size != -1`.
+    /// info.py RawBufferPtrInfo.__init__ self.buffer — initialized to `Some`
+    /// when constructed with `size != -1` (`None` when constructed with
+    /// `size == -1`), and retained when `_force_elements` flips `size` to `-1`.
     pub buffer: Option<RawBuffer>,
     /// info.py AbstractVirtualPtrInfo._last_guard_pos
     pub last_guard_pos: i32,

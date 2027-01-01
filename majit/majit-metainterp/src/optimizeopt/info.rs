@@ -1707,46 +1707,47 @@ fn force_box_emit(
             Operand::from_bound_op(&alloc_rc)
         }
         PtrInfo::VirtualRawBuffer(vinfo) => {
-            // info.py RawBufferPtrInfo._force_elements()
-            // info.py: self.size = -1 (mark as no longer virtual)
-            let entries = vinfo
+            // info.py RawBufferPtrInfo._force_elements():
+            // flip self.size = -1 while keeping self.buffer and inherited
+            // AbstractVirtualPtrInfo metadata intact.
+            let entries: Vec<(i64, DescrRef, Operand)> = vinfo
                 .buffer
-                .as_mut()
-                .map(|b| b.drain_entries())
+                .as_ref()
+                .map(|buf| {
+                    let offsets = buf.offsets();
+                    let descrs = buf.descrs();
+                    let values = buf.values();
+                    (0..offsets.len())
+                        .map(|i| (offsets[i], descrs[i].clone(), values[i].clone()))
+                        .collect()
+                })
                 .unwrap_or_default();
+            vinfo.size = -1;
 
             // info.py `force_box`: emit the raw-malloc CALL_I itself.
             let alloc_rc = emit_forced(ctx, &mut optimizer, op);
 
-            // info.py RawBufferPtrInfo._force_elements: keep the same
-            // RawBufferPtrInfo attached and flip it non-virtual via `size = -1`
-            // (and `buffer = None`), matching `is_virtual = (size != -1)`.
+            // info.py AbstractVirtualPtrInfo.force_box: reattach the same
+            // RawBufferPtrInfo (with size = -1, buffer and avpi retained).
             ctx.set_ptr_info(
                 &Operand::from_bound_op(&alloc_rc),
-                PtrInfo::VirtualRawBuffer(RawBufferPtrInfo {
-                    func: vinfo.func,
-                    size: -1,
-                    buffer: None,
-                    last_guard_pos: vinfo.last_guard_pos,
-                    calldescr: vinfo.calldescr.clone(),
-                    avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
-                }),
+                PtrInfo::VirtualRawBuffer(vinfo.clone()),
             );
 
-            // info.py:425: CHECK_MEMORY_ERROR
+            // info.py: CHECK_MEMORY_ERROR
             let arg_alloc = Operand::from_bound_op(&alloc_rc);
             let check_op = Op::new(OpCode::CheckMemoryError, std::slice::from_ref(&arg_alloc));
             emit_op(ctx, &mut optimizer, check_op);
 
-            // info.py:429-436: emit RAW_STORE for each buffered write.
+            // info.py: emit RAW_STORE for each buffered write.
             // info.py uses `itembox = buffer.values[i]` DIRECTLY in the
-            // RAW_STORE — unlike the struct/array paths (info.py:222/548),
+            // RAW_STORE — unlike the struct/array paths,
             // RawBufferPtrInfo._force_elements does NOT optimizer.force_box the
             // value (info.py: "there can be no virtuals stored in raw
             // buffer"). Use the stored value box as-is; routing it through
             // force_child would force-box it and synthesize a ConstInt for a
             // constant-bound int, neither of which upstream does here.
-            for (offset, _length, descr, value) in entries {
+            for (offset, descr, value) in entries {
                 let offset_ref = Operand::const_in(majit_ir::Const::Int(offset), &ctx.arena);
                 let arg_alloc = Operand::from_bound_op(&alloc_rc);
                 let arg_offset = offset_ref.clone();
