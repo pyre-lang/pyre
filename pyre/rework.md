@@ -253,9 +253,8 @@ charter §3.9 instead).
   `OptHeapData::{unescaped, heapc_deps}` (`optimizeopt/heap.rs`) sit off-box
   instead of on `RefFrontendOp`; production `HashMap`s remain in
   `majit-ir/src/descr.rs` (`STRUCT_ID_BY_NAME`, `STRUCT_ORIGIN_REGISTRY`);
-  about 41 production `thread_local!` blocks remain across `majit-*` (including
-  `TEST_RESIDUAL_TARGET_SIGS` in `majit-backend-wasm/src/lib.rs` outside
-  `#[cfg(test)]`).
+  production `thread_local!` blocks remain across `majit-*`. Exclude
+  `cfg(test)` and `test-support` code from the production census.
 - **F29 — Object-space & `cpyext` parity gaps. [v]**
   `Layout::dict_data_slot` stand-in (`typeobject.rs`; the legacy
   `DictStorage` type is gone and only stale comments name it); missing `jsondict`

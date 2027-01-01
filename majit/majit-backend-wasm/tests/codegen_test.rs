@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use majit_backend_wasm::codegen;
-use majit_backend_wasm::{gc_rewriter, rewrite_ops_for_gc_with};
+use majit_backend_wasm::{gc_rewriter, rewrite_ops_for_gc_with, with_table_sig};
 use majit_ir::operand::Operand;
 use majit_ir::{
     CompileArena, EffectInfo, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, RuntimeHelperKind,
@@ -16598,23 +16598,6 @@ fn call_i_two_ints(arena: &CompileArena) -> (Vec<InputArgRc>, Vec<Op>) {
     };
     let ops = vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))])];
     (inputargs, ops)
-}
-
-/// Host codegen tests have no function table. `encoded` stands in for the
-/// type `jit_func_sig` would read from the guest table.
-fn with_table_sig(addr: i64, encoded: Option<i64>, body: impl FnOnce()) {
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            majit_backend_wasm::clear_test_residual_target_sigs();
-        }
-    }
-    let _restore = Restore;
-    majit_backend_wasm::clear_test_residual_target_sigs();
-    if let Some(encoded) = encoded {
-        majit_backend_wasm::set_test_residual_target_sig(addr, encoded);
-    }
-    body();
 }
 
 /// `descr.py CallDescr.create_call_stub` / `callbuilder.py load_result`:
