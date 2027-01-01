@@ -9442,7 +9442,8 @@ where
     // [3.15-spec] `__all__` is read by index until IndexError <->
     // `pyopcode.py import_all_from` iterates it; evidence: v3.15.0
     // `Python/intrinsics.c import_all_from` (`PySequence_GetItem`).
-    for pos in 0i64.. {
+    let mut pos = 0i64;
+    loop {
         let next_name = pyre_object::with_roots!(module, w_all => crate::baseobjspace::py_sequence_getitem(w_all, pos));
         let mut w_name = match next_name {
             Ok(v) => v,
@@ -9458,6 +9459,7 @@ where
                 return Err(e);
             }
         };
+        pos += 1;
         // pyopcode.py — per-name str check.
         if !unsafe { is_str(w_name) } {
             // [3.15-spec] `__name__` is read only for this message <->
