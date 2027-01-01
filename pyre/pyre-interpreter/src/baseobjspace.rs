@@ -6660,6 +6660,30 @@ fn int_or_float_list_setslice(
     int_or_float_base_setslice(obj, start, step, slicelength, w_other)
 }
 
+/// The incompatible nonempty donor branch of
+/// `AbstractUnwrappedStrategy.setslice`. Keep its GC root bracket out of
+/// the native copy loop, shared by all typed strategies.
+#[inline(never)]
+fn setslice_as_objects(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    unsafe {
+        let w_list = pyre_object::with_roots!(obj, w_other => {
+            pyre_object::listobject::switch_to_object_strategy(
+                &mut *(obj as *mut pyre_object::listobject::W_ListObject),
+            )
+        });
+        if w_list.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        object_base_setslice(obj, start, step, slicelength, w_other)
+    }
+}
+
 /// `AbstractUnwrappedStrategy.setslice`, copied into each strategy the way
 /// `import_from_mixin` does (`_base_setslice` where the strategy overrides
 /// it). The loops keep every copy a call in a trace.
@@ -6680,7 +6704,7 @@ macro_rules! base_setslice {
         #[inline(always)]
         pub(crate) fn $name(
             mut obj: PyObjectRef,
-            mut start: i64,
+            start: i64,
             step: i64,
             slicelength: i64,
             mut w_other: PyObjectRef,
@@ -6689,14 +6713,14 @@ macro_rules! base_setslice {
             // resizing arms out of the native frame for an equal-length copy.
             // Both lists can move while the storage is being resized.
             #[inline(never)]
-            unsafe fn resize(
+            unsafe fn resize_and_copy(
                 mut obj: PyObjectRef,
                 mut w_other: PyObjectRef,
                 oldsize: i64,
                 start: i64,
                 len2: i64,
                 delta: i64,
-            ) -> Result<(PyObjectRef, PyObjectRef), PyError> {
+            ) -> Result<(), PyError> {
                 unsafe {
                     if delta < 0 {
                         let delta = -delta;
@@ -6742,8 +6766,71 @@ macro_rules! base_setslice {
                             return Err(crate::runtime_ops::fetch_memory_error());
                         }
                     }
+                    copy_items(obj, start, 1, len2, w_other);
                 }
-                Ok((obj, w_other))
+                Ok(())
+            }
+
+            // Both paths use the same copy loop. Finish it in the resizing
+            // frame when the roots moved, so the caller need not receive a
+            // pair of relocated pointers or keep copy arguments across it.
+            #[inline(always)]
+            unsafe fn copy_items(
+                obj: PyObjectRef,
+                mut start: i64,
+                step: i64,
+                len2: i64,
+                w_other: PyObjectRef,
+            ) {
+                unsafe {
+                    if len2 == 0 {
+                        return;
+                    }
+                    // At this point both lists have the same type.
+                    if std::ptr::eq(obj, w_other) {
+                        if step > 0 {
+                            // Always copy starting from the right to avoid having
+                            // to make a shallow copy in the case where the source
+                            // and destination lists are the same list.
+                            let $list = obj as *mut pyre_object::listobject::W_ListObject;
+                            let items = $items;
+                            let mut i = len2 - 1;
+                            start += i * step;
+                            while i >= 0 {
+                                let $from = items;
+                                let $src = i as usize;
+                                let $value = $get;
+                                let $to = items;
+                                let $dst = start as usize;
+                                $set;
+                                start -= step;
+                                i -= 1;
+                            }
+                        } else {
+                            // other_items is items and step is < 0, therefore
+                            // step == -1: `items.reverse()`.
+                            pyre_object::listobject::w_list_reverse(obj);
+                        }
+                        return;
+                    }
+                    let $list = w_other as *mut pyre_object::listobject::W_ListObject;
+                    let other_items = $items;
+                    let $list = obj as *mut pyre_object::listobject::W_ListObject;
+                    let items = $items;
+                    let mut i = 0;
+                    while i < len2 as usize {
+                        let $from = other_items;
+                        let $src = i;
+                        let $value = $get;
+                        let $to = items;
+                        let $dst = start as usize;
+                        $set;
+                        // `start` is not read after the last item, where the
+                        // addition may wrap.
+                        start = start.wrapping_add(step);
+                        i += 1;
+                    }
+                }
             }
 
             debug_assert!(slicelength >= 0);
@@ -6756,15 +6843,7 @@ macro_rules! base_setslice {
                         return Err(crate::runtime_ops::fetch_memory_error());
                     }
                 } else if w_list_strategy(w_other) != $strategy && w_list_len(w_other) != 0 {
-                    let w_list = pyre_object::with_roots!(obj, w_other => {
-                        pyre_object::listobject::switch_to_object_strategy(
-                            &mut *(obj as *mut pyre_object::listobject::W_ListObject),
-                        )
-                    });
-                    if w_list.is_null() {
-                        return Err(crate::runtime_ops::fetch_memory_error());
-                    }
-                    return object_base_setslice(obj, start, step, slicelength, w_other);
+                    return setslice_as_objects(obj, start, step, slicelength, w_other);
                 }
 
                 // `items = self.unerase(w_list.lstorage)`, `oldsize = len(items)`.
@@ -6781,60 +6860,14 @@ macro_rules! base_setslice {
                     // Support list resizing for non-extended slices.
                     let delta = slicelength - len2;
                     if delta != 0 {
-                        (obj, w_other) = resize(obj, w_other, oldsize, start, len2, delta)?;
+                        return resize_and_copy(obj, w_other, oldsize, start, len2, delta);
                     }
                 } else if len2 != slicelength {
                     // No resize for extended slices.
                     return Err(extended_slice_size_error(len2, slicelength));
                 }
 
-                if len2 == 0 {
-                    return Ok(());
-                }
-                // At this point both lists have the same type.
-                if std::ptr::eq(obj, w_other) {
-                    if step > 0 {
-                        // Always copy starting from the right to avoid having
-                        // to make a shallow copy in the case where the source
-                        // and destination lists are the same list.
-                        let $list = obj as *mut pyre_object::listobject::W_ListObject;
-                        let items = $items;
-                        let mut i = len2 - 1;
-                        start += i * step;
-                        while i >= 0 {
-                            let $from = items;
-                            let $src = i as usize;
-                            let $value = $get;
-                            let $to = items;
-                            let $dst = start as usize;
-                            $set;
-                            start -= step;
-                            i -= 1;
-                        }
-                    } else {
-                        // other_items is items and step is < 0, therefore
-                        // step == -1: `items.reverse()`.
-                        pyre_object::listobject::w_list_reverse(obj);
-                    }
-                    return Ok(());
-                }
-                let $list = w_other as *mut pyre_object::listobject::W_ListObject;
-                let other_items = $items;
-                let $list = obj as *mut pyre_object::listobject::W_ListObject;
-                let items = $items;
-                let mut i = 0;
-                while i < len2 as usize {
-                    let $from = other_items;
-                    let $src = i;
-                    let $value = $get;
-                    let $to = items;
-                    let $dst = start as usize;
-                    $set;
-                    // `start` is not read after the last item, where the
-                    // addition may wrap.
-                    start = start.wrapping_add(step);
-                    i += 1;
-                }
+                copy_items(obj, start, step, len2, w_other);
             }
             Ok(())
         }
@@ -30330,6 +30363,26 @@ mod tests {
                     }
                 })
                 .collect()
+        }
+    }
+
+    #[test]
+    fn setslice_copies_after_growing_shrinking_and_switching_strategy() {
+        let list = int_list(&[1, 2, 3, 4, 5]);
+        setslice(list, 1, 3, int_list(&[7, 8, 9]));
+        assert_eq!(list_as_floats(list), [1., 7., 8., 9., 4., 5.]);
+        setslice(list, 1, 5, int_list(&[10]));
+        assert_eq!(list_as_floats(list), [1., 10., 5.]);
+        assert_eq!(unsafe { w_list_strategy(list) }, ListStrategy::Integer);
+
+        setslice(list, 1, 2, w_list_new(vec![w_none(), w_none()]));
+        unsafe {
+            assert_eq!(w_list_strategy(list), ListStrategy::Object);
+            assert_eq!(w_list_len(list), 4);
+            assert_eq!(w_int_get_value(w_list_getitem(list, 0).unwrap()), 1);
+            assert_eq!(w_list_getitem(list, 1).unwrap(), w_none());
+            assert_eq!(w_list_getitem(list, 2).unwrap(), w_none());
+            assert_eq!(w_int_get_value(w_list_getitem(list, 3).unwrap()), 5);
         }
     }
 
