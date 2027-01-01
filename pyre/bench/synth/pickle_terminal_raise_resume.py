@@ -39,6 +39,17 @@ import pickle
 import encodings.latin_1
 import encodings.raw_unicode_escape
 
+# Finish the import nursery before lowering the thresholds. On wasm even
+# the length of PYTHONPYCACHEPREFIX shifts a minor collection across the
+# measured guards (1104 or 1105 failures with the same 66 loops). A full
+# collection changes which loops compile. The core build has no gc module.
+try:
+    import gc
+except ImportError:
+    pass
+else:
+    gc.collect(0)
+
 try:
     import pypyjit
 
