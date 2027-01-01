@@ -516,27 +516,27 @@ impl ArrayCachedItem {
     ) -> bool {
         use crate::optimizeopt::info::PtrInfo;
         // heap.py ArrayCachedItem._cannot_alias_via_classes_or_lengths:
-        // both must be ArrayPtrInfo; lazily initialize both lenbounds on the
-        // live infos before comparing (avoid holding both RefCell borrows at
-        // once in case box1 and box2 alias).
+        // both must be ArrayPtrInfo subclasses (Array, VirtualArray,
+        // VirtualArrayStruct); lazily initialize both lenbounds on the live
+        // infos before comparing (avoid holding both RefCell borrows at once
+        // in case box1 and box2 alias).
         let b1 = ctx.resolve_operand_operand(box1);
         let b2 = ctx.resolve_operand_operand(box2);
-        let both_arrays = b1.with_ptr_info(|info| matches!(info, Some(PtrInfo::Array(_))))
-            && b2.with_ptr_info(|info| matches!(info, Some(PtrInfo::Array(_))));
+        let is_array_info = |info: Option<&PtrInfo>| {
+            matches!(
+                info,
+                Some(PtrInfo::Array(_) | PtrInfo::VirtualArray(_) | PtrInfo::VirtualArrayStruct(_))
+            )
+        };
+        let both_arrays = b1.with_ptr_info(is_array_info) && b2.with_ptr_info(is_array_info);
         if !both_arrays {
             return false;
         }
         let lb1 = ctx
-            .with_ptr_info_mut(&b1, |info| match info {
-                PtrInfo::Array(a) => Some(a.getlenbound_rc(&ctx.arena)),
-                _ => None,
-            })
+            .with_ptr_info_mut(&b1, |info| info.getlenbound(None, &ctx.arena))
             .flatten();
         let lb2 = ctx
-            .with_ptr_info_mut(&b2, |info| match info {
-                PtrInfo::Array(a) => Some(a.getlenbound_rc(&ctx.arena)),
-                _ => None,
-            })
+            .with_ptr_info_mut(&b2, |info| info.getlenbound(None, &ctx.arena))
             .flatten();
         match (lb1, lb2) {
             (Some(lb1), Some(lb2)) => lb1.borrow().known_ne(&lb2.borrow()),
@@ -552,19 +552,50 @@ impl ArrayCachedItem {
     }
 
     fn _cannot_alias_via_content_resolved(b1: &Operand, b2: &Operand, ctx: &OptContext) -> bool {
-        use crate::optimizeopt::info::PtrInfo;
+        use crate::optimizeopt::info::{FieldEntry, PtrInfo};
+
+        enum ArrayItemsIter<'a> {
+            Array(std::slice::Iter<'a, FieldEntry>),
+            VirtualArray(std::slice::Iter<'a, Operand>),
+            VirtualArrayStruct(std::vec::IntoIter<Operand>),
+        }
+
+        impl Iterator for ArrayItemsIter<'_> {
+            type Item = Option<Operand>;
+            fn next(&mut self) -> Option<Self::Item> {
+                match self {
+                    Self::Array(it) => it.next().map(|e| e.as_value()),
+                    Self::VirtualArray(it) => it.next().map(|op| Some(op.clone())),
+                    Self::VirtualArrayStruct(it) => it.next().map(Some),
+                }
+            }
+        }
+
+        fn array_items_iter(info: &PtrInfo) -> Option<ArrayItemsIter<'_>> {
+            match info {
+                PtrInfo::Array(a) => Some(ArrayItemsIter::Array(a.items.iter())),
+                PtrInfo::VirtualArray(v) => Some(ArrayItemsIter::VirtualArray(v.items.iter())),
+                PtrInfo::VirtualArrayStruct(vs) => Some(ArrayItemsIter::VirtualArrayStruct(
+                    vs.element_fields
+                        .iter()
+                        .flat_map(|ef| ef.iter().map(|(_, op)| op.clone()))
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                )),
+                _ => None,
+            }
+        }
+
         b1.with_ptr_info(|opt1| {
-            let Some(PtrInfo::Array(a1)) = opt1 else {
+            let Some(it1) = opt1.and_then(array_items_iter) else {
                 return false;
             };
             b2.with_ptr_info(|opt2| {
-                let Some(PtrInfo::Array(a2)) = opt2 else {
+                let Some(it2) = opt2.and_then(array_items_iter) else {
                     return false;
                 };
-                let (items1, items2) = (&a1.items, &a2.items);
-                let len = items1.len().min(items2.len());
-                for i in 0..len {
-                    let (Some(r1), Some(r2)) = (items1[i].as_value(), items2[i].as_value()) else {
+                for (r1, r2) in it1.zip(it2) {
+                    let (Some(r1), Some(r2)) = (r1, r2) else {
                         continue;
                     };
                     if r1.is_none() || r2.is_none() {
@@ -3019,11 +3050,13 @@ impl OptHeapState {
         ctx: &mut OptContext,
         pure: bool,
     ) -> OptimizationResult {
-        // Install ArrayPtrInfo via ensure_ptr_info_arg0 (return value
+        // Install ArrayPtrInfo via ensure_ptr_info_arg0_array (return value
         // unused — we re-borrow further down via a fresh call so the
         // intermediate cache mutations can take &mut ctx without
         // tripping the borrow checker).
-        let _ = ctx.ensure_ptr_info_arg0(op);
+        if let Err(e) = ctx.ensure_ptr_info_arg0_array(op) {
+            return OptimizationResult::InvalidLoop(e.0);
+        }
         let array_ref = ctx.resolve_operand_operand(op.arg_ref(0));
 
         // Try constant-index cache first.
@@ -3034,7 +3067,10 @@ impl OptHeapState {
                 // heap.py `optimize_GETARRAYITEM_GC_I`: tighten the length
                 // before the constant-index cache lookup for both pure and
                 // ordinary reads, propagating InvalidLoop on contradiction.
-                let mut arrayinfo = ctx.ensure_ptr_info_arg0(op);
+                let mut arrayinfo = match ctx.ensure_ptr_info_arg0_array(op) {
+                    Ok(info) => info,
+                    Err(e) => return OptimizationResult::InvalidLoop(e.0),
+                };
                 if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena)
                     && let Err(e) = bound.borrow_mut().make_gt_const(const_index)
                 {
@@ -3265,6 +3301,11 @@ impl OptHeapState {
         opt: &mut Option<&mut crate::optimizeopt::optimizer::Optimizer>,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
+        // heap.py OptHeap.optimize_SETARRAYITEM_GC:
+        // arrayinfo = self.ensure_ptr_info_arg0_array(op)
+        if let Err(e) = ctx.ensure_ptr_info_arg0_array(op) {
+            return OptimizationResult::InvalidLoop(e.0);
+        }
         // heapcache.py _escape_from_write parity:
         self.escape_from_write(ctx, op.arg_ref(0), op.arg_ref(2));
 
@@ -3292,6 +3333,19 @@ impl OptHeapState {
         };
 
         let (array, descr_idx, const_index) = key;
+        if const_index >= 0 {
+            // heap.py OptHeap.optimize_SETARRAYITEM_GC:
+            // arrayinfo.getlenbound(None).make_gt_const(index)
+            let mut arrayinfo = match ctx.ensure_ptr_info_arg0_array(op) {
+                Ok(info) => info,
+                Err(e) => return OptimizationResult::InvalidLoop(e.0),
+            };
+            if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena)
+                && let Err(e) = bound.borrow_mut().make_gt_const(const_index)
+            {
+                return OptimizationResult::InvalidLoop(e.0);
+            }
+        }
         let array_box = ctx.resolve_operand_operand(op.arg_ref(0));
         let descr = op.getdescr().unwrap();
         // heap.py ArrayCachedItem.do_setfield (shared body via
@@ -9666,6 +9720,159 @@ mod tests {
         assert!(
             arr_lenbound_is_none,
             "heap.py ArrayCachedItem._cannot_alias_via_classes_or_lengths must check both infos before calling getlenbound"
+        );
+    }
+
+    #[test]
+    fn test_cannot_alias_accepts_virtual_array_and_virtual_array_struct() {
+        let _test_gil = crate::test_gil();
+        use crate::optimizeopt::OptContext;
+        use crate::optimizeopt::info::{
+            ArrayPtrInfo, ArrayStructInfo, FieldEntry, VirtualArrayInfo,
+        };
+        use crate::optimizeopt::intutils::IntBound;
+
+        let mut ctx = OptContext::with_inputarg_types(64, &[Type::Ref, Type::Ref, Type::Ref]);
+        let arr_descr = descr(52);
+        let arr_box = ctx.inputargs[0].clone();
+        let varr_box = ctx.inputargs[1].clone();
+        let varr_struct_box = ctx.inputargs[2].clone();
+        let c1 = bound_const(ctx.make_constant_int(1), &ctx.arena);
+        let c2 = bound_const(ctx.make_constant_int(2), &ctx.arena);
+
+        ctx.set_ptr_info(
+            &arr_box,
+            PtrInfo::Array(ArrayPtrInfo {
+                descr: arr_descr.clone(),
+                lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &ctx.arena,
+                    IntBound::from_constant(2),
+                )),
+                items: vec![FieldEntry::Value(c1)],
+                last_guard_pos: -1,
+            }),
+        );
+        ctx.set_ptr_info(
+            &varr_box,
+            PtrInfo::VirtualArray(VirtualArrayInfo {
+                descr: arr_descr.clone(),
+                clear: false,
+                items: vec![c2.clone(), c2.clone(), c2],
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+        ctx.set_ptr_info(
+            &varr_struct_box,
+            PtrInfo::VirtualArrayStruct(ArrayStructInfo {
+                descr: arr_descr,
+                element_fields: vec![majit_ir::ptr_info::VirtualFieldList::new(); 4],
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+
+        assert!(
+            super::ArrayCachedItem::_cannot_alias_via_classes_or_lengths(
+                &arr_box, &varr_box, &mut ctx
+            ),
+            "Array (len 2) vs VirtualArray (len 3) cannot alias"
+        );
+        assert!(
+            super::ArrayCachedItem::_cannot_alias_via_classes_or_lengths(
+                &varr_box,
+                &varr_struct_box,
+                &mut ctx
+            ),
+            "VirtualArray (len 3) vs VirtualArrayStruct (len 4) cannot alias"
+        );
+        assert!(
+            super::ArrayCachedItem::_cannot_alias_via_content(&arr_box, &varr_box, &mut ctx),
+            "Array vs VirtualArray with differing constant item 0 cannot alias"
+        );
+    }
+
+    #[test]
+    fn test_array_ops_reject_struct_and_setarrayitem_narrows_lenbound() {
+        let _test_gil = crate::test_gil();
+        use crate::optimizeopt::OptContext;
+        use crate::optimizeopt::info::ArrayPtrInfo;
+        use crate::optimizeopt::intutils::IntBound;
+
+        let arr_descr = descr(53);
+        let mut ctx = OptContext::with_inputarg_types(64, &[Type::Ref, Type::Ref]);
+        let struct_box = ctx.inputargs[0].clone();
+        let arr_box = ctx.inputargs[1].clone();
+        let idx_2 = bound_const(ctx.make_constant_int(2), &ctx.arena);
+        let val_9 = bound_const(ctx.make_constant_int(9), &ctx.arena);
+
+        ctx.set_ptr_info(&struct_box, PtrInfo::instance(None, None));
+        let heap = OptHeap::new();
+        for opcode in [
+            OpCode::GetarrayitemGcI,
+            OpCode::GetarrayitemGcPureI,
+            OpCode::SetarrayitemGc,
+        ] {
+            let op_rc = if opcode == OpCode::SetarrayitemGc {
+                OpRc::new(Op::with_descr(
+                    opcode,
+                    &[struct_box.clone(), idx_2.clone(), val_9.clone()],
+                    arr_descr.clone(),
+                ))
+            } else {
+                OpRc::new(Op::with_descr(
+                    opcode,
+                    &[struct_box.clone(), idx_2.clone()],
+                    arr_descr.clone(),
+                ))
+            };
+            let res = heap.propagate_forward(&op_rc, &op_rc, &mut None, &mut ctx);
+            assert!(
+                matches!(res, OptimizationResult::InvalidLoop(_)),
+                "{opcode:?} on InstancePtrInfo must return InvalidLoop, got {res:?}"
+            );
+        }
+
+        // SETARRAYITEM_GC at index 2 narrows lenbound (> 2) and contradicts [0, 2].
+        ctx.set_ptr_info(
+            &arr_box,
+            PtrInfo::Array(ArrayPtrInfo {
+                descr: arr_descr.clone(),
+                lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &ctx.arena,
+                    IntBound::bounded(0, 2),
+                )),
+                items: Vec::new(),
+                last_guard_pos: -1,
+            }),
+        );
+        let set_oob = OpRc::new(Op::with_descr(
+            OpCode::SetarrayitemGc,
+            &[arr_box.clone(), idx_2.clone(), val_9.clone()],
+            arr_descr.clone(),
+        ));
+        let res = heap.propagate_forward(&set_oob, &set_oob, &mut None, &mut ctx);
+        assert!(
+            matches!(res, OptimizationResult::InvalidLoop(_)),
+            "SETARRAYITEM_GC at index 2 with lenbound [0, 2] must return InvalidLoop, got {res:?}"
+        );
+
+        let arr_box2 = rooted_resop_operand(Type::Ref, 20);
+        ctx.set_ptr_info(&arr_box2, PtrInfo::array(arr_descr.clone(), None));
+        let set_ok = OpRc::new(Op::with_descr(
+            OpCode::SetarrayitemGc,
+            &[arr_box2.clone(), idx_2, val_9],
+            arr_descr,
+        ));
+        let _ = heap.propagate_forward(&set_ok, &set_ok, &mut None, &mut ctx);
+        let lower = arr_box2.with_ptr_info(|info| match info {
+            Some(PtrInfo::Array(a)) => a.lenbound.as_ref().map(|lb| lb.borrow().lower),
+            _ => None,
+        });
+        assert_eq!(
+            lower,
+            Some(3),
+            "SETARRAYITEM_GC at index 2 must tighten lenbound lower to 3"
         );
     }
 
