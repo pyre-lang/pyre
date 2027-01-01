@@ -89,18 +89,14 @@ fn the_access_directly_marker_folds_out_of_the_type_lookup() {
     });
 }
 
-/// `GetSetProperty(PyFrame.fget_getdictscope)`: the wrapper carries the
+/// `GetSetProperty(PyFrame.fget_getdictscope)`: the accessor carries the
 /// residual force; `rewrite_op_jit_force_virtualizable` deletes it; the
 /// method itself matches `pyframe.py fget_getdictscope`.
 #[test]
 fn f_locals_gateway_force_is_deleted_and_the_method_has_none() {
     let llbc = interpreter_llbc();
     common::with_shared_lowering(llbc, |context| {
-        let gateway = lower_named(
-            llbc,
-            context,
-            "__majit_wrap_descr_typecheck_fget_getdictscope",
-        );
+        let gateway = lower_named(llbc, context, "frame_fget_f_locals");
         let method = lower_named(llbc, context, "fget_getdictscope");
         assert!(
             call_leafs(&gateway)
@@ -130,6 +126,10 @@ fn f_locals_gateway_force_is_deleted_and_the_method_has_none() {
     });
 }
 
+/// Check the graph that owns each access. For getters with a dedicated
+/// fget_fn, the typecheck wrapper delegates to that accessor. The remaining
+/// descriptors still perform the access in their typecheck wrappers.
+///
 /// Every frame getset whose body reaches a REDIRECTED field is an interp2app
 /// gateway on the same terms as `f_locals`: the untranslated interpreter keeps
 /// the residual force, and the codewriter deletes it before lowering the field
@@ -146,11 +146,11 @@ fn every_redirected_frame_getter_carries_a_deletable_force() {
     let llbc = interpreter_llbc();
     common::with_shared_lowering(llbc, |context| {
         for leaf in [
-            "__majit_wrap_descr_typecheck_get_w_globals",
-            "__majit_wrap_descr_typecheck_fget_f_lasti",
-            "__majit_wrap_descr_typecheck_fget_f_lineno",
+            "frame_fget_f_globals",
+            "frame_fget_f_lasti",
+            "frame_fget_f_lineno",
             "__majit_wrap_descr_typecheck_fset_f_lineno",
-            "__majit_wrap_descr_typecheck_fget_f_trace",
+            "frame_fget_f_trace",
             "__majit_wrap_descr_typecheck_fset_f_trace",
             "__majit_wrap_descr_typecheck_fdel_f_trace",
             "__majit_wrap_descr_typecheck_fget_f_trace_lines",
@@ -197,10 +197,10 @@ fn the_gateways_outside_the_redirected_set_carry_no_force() {
     let llbc = interpreter_llbc();
     common::with_shared_lowering(llbc, |context| {
         for leaf in [
-            "__majit_wrap_descr_typecheck_fget_f_code",
-            "__majit_wrap_descr_typecheck_fget_f_back",
-            "__majit_wrap_descr_typecheck_fget_f_builtins",
-            "__majit_wrap_descr_typecheck_get_generator",
+            "frame_fget_f_code",
+            "frame_fget_f_back",
+            "frame_fget_f_builtins",
+            "frame_fget_f_generator",
         ] {
             let gateway = lower_named(llbc, context, leaf);
             let before = call_leafs(&gateway);
