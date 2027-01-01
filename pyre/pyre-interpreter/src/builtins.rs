@@ -25054,6 +25054,9 @@ fn sort_rooted_items(
         let strategy_type_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(strategy_type);
         let list_w = pyre_object::listobject::w_list_new_object_with_sizehint(item_len as i64);
+        if list_w.is_null() {
+            return (order, Err(crate::runtime_ops::fetch_memory_error()));
+        }
         let list_w_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(list_w);
         for index in 0..item_len {
@@ -30996,6 +30999,35 @@ mod tests {
         assert!(is_builtin_getattr_function(lookup("getattr")));
         assert!(is_builtin_hasattr_function(lookup("hasattr")));
         assert!(is_builtin_issubclass_function(lookup("issubclass")));
+    }
+
+    #[test]
+    fn sort_key_list_refusal_preserves_input_order() {
+        let (order, result) = crate::test_hooks::with_refused_type(
+            pyre_object::listobject::W_LIST_GC_TYPE_ID,
+            || {
+                let items = unsafe {
+                    pyre_object::object_array::alloc_list_items_block(&[w_int_new(2), w_int_new(1)])
+                };
+                (items, crate::typedef::gettypeobject(&pyre_object::INT_TYPE))
+            },
+            |(items, key)| {
+                let _roots = pyre_object::gc_roots::push_roots();
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(items as PyObjectRef);
+                let result = sort_rooted_items(
+                    slot,
+                    2,
+                    Some(key),
+                    false,
+                    pyre_object::listobject::ListStrategy::Object,
+                );
+                unsafe { sorter_release_items(slot) };
+                result
+            },
+        );
+        assert_eq!(result.unwrap_err().kind, crate::PyErrorKind::MemoryError);
+        assert_eq!(order, [0, 1]);
     }
 
     #[test]
