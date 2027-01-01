@@ -12524,15 +12524,16 @@ fn f1_array_unsize_looks_inside_only_storage_the_gc_does_not_move() {
         let items = project(field, serde_json::json!("Deref"), &array);
         assign(local(2, &array_ref), f1_borrow(items))
     };
-    for (what, arg, statement, registered) in [
-        ("static", &bool_ty, table(), true),
+    for (what, arg, statement, registered, address_cast) in [
+        ("static", &bool_ty, table(), true, "cast_adr_to_int"),
         (
             "static with no registered address",
             &bool_ty,
             table(),
             false,
+            "cast_ptr_to_int",
         ),
-        ("Box field", &holder_ref, boxed, true),
+        ("Box field", &holder_ref, boxed, true, "cast_ptr_to_int"),
     ] {
         let graph = lower(arg, vec![block(vec![statement], goto(1))], registered)
             .unwrap_or_else(|err| panic!("lower {what}: {err:?}"));
@@ -12542,7 +12543,7 @@ fn f1_array_unsize_looks_inside_only_storage_the_gc_does_not_move() {
                 .any(|op| matches!(op.kind, OpKind::ConstUInt(4)))
                 && window_call_leafs(&graph)
                     .iter()
-                    .any(|leaf| leaf == "cast_ptr_to_int"),
+                    .any(|leaf| leaf == address_cast),
             "{what}: the array address and N; graph={}",
             graph.dump()
         );
