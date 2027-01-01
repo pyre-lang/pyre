@@ -45,8 +45,10 @@ try:
     # Several `save`/`load` traces run past the limit, and the bytecode the cut
     # lands on decides which method gets its own entry trace. A wasm trace is a
     # few ops longer than the 64-bit one, so the limit must sit away from such
-    # a step: 5903..6069 read the same counters on dynasm.
-    pypyjit.set_param("threshold=1,function_threshold=1,trace_limit=5985")
+    # a step. With forwarded Results split after cleanup, 5985 cuts past
+    # the memoize and save_global entries. Samples from 5780 through 5900
+    # on dynasm retain both entries and the original guard count.
+    pypyjit.set_param("threshold=1,function_threshold=1,trace_limit=5840")
 except ImportError:
     pass
 
