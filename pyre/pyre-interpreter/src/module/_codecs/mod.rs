@@ -175,21 +175,23 @@ fn normalize(encoding: &str) -> String {
 /// `_Py_normalize_encoding` with `to_lower=0`: collapse runs of non-ASCII-
 /// alphanumeric bytes (other than `.`) to `_`, and leave case alone.
 /// `_codecs__normalize_encoding_impl` walks the UTF-8 of `encoding`.
-fn normalize_encoding_keep_case(encoding: &str) -> String {
-    let mut chars = String::new();
+/// Like the join in `interp_codecs.py normalize`, return an rstr STR.
+/// The caller wraps this ASCII payload directly with space.newutf8.
+fn normalize_encoding_keep_case(encoding: &str) -> *mut pyre_object::unicodeobject::Utf8Str {
+    let mut chars = Vec::new();
     let mut punct = false;
     for &b in encoding.as_bytes() {
         if b.is_ascii_alphanumeric() || b == b'.' {
             if punct && !chars.is_empty() {
-                chars.push('_');
+                chars.push(b'_');
             }
-            chars.push(b as char);
+            chars.push(b);
             punct = false;
         } else {
             punct = true;
         }
     }
-    chars
+    pyre_object::unicodeobject::alloc_utf8_payload(&chars, true)
 }
 
 fn is_callable(obj: PyObjectRef) -> bool {
@@ -2454,7 +2456,7 @@ crate::py_module! {
                 )));
             }
             let encoding = crate::baseobjspace::str_utf8_w(encoding)?;
-            Ok(w_str_new_managed(&normalize_encoding_keep_case(encoding)))
+            Ok(pyre_object::unicodeobject::w_str_from_storage(normalize_encoding_keep_case(encoding)))
         }
     },
     functions: {
