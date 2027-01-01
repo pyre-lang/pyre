@@ -24,6 +24,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// count is the same everywhere.
 pub const STRUCT_TM_ITEMS: i64 = 11;
 
+/// `pytime_t`: nanoseconds.
+pub type PyTime = i64;
+
+/// `_PyTime_AsSecondsDouble`.
+pub fn pytime_as_seconds_double(t: PyTime) -> f64 {
+    if t % 1_000_000_000 == 0 {
+        (t / 1_000_000_000) as f64
+    } else {
+        t as f64 / 1e9
+    }
+}
+
 /// The clock a target reads when it has none of its own.
 ///
 /// wasm32 has neither a `SystemTime` nor an `Instant`: both panic rather than
@@ -145,11 +157,11 @@ fn clock_gettime_timespec(
     Ok(())
 }
 
-/// `_monotonic_impl` as a `Duration`, for sleep deadlines. A failed read
+/// `_monotonic_impl` as nanoseconds, for sleep deadlines. A failed read
 /// raises: the kernel compares an absolute deadline with its own clock, so no
 /// other clock can stand in.
 #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
-fn clock_monotonic_duration() -> Result<std::time::Duration, crate::PyError> {
+fn clock_monotonic_nanos() -> Result<PyTime, crate::PyError> {
     let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
     let read = match majit_rlib::rtime::CLOCK_MONOTONIC {
         Some(clk) => clock_gettime_timespec(clk as _, &mut ts),
@@ -161,10 +173,7 @@ fn clock_monotonic_duration() -> Result<std::time::Duration, crate::PyError> {
             pyre_object::PY_NULL,
         ));
     }
-    Ok(std::time::Duration::new(
-        ts.c_tv_sec as u64,
-        ts.c_tv_nsec as u32,
-    ))
+    Ok(ts.c_tv_sec as PyTime * 1_000_000_000 + ts.c_tv_nsec as PyTime)
 }
 
 /// `_monotonic`: a failed read raises, so that two reads always have the same
@@ -231,25 +240,20 @@ fn clock_getres_seconds(clk: majit_rlib::rffi::SIGNED) -> f64 {
 /// `py_get_system_clock`: the wall clock, and with `info` the read that
 /// produced it.  `None` is the failure `_time_impl` turns into
 /// RuntimeError.
-fn system_clock(info: Option<&mut ClockInfo>) -> Option<std::time::Duration> {
+fn system_clock(info: Option<&mut ClockInfo>) -> Option<PyTime> {
     #[cfg(all(target_arch = "wasm32", not(feature = "sandbox")))]
     {
         if let Some(info) = info {
             *info = ClockInfo::new("ClockProvider::wall_nanos()", 1.0e-9, false, true);
         }
-        let nanos = with_clock(|clock| clock.wall_nanos(), 0).max(0) as u128;
-        Some(std::time::Duration::new(
-            (nanos / 1_000_000_000) as u64,
-            (nanos % 1_000_000_000) as u32,
-        ))
+        Some(with_clock(|clock| clock.wall_nanos(), 0) as PyTime)
     }
     #[cfg(feature = "sandbox")]
     {
         if let Some(info) = info {
             *info = ClockInfo::new("clock_gettime(CLOCK_REALTIME)", 1.0e-9, false, true);
         }
-        let secs = majit_rlib::rtime::time().max(0.0);
-        Some(std::time::Duration::from_secs_f64(secs))
+        Some((majit_rlib::rtime::time() * 1e9) as PyTime)
     }
     #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
     {
@@ -264,13 +268,7 @@ fn system_clock(info: Option<&mut ClockInfo>) -> Option<std::time::Duration> {
                 true,
             );
         }
-        if ts.c_tv_sec < 0 {
-            return Some(std::time::Duration::ZERO);
-        }
-        Some(std::time::Duration::new(
-            ts.c_tv_sec as u64,
-            ts.c_tv_nsec as u32,
-        ))
+        Some(ts.c_tv_sec as PyTime * 1_000_000_000 + ts.c_tv_nsec as PyTime)
     }
     #[cfg(all(
         feature = "host_env",
@@ -282,7 +280,11 @@ fn system_clock(info: Option<&mut ClockInfo>) -> Option<std::time::Duration> {
         if let Some(info) = info {
             *info = ClockInfo::new("GetSystemTimePreciseAsFileTime()", 1.0e-7, false, true);
         }
-        Some(host_time::duration_since_system_now().unwrap_or_default())
+        Some(
+            host_time::duration_since_system_now()
+                .unwrap_or_default()
+                .as_nanos() as PyTime,
+        )
     }
     #[cfg(not(any(feature = "host_env", feature = "sandbox", target_arch = "wasm32")))]
     {
@@ -292,20 +294,21 @@ fn system_clock(info: Option<&mut ClockInfo>) -> Option<std::time::Duration> {
         Some(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .as_nanos() as PyTime,
         )
     }
 }
 
 /// `_PyTime_GetSystemClock`: wall-clock time since the unix epoch, 0 when
 /// the clock cannot be read.
-pub fn duration_since_epoch() -> std::time::Duration {
-    system_clock(None).unwrap_or_default()
+pub fn system_clock_nanos() -> PyTime {
+    system_clock(None).unwrap_or(0)
 }
 
 /// `interp_time._time_impl`.  A non-null `w_info` gets the description
 /// of the read before the read's own failure is checked.
-fn time_impl(w_info: PyObjectRef) -> Result<std::time::Duration, crate::PyError> {
+fn time_impl(w_info: PyObjectRef) -> Result<PyTime, crate::PyError> {
     let res = if w_info.is_null() {
         system_clock(None)
     } else {
@@ -320,15 +323,15 @@ fn time_impl(w_info: PyObjectRef) -> Result<std::time::Duration, crate::PyError>
 /// time.time() → float (seconds since epoch)
 #[crate::pyre_function]
 pub fn time() -> Result<PyObjectRef, crate::PyError> {
-    Ok(floatobject::w_float_new(
-        time_impl(pyre_object::PY_NULL)?.as_secs_f64(),
-    ))
+    Ok(floatobject::w_float_new(pytime_as_seconds_double(
+        time_impl(pyre_object::PY_NULL)?,
+    )))
 }
 
 /// time.time_ns() → int (nanoseconds since epoch)
 #[crate::pyre_function]
 pub fn time_ns() -> Result<PyObjectRef, crate::PyError> {
-    Ok(w_int_new(time_impl(pyre_object::PY_NULL)?.as_nanos() as i64))
+    Ok(w_int_new(time_impl(pyre_object::PY_NULL)?))
 }
 
 /// time.monotonic() → float
@@ -367,7 +370,6 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
             "sleep length must be non-negative",
         ));
     }
-    let dur = std::time::Duration::from_nanos(timeout_ns as u64);
     // `nanosleep` is a `releasegil=True` external (interp_time.py), so
     // only the blocking call itself runs outside the free-threaded GC's STW
     // RUNNING census.  `checksignals` runs with the GIL re-acquired
@@ -379,7 +381,7 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
     {
         // The controller services `rtime.sleep`; signal handling is its
         // concern. The trampoline body does not nest a second GIL leave.
-        majit_rlib::rtime::sleep(dur.as_secs_f64())
+        majit_rlib::rtime::sleep(pytime_as_seconds_double(timeout_ns))
             .map_err(|errno| crate::PyError::os_error_syscall(errno, pyre_object::PY_NULL))?;
         Ok(w_none())
     }
@@ -389,17 +391,17 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
         // deadline from `rtime.c_clock_gettime(CLOCK_MONOTONIC)`; on EINTR
         // deliver any pending signal and retry with the remaining time,
         // breaking once the deadline has passed.
-        let deadline = clock_monotonic_duration()? + dur;
+        let deadline = clock_monotonic_nanos()?.saturating_add(timeout_ns);
         #[cfg(not(rtime_have_clock_nanosleep))]
-        let mut remaining = dur;
+        let mut remaining = timeout_ns;
         loop {
             // `TIMER_ABSTIME`: a retry waits for the same deadline.
             #[cfg(rtime_have_clock_nanosleep)]
             let slept = pyre_object::with_roots!(w_secs => {
                 let _blocking = crate::module::thread::before_external_block();
                 let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
-                ts.c_tv_sec = deadline.as_secs() as _;
-                ts.c_tv_nsec = deadline.subsec_nanos() as _;
+                ts.c_tv_sec = deadline.div_euclid(1_000_000_000) as _;
+                ts.c_tv_nsec = deadline.rem_euclid(1_000_000_000) as _;
                 let ret = unsafe {
                     majit_rlib::rtime::c_clock_nanosleep(
                         libc::CLOCK_MONOTONIC,
@@ -419,8 +421,8 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
             let slept = pyre_object::with_roots!(w_secs => {
                 let _blocking = crate::module::thread::before_external_block();
                 let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
-                ts.c_tv_sec = remaining.as_secs() as _;
-                ts.c_tv_nsec = remaining.subsec_nanos() as _;
+                ts.c_tv_sec = remaining.div_euclid(1_000_000_000) as _;
+                ts.c_tv_nsec = remaining.rem_euclid(1_000_000_000) as _;
                 // `interp_time.nanosleep` — GIL already left by
                 // `before_external_block`; `rtime.c_nanosleep` saves errno.
                 unsafe { majit_rlib::rtime::c_nanosleep(&mut ts, std::ptr::null_mut()) }
@@ -433,7 +435,7 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
                 pyre_object::with_roots!(w_secs => {
                     crate::module::signal::interp_signal::checksignals_now()
                 })?;
-                let now = clock_monotonic_duration()?;
+                let now = clock_monotonic_nanos()?;
                 if now >= deadline {
                     return Ok(w_none());
                 }
@@ -454,10 +456,7 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
         // The guest has no scheduler of its own, so the wait is the
         // embedder's to take.
         let _blocking = crate::module::thread::before_external_block();
-        with_clock(
-            |clock| clock.sleep_nanos(dur.as_nanos().min(u64::MAX as u128) as u64),
-            (),
-        );
+        with_clock(|clock| clock.sleep_nanos(timeout_ns as u64), ());
         Ok(w_none())
     }
     #[cfg(not(any(
@@ -467,7 +466,7 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
     )))]
     {
         let _blocking = crate::module::thread::before_external_block();
-        std::thread::sleep(dur);
+        std::thread::sleep(std::time::Duration::from_nanos(timeout_ns as u64));
         Ok(w_none())
     }
 }
@@ -1932,7 +1931,7 @@ fn _get_seconds(w_seconds: Option<PyObjectRef>) -> Result<time_t, crate::PyError
         || crate::PyError::overflow_error("timestamp out of range for platform time_t");
     let mut w_seconds = match w_seconds {
         Some(w_seconds) if !unsafe { is_none(w_seconds) } => w_seconds,
-        _ => return Ok(duration_since_epoch().as_secs() as time_t),
+        _ => return Ok(system_clock_nanos().div_euclid(1_000_000_000) as time_t),
     };
     if !unsafe { pyre_object::is_float(w_seconds) }
         && pyre_object::with_roots!(w_seconds => unsafe { crate::builtins::index_check(w_seconds) })

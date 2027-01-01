@@ -1,11 +1,10 @@
 //! cmath module implementations — PyPy: pypy/module/cmath/interp_cmath.py
 //!
-//! Complex math via `pymath::cmath` (the `rpython.rlib.rcomplex` role,
-//! with CPython's special-value tables).  Arguments are unpacked through
-//! `builtins::complex_as_ccomplex`.
+//! Complex math via `majit_rlib::rcomplex` (`rpython.rlib.rcomplex`).
+//! Arguments are unpacked through `builtins::complex_as_ccomplex`.
 
-use num_complex::Complex64;
-use pymath::cmath as pmc;
+use majit_rlib::rcomplex::{self, ComplexError};
+use majit_rlib::special_value::INF;
 use pyre_object::*;
 
 /// `space.unpackcomplex(w_z)`.
@@ -15,56 +14,83 @@ use pyre_object::*;
 /// `unpackcomplex` tries `__index__` first and names `complex()`; evidence:
 /// on 3.15.2, `isclose(x, 2)` is true for an `x` with `__float__` 2.0 and
 /// `__index__` 7.
-fn unpack(obj: PyObjectRef) -> Result<Complex64, pyre_interpreter::PyError> {
-    let (re, im) = pyre_interpreter::builtins::complex_as_ccomplex(obj)?;
-    Ok(Complex64::new(re, im))
+fn unpack(obj: PyObjectRef) -> Result<(f64, f64), pyre_interpreter::PyError> {
+    pyre_interpreter::builtins::complex_as_ccomplex(obj)
 }
 
 /// `call_c_func` (interp_cmath.py) — errno-style failures become the
 /// fixed cmath messages.
-fn map_err(e: pymath::Error) -> pyre_interpreter::PyError {
-    match e {
-        pymath::Error::EDOM => pyre_interpreter::PyError::value_error("math domain error"),
-        pymath::Error::ERANGE => pyre_interpreter::PyError::overflow_error("math range error"),
-    }
+fn call_c_func<T>(result: Result<T, ComplexError>) -> Result<T, pyre_interpreter::PyError> {
+    result.map_err(|e| match e {
+        ComplexError::ValueError => pyre_interpreter::PyError::value_error("math domain error"),
+        ComplexError::OverflowError => {
+            pyre_interpreter::PyError::overflow_error("math range error")
+        }
+        ComplexError::ZeroDivisionError => {
+            pyre_interpreter::PyError::zero_division("complex division by zero")
+        }
+    })
 }
 
 /// `space.newcomplex(resx, resy)`.
-fn wrap(z: Complex64) -> PyObjectRef {
-    complexobject::w_complex_new(z.re, z.im)
+fn wrap((re, im): (f64, f64)) -> PyObjectRef {
+    complexobject::w_complex_new(re, im)
 }
 
-/// `unaryfn` (interp_cmath.py) — unpack, compute, wrap.
+/// `unaryfn` (interp_cmath.py) — unpack, compute, wrap. The `c_*` helper
+/// returns `Result` (ValueError / OverflowError).
 macro_rules! cm1 {
-    ($name:ident) => {
+    ($name:ident, $c_fn:path) => {
         #[pyre_interpreter::pyre_function]
         pub fn $name(
             z: PyObjectRef,
             __slash__: (),
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-            pmc::$name(unpack(z)?).map(wrap).map_err(map_err)
+            let (x, y) = unpack(z)?;
+            Ok(wrap(call_c_func($c_fn(x, y))?))
         }
     };
 }
 
-cm1!(sqrt);
-cm1!(exp);
-cm1!(log10);
-cm1!(sin);
-cm1!(cos);
-cm1!(tan);
-cm1!(asin);
-cm1!(acos);
-cm1!(atan);
-cm1!(sinh);
-cm1!(cosh);
-cm1!(tanh);
-cm1!(asinh);
-cm1!(acosh);
-cm1!(atanh);
+/// `unaryfn` for a `c_*` helper that does not raise.
+macro_rules! cm1_ok {
+    ($name:ident, $c_fn:path) => {
+        #[pyre_interpreter::pyre_function]
+        pub fn $name(
+            z: PyObjectRef,
+            __slash__: (),
+        ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            let (x, y) = unpack(z)?;
+            Ok(wrap($c_fn(x, y)))
+        }
+    };
+}
 
-/// `wrapped_log` (interp_cmath.py) — with a base, `log(z)/log(base)`;
-/// `pymath::cmath::log` carries the `_Py_c_quot` division itself.
+cm1_ok!(sqrt, rcomplex::c_sqrt);
+cm1!(exp, rcomplex::c_exp);
+cm1!(log10, rcomplex::c_log10);
+cm1!(sin, rcomplex::c_sin);
+cm1!(cos, rcomplex::c_cos);
+cm1!(tan, rcomplex::c_tan);
+cm1_ok!(asin, rcomplex::c_asin);
+cm1_ok!(acos, rcomplex::c_acos);
+cm1!(atan, rcomplex::c_atan);
+cm1!(sinh, rcomplex::c_sinh);
+cm1!(cosh, rcomplex::c_cosh);
+cm1!(tanh, rcomplex::c_tanh);
+cm1_ok!(asinh, rcomplex::c_asinh);
+cm1_ok!(acosh, rcomplex::c_acosh);
+cm1!(atanh, rcomplex::c_atanh);
+
+/// `wrapped_log` (interp_cmath.py) — with a base, `space.truediv` of the two
+/// logarithms.
+///
+/// [3.15-spec] Both operands are converted before the first logarithm, the
+/// logarithm of the base discards the domain error of `log(0)`, and a zero
+/// divisor is `ValueError("math domain error")` ↔ PyPy raises for `log(0)` at
+/// once and reports a zero divisor as `ZeroDivisionError`; evidence: on
+/// 3.15.2, `log(0, 2.5j)` is `(-inf+infj)`, `log(2, 1)` is a `ValueError`, and
+/// `log(0, "x")` is a `TypeError`.
 #[pyre_interpreter::pyre_function]
 pub fn log(
     z: PyObjectRef,
@@ -72,26 +98,38 @@ pub fn log(
     __slash__: (),
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let mut w_base = base.unwrap_or(pyre_object::PY_NULL);
-    let z = pyre_object::with_roots!(w_base => unpack(z))?;
-    let base = if w_base.is_null() {
-        None
+    let (zx, zy) = pyre_object::with_roots!(w_base => unpack(z))?;
+    if w_base.is_null() {
+        return Ok(wrap(call_c_func(rcomplex::c_log(zx, zy))?));
+    }
+    let (bx, by) = unpack(w_base)?;
+    let logz = if zx == 0.0 && zy == 0.0 {
+        (-INF, zy.atan2(zx))
     } else {
-        Some(unpack(w_base)?)
+        call_c_func(rcomplex::c_log(zx, zy))?
     };
-    pmc::log(z, base).map(wrap).map_err(map_err)
+    let logbase = call_c_func(rcomplex::c_log(bx, by))?;
+    if logbase.0 == 0.0 && logbase.1 == 0.0 {
+        return call_c_func(Err(ComplexError::ValueError));
+    }
+    let mut w_logz = wrap(logz);
+    let w_logbase = pyre_object::with_roots!(w_logz => wrap(logbase));
+    pyre_interpreter::baseobjspace::truediv(w_logz, w_logbase)
 }
 
 /// `wrapped_phase` — a float result, not a complex.
 #[pyre_interpreter::pyre_function]
 pub fn phase(z: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let phi = pmc::phase(unpack(z)?).map_err(map_err)?;
+    let (x, y) = unpack(z)?;
+    let phi = rcomplex::c_phase(x, y);
     Ok(floatobject::w_float_new(phi))
 }
 
 /// `wrapped_polar` — `(r, phi)` tuple.
 #[pyre_interpreter::pyre_function]
 pub fn polar(z: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let (r, phi) = pmc::polar(unpack(z)?).map_err(map_err)?;
+    let (x, y) = unpack(z)?;
+    let (r, phi) = call_c_func(rcomplex::c_polar(x, y))?;
     let mut fields = pyre_object::gc_roots::RootedItems::new();
     fields.push(floatobject::w_float_new(r));
     fields.push(floatobject::w_float_new(phi));
@@ -108,25 +146,28 @@ pub fn rect(
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let r = pyre_object::with_roots!(phi => pyre_interpreter::baseobjspace::float_w(r))?;
     let phi = pyre_interpreter::baseobjspace::float_w(phi)?;
-    pmc::rect(r, phi).map(wrap).map_err(map_err)
+    Ok(wrap(call_c_func(rcomplex::c_rect(r, phi))?))
 }
 
 /// `wrapped_isfinite` — both components finite.
 #[pyre_interpreter::pyre_function]
 pub fn isfinite(z: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    Ok(w_bool_from(pmc::isfinite(unpack(z)?)))
+    let (x, y) = unpack(z)?;
+    Ok(w_bool_from(rcomplex::c_isfinite(x, y)))
 }
 
 /// `wrapped_isinf` — either component infinite.
 #[pyre_interpreter::pyre_function]
 pub fn isinf(z: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    Ok(w_bool_from(pmc::isinf(unpack(z)?)))
+    let (x, y) = unpack(z)?;
+    Ok(w_bool_from(rcomplex::c_isinf(x, y)))
 }
 
 /// `wrapped_isnan` — either component NaN.
 #[pyre_interpreter::pyre_function]
 pub fn isnan(z: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    Ok(w_bool_from(pmc::isnan(unpack(z)?)))
+    let (x, y) = unpack(z)?;
+    Ok(w_bool_from(rcomplex::c_isnan(x, y)))
 }
 
 /// `cmath.isclose(a, b, *, rel_tol=1e-09, abs_tol=0.0)` — complex
@@ -150,14 +191,14 @@ pub fn isclose(
     let w_rel = roots.get(base + 2);
     let w_abs = roots.get(base + 3);
     drop(roots);
-    let Complex64 { re: ar, im: ai } = a?;
+    let (ar, ai) = a?;
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_b, w_rel, w_abs]);
     let b = unpack(roots.get(base));
     let w_rel = roots.get(base + 1);
     let w_abs = roots.get(base + 2);
     drop(roots);
-    let Complex64 { re: br, im: bi } = b?;
+    let (br, bi) = b?;
     // `abs_tol` is looked up after `rel_tol`'s `__float__` ran.
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_rel, w_abs]);

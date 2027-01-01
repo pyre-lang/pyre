@@ -23,7 +23,7 @@ fn monotonic() -> PyTime_t {
 }
 
 fn wall_clock() -> PyTime_t {
-    interp_time::duration_since_epoch().as_nanos() as PyTime_t
+    interp_time::system_clock_nanos() as PyTime_t
 }
 
 /// `PyTime_AsSecondsDouble(t)` — nanoseconds as seconds.
