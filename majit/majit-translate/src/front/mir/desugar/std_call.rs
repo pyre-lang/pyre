@@ -8033,6 +8033,7 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         dest_ty: &TyRef,
         arg_is_range_full: bool,
+        arg_is_string_chars: bool,
     ) -> Result<(Variable, Variable), LowerError> {
         if matches!(
             name,
@@ -8044,6 +8045,8 @@ impl<'a> Lowering<'a> {
                 .and_then(Option::as_ref)
                 .map(|ty| self.value_type_of(ty));
             let ptr = match ptr_ty {
+                // `s.chars` of a STR lowers to the STR itself.
+                _ if arg_is_string_chars => self.string_chars_address(mir_bb, args[0].clone()),
                 Some(ty @ (ValueType::Int | ValueType::Unsigned)) => {
                     self.retype_word(mir_bb, args[0].clone(), &ty, &ValueType::Unsigned)
                 }

@@ -956,17 +956,23 @@ macro_rules! py_checked_arity_fn {
 /// ```ignore
 /// interp2app!("collect", interp_gc::collect)
 /// ```
+///
+/// `interp2app!(method $key, $f)` is the same for an entry of a `TypeDef`,
+/// whose first parameter carries `#[receiver(...)]`.
 #[macro_export]
 macro_rules! interp2app {
-    (@ $key:expr, [$($owner:tt)*] $head:ident :: $($rest:tt)+) => {
-        $crate::interp2app!(@ $key, [$($owner)* $head ::] $($rest)+)
+    (method $key:expr, $($f:tt)+) => {
+        $crate::interp2app!(@ make_builtin_function_with_arity_and_maybe_sig, $key, [] $($f)+)
     };
-    (@ $key:expr, [$($owner:tt)*] $f:ident) => {
+    (@ $make:ident, $key:expr, [$($owner:tt)*] $head:ident :: $($rest:tt)+) => {
+        $crate::interp2app!(@ $make, $key, [$($owner)* $head ::] $($rest)+)
+    };
+    (@ $make:ident, $key:expr, [$($owner:tt)*] $f:ident) => {
         ::paste::paste! {
             $($owner)* [<$f _pyre_apply_kwonly_defaults>](
                 $crate::gateway::function_set_null_positional_defaults(
                     $crate::gateway::function_set_text_signature(
-                        $crate::make_module_builtin_function_with_arity_and_maybe_sig(
+                        $crate::$make(
                             $key,
                             $($owner)* $f,
                             $($owner)* [<$f _pyre_arity>](),
@@ -980,7 +986,9 @@ macro_rules! interp2app {
         }
     };
     ($key:expr, $($f:tt)+) => {
-        $crate::interp2app!(@ $key, [] $($f)+)
+        $crate::interp2app!(
+            @ make_module_builtin_function_with_arity_and_maybe_sig, $key, [] $($f)+
+        )
     };
 }
 

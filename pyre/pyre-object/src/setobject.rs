@@ -7784,13 +7784,22 @@ unsafe fn listview_bytes_of(
     None
 }
 
-/// `objspace.py listview_ascii` for an exact list, or an exact `str`.
+/// `objspace.py listview_ascii` for an exact list, set, frozenset or `str`.
 /// `UnicodeDictStrategy` has no `listview_ascii`.
-unsafe fn listview_ascii_of(
+///
+/// # Safety
+/// `obj` must be a live object.
+pub unsafe fn listview_ascii_of(
     obj: PyObjectRef,
 ) -> Option<Vec<*const crate::unicodeobject::UnicodeValueStorage>> {
     if unsafe { crate::is_exact_list(obj) } {
         return unsafe { crate::listobject::w_list_getitems_ascii(obj) };
+    }
+    if unsafe {
+        crate::is_exact_type(obj, &crate::SET_TYPE)
+            || crate::is_exact_type(obj, &crate::FROZENSET_TYPE)
+    } {
+        return unsafe { w_set_listview_ascii(obj) };
     }
     if unsafe { crate::is_exact_type(obj, &crate::STR_TYPE) } {
         return unsafe { crate::w_unicode_listview_ascii(obj) };
