@@ -540,13 +540,14 @@ pub(crate) fn compute_blackhole_resume_facts(
     pc: usize,
     in_flight_callee_may_raise: bool,
 ) -> BlackholeResumeFacts {
-    // `abort` is an op the codewriter could not lower: the blackhole stops
-    // on it (`handler_abort_marker`). `compute_blackhole_may_reject_unresolved_call`
+    // Both `handler_abort_marker` and `bhimpl_abort_permanent` stop the
+    // blackhole. Only the root can resume at its stamped Python opcode.
+    // `compute_blackhole_may_reject_unresolved_call`
     // does not count one in the body it is asked about, because the root level
     // resumes at its own coordinate. These facts are for the levels below it.
     let is_abort = |start: usize| {
         crate::jitcode_runtime::decode_op_at(jitcode.code.as_slice(), start)
-            .is_some_and(|op| op.opname == "abort")
+            .is_some_and(|op| matches!(op.opname, "abort" | "abort_permanent"))
     };
     match crate::jitcode_runtime::blackhole_resume_reachable_starts(
         jitcode.code.as_slice(),

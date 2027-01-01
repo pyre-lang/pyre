@@ -7,6 +7,8 @@
 # A later section covers `yield from` into a raising delegate, with a handler
 # around the `yield from` and with the caller catching, and recursive
 # `yield from` that raises RecursionError.
+# The last section calls a generator, coroutine and async generator function from
+# its own body: the call returns a new object and does not run the body.
 
 N = 5000
 
@@ -163,4 +165,72 @@ for _ in range(3):
         raise AssertionError
     except RecursionError:
         pass
+
+def count_down(n):
+    if n:
+        for x in count_down(n - 1):
+            yield x
+    yield n
+
+
+def walk(node):
+    if node is not None:
+        for x in walk(node[0]):
+            yield x
+        yield node[1]
+        for x in walk(node[2]):
+            yield x
+
+
+def build(lo, hi):
+    if lo >= hi:
+        return None
+    mid = (lo + hi) // 2
+    return build(lo, mid), mid, build(mid + 1, hi)
+
+
+async def depth(n):
+    if n:
+        return await depth(n - 1) + 1
+    return 0
+
+
+async def async_count_down(n):
+    if n:
+        async for x in async_count_down(n - 1):
+            yield x
+    yield n
+
+
+async def collect(n):
+    result = []
+    async for x in async_count_down(n):
+        result.append(x)
+    return result
+
+
+def drive(coroutine):
+    try:
+        coroutine.send(None)
+    except StopIteration as stop:
+        return stop.value
+    raise AssertionError("the coroutine suspended")
+
+
+TREE = build(0, 15)
+for _ in range(2000):
+    seen = []
+    for x in count_down(1):
+        seen.append(x)
+    assert seen == [0, 1], seen
+    seen = []
+    for x in count_down(3):
+        seen.append(x)
+    assert seen == [0, 1, 2, 3], seen
+    seen = []
+    for x in walk(TREE):
+        seen.append(x)
+    assert seen == list(range(15)), seen
+    assert drive(depth(5)) == 5
+    assert drive(collect(3)) == [0, 1, 2, 3]
 print("OK")

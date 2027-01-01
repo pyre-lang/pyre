@@ -7,7 +7,6 @@ use pyre_interpreter::{locals_w, locals_w_mut};
 use std::cell::UnsafeCell;
 use std::sync::{Arc, Once};
 
-use pyre_interpreter::bytecode::{Instruction, OpArgState};
 use pyre_interpreter::{
     PyResult, function_get_closure, function_get_globals_obj, function_get_name, is_function,
     register_jit_exc_clearer, register_jit_exc_raiser, register_jit_function_caller,
@@ -97,64 +96,6 @@ fn refresh_host_vable_frame(
 // warmspot.py `jd.result_type = getkind(portal.getreturnvar().concretetype)[0]`.
 // The bytecode portal is Ref; `hash_driver` / `_do_extend_jitdriver` are Int.
 // CALL_ASSEMBLER blackhole results follow that driver's `handle_jitexception`.
-
-#[inline]
-pub(crate) fn recursive_force_cache_safe(callable: PyObjectRef) -> bool {
-    unsafe {
-        if pyre_interpreter::is_builtin_code(
-            pyre_interpreter::function_get_code(callable) as pyre_object::PyObjectRef
-        ) {
-            return false;
-        }
-        if !function_get_closure(callable).is_null() {
-            return false;
-        }
-        let code =
-            &*(pyre_interpreter::get_pycode(callable) as *const pyre_interpreter::CodeObject);
-        let func_name = function_get_name(callable);
-        let mut arg_state = OpArgState::default();
-        let mut saw_self_reference = false;
-
-        for code_unit in code.instructions.iter().copied() {
-            let (instruction, op_arg) = arg_state.get(code_unit);
-            match instruction {
-                Instruction::LoadName { namei } => {
-                    let idx = namei.get(op_arg).as_u32() as usize;
-                    if code.names.as_slice()[idx].as_str() != func_name {
-                        return false;
-                    }
-                    saw_self_reference = true;
-                }
-                Instruction::LoadGlobal { namei } => {
-                    let raw = namei.get(op_arg).as_u32() as usize;
-                    let name_idx = raw >> 1;
-                    if code.names.as_slice()[name_idx].as_str() != func_name {
-                        return false;
-                    }
-                    saw_self_reference = true;
-                }
-                Instruction::StoreName { .. }
-                | Instruction::StoreGlobal { .. }
-                | Instruction::LoadDeref { .. }
-                | Instruction::StoreDeref { .. }
-                | Instruction::DeleteDeref { .. }
-                | Instruction::ImportName { .. }
-                | Instruction::ImportFrom { .. }
-                | Instruction::DeleteName { .. }
-                | Instruction::DeleteGlobal { .. }
-                | Instruction::MakeCell { .. }
-                | Instruction::CopyFreeVars { .. } => return false,
-                _ => {}
-            }
-        }
-
-        if !saw_self_reference {
-            return false;
-        }
-    }
-
-    true
-}
 
 // Force cache implementation removed — CallAssemblerI + bridge
 // handles recursive dispatch natively.
@@ -7457,63 +7398,9 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
 // RPython blackhole.py: bhimpl_recursive_call_i, bhimpl_residual_call_*
 //
 // These are called by the BlackholeInterpreter through JitCode.fn_ptrs.
-// Residual calls execute without accidental JIT re-entry; recursive portal
-// calls are routed explicitly through the jitdriver's portal runner.
-
-fn bh_call_self_recursive_portal(
-    ec: *const pyre_interpreter::PyExecutionContext,
-    callable: PyObjectRef,
-    args: &mut [PyObjectRef],
-) -> Option<i64> {
-    // "Is the caller running this same code object?" is an identity test on
-    // the chain slot, which is what `vref_referent` exists for: it returns
-    // what `topframeref` NAMES, without forcing.  `gettopframe_raw` forces,
-    // and a force while the trace records clears the
-    // `TOKEN_TRACING_RESCALL` marker (`virtualref.py:161-167`) that
-    // `tracing_after_residual_call` reads back as "the callee escaped this
-    // vref" — the probe would report its own read as an escape, and the
-    // recorded `VIRTUAL_REF_FINISH` then materializes the caller frame on
-    // every execution of the compiled trace.
-    //
-    // A null referent names no reachable frame (a caller that is still
-    // virtual), so there is nothing to compare: decline, and the generic
-    // residual below runs the call.
-    let parent_frame_ptr =
-        unsafe { pyre_interpreter::executioncontext::vref_referent((*ec).topframeref()) };
-    if parent_frame_ptr.is_null() {
-        return None;
-    }
-    let parent_frame = unsafe { &*parent_frame_ptr };
-    let callable_code = unsafe { pyre_interpreter::getcode(callable) };
-    if parent_frame.pycode != callable_code as *const () {
-        return None;
-    }
-    if !recursive_force_cache_safe(callable) {
-        return None;
-    }
-
-    // blackhole.py get_portal_runner bhimpl_recursive_call_* reaches the
-    // jitdriver's portal runner.  This branch narrows pyre's generic
-    // Python CALL helper back to that shape for self-recursive portal
-    // calls; non-recursive residual calls below remain opaque plain calls.
-    let mut frame = match pyre_interpreter::call::prepare_user_call(ec, callable, args) {
-        Ok(frame) => frame,
-        Err(err) => {
-            publish_residual_call_error(err);
-            return Some(0);
-        }
-    };
-    // The frame was built on the line above, so this entry is the callee's
-    // activation and owes `execute_frame`'s hook bracket.
-    let result = crate::eval::portal_activation_result(&mut frame);
-    Some(match result {
-        Ok(result) => result as i64,
-        Err(err) => {
-            publish_residual_call_error(err);
-            0
-        }
-    })
-}
+// A residual call runs the callee's own function (`bhimpl_residual_call_r_r`
+// is `cpu.bh_call_r(func, ...)`); a Python callee reaches the portal through
+// `PyFrame.run`, a self-recursive one included.
 
 /// RPython: bhimpl_recursive_call_i — call a Python function in blackhole mode.
 ///
@@ -8092,10 +7979,6 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
                     0
                 }
             };
-        }
-        let mut call_args = reload_args();
-        if let Some(result) = bh_call_self_recursive_portal(ec, callable, &mut call_args) {
-            return result;
         }
         let saved_ctx = pyre_interpreter::call::take_last_exec_ctx();
         let _root = pyre_object::gc_roots::push_roots();

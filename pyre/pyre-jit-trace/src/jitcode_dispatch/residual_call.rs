@@ -14317,21 +14317,10 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
                 }
-                // `pyframe.py fget_f_back` → `getnextframe_nohidden`.
-                // Descend that getter here.
+                // `pyframe.py fget_f_back`, `fget_code`, `fget_f_lasti`,
+                // `fget_f_lineno`. Descend those getters here.
                 if let Some(attr_name) = attr_name.as_deref()
-                    && try_walker_orthodox_frame_f_back(
-                        ctx, op.pc, obj_opref, attr_name, dst, dst_bank,
-                    )?
-                    .is_some()
-                {
-                    return Ok((DispatchOutcome::Continue, op.next_pc));
-                }
-                // `pyframe.py fget_code` → `getcode()` → `hint(self.pycode,
-                // promote=True)`. Descend that getter so the promote records
-                // GUARD_VALUE (`PyFrame.getcode`).
-                if let Some(attr_name) = attr_name.as_deref()
-                    && try_walker_orthodox_frame_f_code(
+                    && try_walker_orthodox_frame_getter(
                         ctx, op.pc, obj_opref, attr_name, dst, dst_bank,
                     )?
                     .is_some()

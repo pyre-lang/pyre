@@ -159,7 +159,7 @@ unsafe fn args_tuple_shape_probe(
 /// [`walker_specialize_traceback_walk_field`] pins by class:
 /// `typedef.py interp_attrproperty_w('frame')` and `pytraceback.py
 /// descr_get_next`. `frame.f_code` is not a slot fold:
-/// [`try_walker_orthodox_frame_f_code`] descends `pyframe.py fget_code` so
+/// [`try_walker_orthodox_frame_getter`] descends `pyframe.py fget_code` so
 /// `PyFrame.getcode`'s `hint(self.pycode, promote=True)` records GUARD_VALUE.
 /// None of the remaining hops dispatches anywhere or can raise.  `tb_lineno`
 /// is not a slot fold: [`try_walker_orthodox_traceback_lineno`] descends
@@ -756,269 +756,6 @@ fn walker_frame_executing_py_pc<Sym: WalkSym>(
         frame_box,
         residual_call::portal_vable_last_instr_py_pc(ctx)?,
     ))
-}
-
-/// Pin a frame-attribute receiver to the frame type's getset.
-///
-/// Its class, its `w_class` and the frame type's `version_tag` are guarded, so
-/// rebinding the getset on the type revokes the loop instead of the fold
-/// outliving the descriptor that produced it.  This is the half of
-/// [`walker_prove_owned_frame_pc`] that does not ask whether the receiver is
-/// the frame the walk is executing: `f_back` records a field on the object,
-/// and `pyframe.py get_f_back` derefs `f_backref` without forcing, so a
-/// receiver that merely *is* a frame still owes these guards.
-fn walker_guard_frame_attr_receiver<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    obj: OpRef,
-    concrete_obj: pyre_object::PyObjectRef,
-) -> Result<bool, DispatchError> {
-    let w_type = pyre_interpreter::typedef::gettypeobject(&pyre_interpreter::pyframe::FRAME_TYPE);
-    let version_tag = unsafe { pyre_object::typeobject::w_type_get_version_tag(w_type) };
-    if version_tag == 0
-        || !std::ptr::eq(
-            unsafe { (*concrete_obj).ob_type },
-            &pyre_interpreter::pyframe::FRAME_TYPE as *const _,
-        )
-    {
-        return Ok(false);
-    }
-    walker_guard_exception_attr_slot(ctx, op_pc, obj, concrete_obj, w_type)?;
-    Ok(true)
-}
-
-/// Prove the receiver IS the frame the walk is executing, and answer that
-/// frame's executing pc.
-///
-/// Shared by the two owned-frame getter folds, which answer a coordinate the
-/// walk holds rather than the one the frame's own field records and therefore
-/// owe the same proof about the object in hand.
-///
-/// The receiver is pinned two ways.  [`walker_guard_frame_attr_receiver`]
-/// guards the type.  And when the receiver arrives in a box other than the
-/// frame's own — a local the loop hoisted the frame into — a `ptr_eq` against
-/// that box is guarded, so a later entry holding a different frame side-exits
-/// to the residual rather than reading this trace's coordinate.  That second
-/// pin is only meaningful once [`walker_frame_executing_py_pc`] has named the
-/// frame this walk is executing.
-fn walker_prove_owned_frame_pc<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    obj: OpRef,
-    concrete_obj: pyre_object::PyObjectRef,
-) -> Result<Option<u32>, DispatchError> {
-    let Some((frame_box, py_pc)) = walker_frame_executing_py_pc(ctx, concrete_obj, op_pc) else {
-        return Ok(None);
-    };
-    if !walker_guard_frame_attr_receiver(ctx, op_pc, obj, concrete_obj)? {
-        return Ok(None);
-    }
-    if obj != frame_box {
-        walker_guard_stamped_ptr_eq(ctx, op_pc, obj, frame_box)?;
-    }
-    Ok(Some(py_pc))
-}
-
-/// `pyframe.py fget_f_lasti` — `return self.last_instr`, loop-free and
-/// carrying no hint, so `policy.py look_inside_graph` admits it, `jtransform.py
-/// rewrite_op_jit_force_virtualizable` deletes the force
-/// `rvirtualizable.py hook_access_field` injects, and `pyjitpl.py
-/// opimpl_getfield_vable_i` answers the field out of `virtualizable_boxes`.
-/// The box there is a `ConstInt`, because the only writer is the bytecode
-/// dispatch's `_opimpl_setfield_vable` of the pc it is about to run — which is
-/// why upstream answers the read for less than a loop that does not perform
-/// it.  Nothing forces, so the generic reader's residual boundary buys nothing
-/// and this emits the same constant.
-///
-/// The constant owes two coordinates the residual boundary hides.
-/// `last_instr` is an instruction-unit index here while the getset reports the
-/// byte offset (`typedef.rs` returns `fget_f_lasti() * 2`), so the emission
-/// carries the factor; without it a `dis` consumer's `f_lasti // 2` lands on
-/// half the instruction index.  And the field has two writers on two
-/// conventions — `flush_walk_end_state_to_frame` stores the resume coordinate
-/// `pc - 1`, `LiveLastInstrGuard::enter_frame` stores the executing pc
-/// unshifted — and a getter owes the executing one, which is what
-/// [`walker_frame_executing_py_pc`] resolves.
-///
-/// `last_instr` travels as half of a pair — `capture_frame_scalars` records it
-/// beside `valuestackdepth` because the interpreter derives its next opcode
-/// from `last_instr + 1` and reads the operand stack at `valuestackdepth`, so
-/// a consumer restoring one of them owes the other.  This emission assumes
-/// nothing about `valuestackdepth` and is entitled to: it is a pure read that
-/// never reaches the frame at all.  The pc it answers with comes from the
-/// walk's own trace-time coordinate, not from the frame's field, so no state
-/// is captured, none is restored, and the pair is never split.  Writing
-/// `last_instr` from here would incur that obligation, which is the second
-/// reason this path never does.
-///
-/// The receiver is pinned by [`walker_prove_owned_frame_pc`].
-fn try_walker_specialize_frame_lasti<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    obj: OpRef,
-    concrete_obj: pyre_object::PyObjectRef,
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    let Some(py_pc) = walker_prove_owned_frame_pc(ctx, op_pc, obj, concrete_obj)? else {
-        return Ok(None);
-    };
-    let value = py_pc as i64 * 2;
-    let raw = ctx.trace_ctx.const_int(value);
-    let boxed = walker_box_int(ctx, op_pc, raw, value)?;
-    // `walker_box_int` emits a heap `NewWithVtable`, so the recording-time
-    // shadow has to be a heap `W_IntObject` too — the same pairing
-    // [`box_int_concrete`] makes for a residual whose result arrived tagged.
-    ctx.trace_ctx.set_opref_concrete(
-        boxed,
-        majit_ir::Value::Ref(majit_ir::GcRef(
-            pyre_object::intobject::w_int_new_unique(value) as usize,
-        )),
-    );
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, boxed)?;
-    Ok(Some(()))
-}
-
-/// Runtime half of the owned-frame `f_lineno` getter: `pyframe.py
-/// fget_f_lineno` with the executing `last_instr` supplied by its caller
-/// instead of read back off the frame.
-extern "C" fn jit_frame_f_lineno_at(
-    frame: *const pyre_interpreter::PyFrame,
-    last_instr: i64,
-) -> pyre_object::PyObjectRef {
-    unsafe { &*frame }.f_lineno_at(last_instr as isize)
-}
-
-/// `pyframe.py fget_f_lineno` — the line the frame is currently executing.
-///
-/// Unlike its `f_lasti` sibling this is **not** a constant, and upstream's
-/// compiled shape is not one either.  `policy.py look_inside_graph` admits
-/// `fget_f_lineno` and `pyjitpl.py opimpl_getfield_vable_r` answers the
-/// `debugdata` test out of `virtualizable_boxes`, but the decode underneath —
-/// `pytraceback.py offset2lineno` walking the line table — stays a residual
-/// call.  One non-forcing call is the shape to emit.
-///
-/// What this removes is the FORCE, not the call.  The generic reader
-/// residualizes `space.getattr` as a single `CALL_MAY_FORCE`, and a may-force
-/// boundary materializes the virtualizable — which is the only reason the
-/// getter could read `last_instr` off the frame at all, since that field is
-/// virtualizable and a compiled loop keeps the live coordinate in its own
-/// state.  Handing the leaf the coordinate the walk already holds
-/// ([`walker_prove_owned_frame_pc`]) removes that reason, leaving a leaf call
-/// that names the frame without forcing it.
-///
-/// The leaf is [`PyFrame::f_lineno_at`], i.e. the getter body whole.  Its
-/// `f_trace` test, `-1` sentinel and `first_line_number` fallback are one
-/// decision, and `w_f_trace` can be armed while the loop is already compiled,
-/// so that decision belongs at run time rather than baked into the trace.
-///
-/// Measured on a 200k-iteration read against a same-shape loop that does not
-/// read the frame, best of 5: the read costs 0.0274s through the residual and
-/// 0.0069s through this emission, against 0.0084s on CPython 3.14.6 and
-/// 0.0227s on pypy3.  What removing the boundary is worth is counted rather
-/// than inferred — the optimized trace loses half its `CALL_MAY_FORCE` (16 ->
-/// 8) and half its `GuardNotForced` (16 -> 8) — and the two arms report the
-/// same `loops_compiled`, `loops_aborted` and `guard_failures`, so the
-/// difference is the emission and not one arm compiling less.
-///
-/// The call states an empty `EffectInfo` descr set, which is not a claim that
-/// the leaf reads nothing: `make_call_descr_sized` panics on a non-empty raw
-/// descr set minted after `compute_bitstrings`, and `finish_setup_descrs` runs
-/// before any trace does, so every trace-time residual states the empty set and
-/// `extraeffect` carries what is claimed.
-///
-/// The empty set is inert because no trace op names a field the leaf reads, and
-/// `force_from_effectinfo` forces only descrs already in `cached_fields`.  The
-/// reads are `PyFrame.pycode` and `PyFrame.debugdata`, then
-/// `FrameDebugData.w_f_trace` and the code object's `linetable` and
-/// `first_line_number`; `pyframe_debugdata_descr` has no emitter, `w_f_trace`
-/// has no descr at all, and neither vable slot has a writer.  A later fold that
-/// gives one of them a descr and caches it owes this call an explicit op
-/// rather than a name in a read set it cannot carry.
-///
-/// `pycode` and `debugdata` are read off the frame in memory rather than
-/// through `virtualizable_entry_at`, where the neighbouring `locals()` fold
-/// reads `debugdata`.  Neither slot has a `setfield_vable` writer
-/// (`virtualizable_spec.rs` names the ones that do), so memory holds the live
-/// value while compiled code runs.
-///
-/// The executing receiver is pinned by [`walker_prove_owned_frame_pc`].
-fn try_walker_specialize_frame_lineno<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    obj: OpRef,
-    concrete_obj: pyre_object::PyObjectRef,
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    let last_instr_op =
-        if let Some(py_pc) = walker_prove_owned_frame_pc(ctx, op_pc, obj, concrete_obj)? {
-            ctx.trace_ctx.const_int(py_pc as i64)
-        } else {
-            // Not the executing virtualizable: `fget_f_lineno` /
-            // `get_last_lineno` (`pyframe.py`) read `last_instr` off the
-            // object and `offset2lineno`. A residual getattr is
-            // `CALL_MAY_FORCE` and `force_pyframe`s a compiled ancestor
-            // while this portal traces (`eval.rs` `force_pyframe`).
-            if !walker_guard_frame_attr_receiver(ctx, op_pc, obj, concrete_obj)? {
-                return Ok(None);
-            }
-            // `pyjitpl.py opimpl_getfield_vable_i` -> `_nonstandard_virtualizable`
-            // -> `emit_force_virtualizable` before `opimpl_getfield_gc_i`. Class
-            // guards prove the receiver is a frame; they do not prove it is not
-            // some other compiled frame's virtualizable whose `last_instr`
-            // currently lives in virtualizable boxes, so the heap word can be
-            // stale. The neighbouring `f_locals` arm records the same force
-            // through `walker_nonstandard_virtualizable` and declines when that
-            // cannot be recorded.
-            let Some(info) = ctx.trace_ctx.virtualizable_info().cloned() else {
-                return Ok(None);
-            };
-            let Some(last_instr_index) = info.static_field_index_by_name("last_instr") else {
-                return Ok(None);
-            };
-            let fielddescr = info.static_field_descr(last_instr_index);
-            let nonstandard = vable_ops::with_replace_frames(ctx, |ctx| {
-                vable_ops::walker_nonstandard_virtualizable(ctx, op_pc, obj, &fielddescr)
-            })?;
-            if !nonstandard {
-                return Ok(None);
-            }
-            let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-            let last_instr =
-                unsafe { (*(concrete_obj as *const pyre_interpreter::PyFrame)).last_instr };
-            let last_instr_op = crate::state::opimpl_getfield_gc_i(ctx.trace_ctx, obj, fielddescr);
-            ctx.trace_ctx
-                .set_opref_concrete(last_instr_op, majit_ir::Value::Int(last_instr as i64));
-            last_instr_op
-        };
-    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-    let last_instr = match ctx.trace_ctx.concrete_of_opref(last_instr_op) {
-        Some(majit_ir::Value::Int(value)) => value,
-        _ => unsafe { (*(concrete_obj as *const pyre_interpreter::PyFrame)).last_instr as i64 },
-    };
-    let value = ctx.trace_ctx.call_ref_typed_with_effect(
-        pyre_interpreter::residual_word_addr!(2, jit_frame_f_lineno_at),
-        &[obj, last_instr_op],
-        &[majit_ir::Type::Ref, majit_ir::Type::Int],
-        majit_ir::EffectInfo::new(
-            majit_ir::ExtraEffect::CannotRaise,
-            majit_ir::OopSpecIndex::None,
-        ),
-    );
-    // The recording-time shadow comes from the same entry point the leaf calls,
-    // so it carries the getter's own small-int caching rather than a second
-    // rendering of it.
-    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-    let concrete = unsafe {
-        (*(concrete_obj as *const pyre_interpreter::PyFrame)).f_lineno_at(last_instr as isize)
-    };
-    ctx.trace_ctx.set_opref_concrete(
-        value,
-        majit_ir::Value::Ref(majit_ir::GcRef(concrete as usize)),
-    );
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-    Ok(Some(()))
 }
 
 /// The two operands `builtins.rs super_operands_from_frame` reads off the
@@ -1667,25 +1404,6 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             )),
         );
         write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, proxy)?;
-        return Ok(Some(DispatchOutcome::Continue));
-    }
-    if name == "f_lasti"
-        && unsafe { (*concrete_obj).ob_type } == &pyre_interpreter::pyframe::FRAME_TYPE
-        && spec_gate(SpecFold::FrameLasti, || {
-            try_walker_specialize_frame_lasti(ctx, op_pc, obj, concrete_obj, dst, dst_bank)
-        })?
-        .is_some()
-    {
-        return Ok(Some(DispatchOutcome::Continue));
-    }
-    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-    if name == "f_lineno"
-        && unsafe { (*concrete_obj).ob_type } == &pyre_interpreter::pyframe::FRAME_TYPE
-        && spec_gate(SpecFold::FrameLineno, || {
-            try_walker_specialize_frame_lineno(ctx, op_pc, obj, concrete_obj, dst, dst_bank)
-        })?
-        .is_some()
-    {
         return Ok(Some(DispatchOutcome::Continue));
     }
     // mapdict.py `LOAD_ATTR_slowpath`: the map, the type version and the
@@ -9166,10 +8884,7 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
     // two guards above are the premise of a fold that is no longer there, and
     // the residual the caller falls through to recomputes the lookup from the
     // unguarded operands.
-    if try_walker_orthodox_frame_f_back(ctx, op.pc, r_args[2], name, dst, 'r')?.is_some() {
-        return Ok(Some(DispatchOutcome::Continue));
-    }
-    if try_walker_orthodox_frame_f_code(ctx, op.pc, r_args[2], name, dst, 'r')?.is_some() {
+    if try_walker_orthodox_frame_getter(ctx, op.pc, r_args[2], name, dst, 'r')?.is_some() {
         return Ok(Some(DispatchOutcome::Continue));
     }
     match try_walker_specialize_load_attr(ctx, op.pc, r_args[2], name, dst, 'r')? {
@@ -10991,23 +10706,8 @@ fn try_walker_specialize_builtin_locals_in_callee_expand<Sym: WalkSym>(
 /// look_inside_graph` admits them, `jtransform.py
 /// rewrite_op_jit_force_virtualizable` deletes the injected force, and
 /// `pyjitpl.py opimpl_getfield_vable_i` answers `last_instr` out of
-/// `virtualizable_boxes`.  Measured over a 200k-iteration read against a
-/// same-shape loop that does not read the frame: pypy3 answers `f_lasti`
-/// faster than that control loop -- the trace constant -- and pyre was 53x it,
-/// while `f_lineno` keeps one non-forcing residual on both and pyre is 2.1x.
-/// The two halves are closed by two different emissions, because the shapes
-/// they are closing to differ: [`try_walker_specialize_frame_lasti`] emits the
-/// constant, while [`try_walker_specialize_frame_lineno`] emits the one
-/// non-forcing residual upstream also keeps for the line-table decode.  Either
-/// is an optimization over a correct path, not a fix, and both owe two
-/// coordinates the boundary hides.  `last_instr` is an instruction-unit index
-/// here and the
-/// app-level getter reports it doubled (`typedef.rs`, matching `location.py
-/// offset2lineno`'s `stopat // 2` on the byte offset upstream stores), so an
-/// emission at the app level owes the factor.  And the field has two writers
-/// on two conventions: `flush_walk_end_state_to_frame` writes
-/// `resume_py_pc - 1` while `LiveLastInstrGuard::enter_frame` writes the
-/// executing pc unshifted, and a getter owes the executing one.
+/// `virtualizable_boxes`.  Both getters are descended by
+/// [`try_walker_orthodox_frame_getter`].
 /// An exact optimized-frame `f_locals` read is specialized
 /// below instead: `pyframe.py fast2locals` is `@jit.unroll_safe`, so upstream
 /// traces through it and reads the virtualizable boxes rather than forcing.
@@ -13070,73 +12770,35 @@ const FRAME_F_BACK_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "F-BACK-SUBWALK",
 };
 
-/// `frame.f_back` on a frame: walk `pyframe.py fget_f_back`.
-///
-/// The leaf is [`pyre_interpreter::pyframe::descr_get_f_back`], which calls
-/// `ExecutionContext.getnextframe_nohidden`. That walk's `f_backref()` is
-/// the foldable vref force; `getframe` and `leave` are the sites that
-/// `mark_as_escaped`, not this getter. A non-frame stays on the residual
-/// getset.
-pub(crate) fn try_walker_orthodox_frame_f_back<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    obj: OpRef,
-    name: &str,
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "f_back" {
-        return Ok(None);
-    }
-    let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
-        return Ok(None);
-    };
-    if unsafe { (*concrete).ob_type } != &pyre_interpreter::pyframe::FRAME_TYPE {
-        return Ok(None);
-    }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
-    let pre = ctx.trace_ctx.get_trace_position();
-    let frame_type = &pyre_interpreter::pyframe::FRAME_TYPE;
-    let frame_type_obj = pyre_interpreter::typedef::gettypeobject(frame_type);
-    let frame_type_addr = frame_type as *const _ as i64;
-    walker_guard_fold_class(ctx, op_pc, obj, frame_type_addr)?;
-    walker_guard_exact_w_class(ctx, op_pc, obj, frame_type_obj)?;
-    if !matches!(
-        try_walker_orthodox_descent(
-            ctx,
-            op_pc,
-            &[],
-            &[(obj, concrete)],
-            &[],
-            dst,
-            'r',
-            &FRAME_F_BACK_DESCENT,
-        )?,
-        Some(DispatchOutcome::Continue)
-    ) {
-        ctx.trace_ctx.cut_trace_with_snapshots(pre);
-        return Ok(None);
-    }
-    Ok(Some(()))
-}
-
 const FRAME_F_CODE_DESCENT: HelperDescent = HelperDescent {
     path: "pyframe::PyFrame::fget_f_code",
     decline_tag: "F-CODE-SUBWALK",
 };
 
-/// `frame.f_code` on a frame: walk `pyframe.py fget_code`.
+const FRAME_F_LASTI_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::pyframe::descr_get_f_lasti",
+    decline_tag: "F-LASTI-SUBWALK",
+};
+
+const FRAME_F_LINENO_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::pyframe::descr_get_f_lineno",
+    decline_tag: "F-LINENO-SUBWALK",
+};
+
+/// `frame.f_back` / `f_code` / `f_lasti` / `f_lineno` on a frame: walk
+/// `pyframe.py fget_f_back`, `fget_code`, `fget_f_lasti`, `fget_f_lineno`.
 ///
-/// The leaf is [`pyre_interpreter::pyframe::PyFrame::fget_f_code`], which
-/// calls [`pyre_interpreter::pyframe::PyFrame::getcode_w`]. That graph is
-/// `getfield_vable_r` of `pycode` then `ref_guard_value` — the GUARD_VALUE
-/// `PyFrame.getcode` records via `hint(self.pycode, promote=True)`. A
-/// non-frame stays on the residual getset. The `co_name` hop then sees a
-/// `PyCode` receiver from this descent the same way it would from any other
-/// attribute read.
-pub(crate) fn try_walker_orthodox_frame_f_code<Sym: WalkSym>(
+/// The leaves are [`pyre_interpreter::pyframe::descr_get_f_back`],
+/// [`pyre_interpreter::pyframe::PyFrame::fget_f_code`],
+/// [`pyre_interpreter::pyframe::descr_get_f_lasti`], and
+/// [`pyre_interpreter::pyframe::descr_get_f_lineno`]. `fget_f_back` calls
+/// `ExecutionContext.getnextframe_nohidden`; that walk's `f_backref()` is
+/// the foldable vref force. `fget_code` is `getfield_vable_r` of `pycode`
+/// then `ref_guard_value` — the GUARD_VALUE `PyFrame.getcode` records via
+/// `hint(self.pycode, promote=True)`. `fget_f_lasti` / `fget_f_lineno`
+/// getfield `last_instr`; the line-table walk `_offset2lineno` stays a
+/// residual call. A non-frame stays on the residual getset.
+pub(crate) fn try_walker_orthodox_frame_getter<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     obj: OpRef,
@@ -13144,18 +12806,27 @@ pub(crate) fn try_walker_orthodox_frame_f_code<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<()>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "f_code" {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
+    let descent = match name {
+        "f_back" => &FRAME_F_BACK_DESCENT,
+        "f_code" => &FRAME_F_CODE_DESCENT,
+        "f_lasti" => &FRAME_F_LASTI_DESCENT,
+        "f_lineno" => &FRAME_F_LINENO_DESCENT,
+        _ => return Ok(None),
+    };
     let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
     if unsafe { (*concrete).ob_type } != &pyre_interpreter::pyframe::FRAME_TYPE {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
+    let Some(prep) =
+        prepare_orthodox_descent_with_return(ctx, op_pc, descent, HelperReturn::CallResult)
+    else {
         return Ok(None);
-    }
+    };
     let pre = ctx.trace_ctx.get_trace_position();
     let frame_type = &pyre_interpreter::pyframe::FRAME_TYPE;
     let frame_type_obj = pyre_interpreter::typedef::gettypeobject(frame_type);
@@ -13163,15 +12834,17 @@ pub(crate) fn try_walker_orthodox_frame_f_code<Sym: WalkSym>(
     walker_guard_fold_class(ctx, op_pc, obj, frame_type_addr)?;
     walker_guard_exact_w_class(ctx, op_pc, obj, frame_type_obj)?;
     if !matches!(
-        try_walker_orthodox_descent(
+        run_prepared_orthodox_descent(
             ctx,
             op_pc,
+            prep,
             &[],
             &[(obj, concrete)],
             &[],
             dst,
             'r',
-            &FRAME_F_CODE_DESCENT,
+            descent,
+            None,
         )?,
         Some(DispatchOutcome::Continue)
     ) {
