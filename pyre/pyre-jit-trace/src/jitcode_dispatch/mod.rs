@@ -9952,7 +9952,10 @@ pub(crate) fn call_result_slot(
     )
 }
 
-impl InlineParentFrame {
+impl InlineParentFrameData {
+    /// MIFrame.setup_call keeps the caller's live banks. Install them before
+    /// sharing the pause so initialization never invokes the copy-on-write
+    /// and snapshot invalidation reserved for a resumed frame.
     #[inline]
     fn attach_live_caller(
         mut self,
@@ -9960,14 +9963,16 @@ impl InlineParentFrame {
         registers_i: &RegisterBank,
         registers_f: &RegisterBank,
         frame_state: &WalkFrameState,
-    ) -> Self {
+    ) -> InlineParentFrame {
         self.registers_r = Some(registers_r.clone());
         self.registers_i = Some(registers_i.clone());
         self.registers_f = Some(registers_f.clone());
         self.frame_state = Some(frame_state.clone());
-        self
+        InlineParentFrame::from(self)
     }
+}
 
+impl InlineParentFrame {
     /// Same paused `MIFrame` image (`WalkFrameState::ptr_eq`).
     ///
     /// `helper_activation_already_on_framestack` / `attach_live_caller`

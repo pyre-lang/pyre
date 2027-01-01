@@ -4561,7 +4561,7 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
         }
         None => CallResultSlot::Unknown,
     };
-    let mut frame = InlineParentFrame::from(InlineParentFrameData {
+    let mut frame = InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -4577,7 +4577,7 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: call_py_opt,
         result_slot,
-    })
+    }
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -4714,7 +4714,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
     };
     // Each push records its own store into this frame's array (`pyjitpl.py`
     // `_opimpl_setarrayitem_vable`), so pausing the frame stores nothing.
-    Ok(InlineParentFrame::from(InlineParentFrameData {
+    Ok(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -4730,7 +4730,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -4777,7 +4777,7 @@ fn helper_parent_call_info(
 ///
 /// `capture_inline_parent_blackhole` would snapshot the Python banks
 /// (`paused_python_live`); this caller is the helper's own jitcode, so the
-/// live helper banks go on `attach_live_caller` and `blackhole` stays empty.
+/// live helper banks are retained on the frame and `blackhole` stays empty.
 /// `build_parent_miframe` rebuilds that `MIFrame` from those banks.
 pub(crate) fn paused_helper_caller_frame_from_banks(
     _trace_ctx: &mut TraceCtx,
@@ -5067,7 +5067,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
         resume_marker_jit_pc as i32,
     )
     .map_err(|_| unavail("Unavail::PausedHelper/BoxesErr"))?;
-    Ok(InlineParentFrame::from(InlineParentFrameData {
+    Ok(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -5083,7 +5083,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }
     .attach_live_caller(
         ctx.registers_r,
         ctx.registers_i,
@@ -5371,7 +5371,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
             OuterActiveBoxesEntryTwin::Plain,
         )
     };
-    Ok(InlineParentFrame::from(InlineParentFrameData {
+    Ok(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: Some(call_jit_pc),
@@ -5387,7 +5387,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }
     .attach_live_caller(
         registers_r,
         registers_i,
