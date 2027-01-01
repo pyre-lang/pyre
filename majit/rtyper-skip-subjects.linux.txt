@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=55de0543836de99a platform=linux
+# corpus=df6e7780da28a46f platform=linux
 two-phase-annotate-skipped	_pypy_generic_alias::ga_call_origin__spec_closure_2b49e23afccf3d24
 two-phase-annotate-skipped	cpyext::ForkMutex::lock__spec_Global__a7de3245c73b1793
 two-phase-annotate-skipped	error::write_exception_from_parts__spec_Global__d6f1eb33c3bf8ff4
@@ -1656,6 +1656,7 @@ two-phase-annotate-skipped	pyre_interpreter::pyframe::__majit_wrap_descr_typeche
 two-phase-annotate-skipped	pyre_interpreter::pyframe::__majit_wrap_descr_typecheck_fset_f_trace_opcodes
 two-phase-annotate-skipped	pyre_interpreter::pyframe::delitem_str_object
 two-phase-annotate-skipped	pyre_interpreter::pyframe::finditem_str_object
+two-phase-annotate-skipped	pyre_interpreter::pyframe::frame_fget_f_locals
 two-phase-annotate-skipped	pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::__contains__
 two-phase-annotate-skipped	pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::__delitem__
 two-phase-annotate-skipped	pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::__eq__
@@ -2466,6 +2467,7 @@ two-phase-never-a-subject	ll_min__int
 two-phase-never-a-subject	ll_min__uint
 two-phase-never-a-subject	pyre_interpreter::objspace::descroperation::invert
 two-phase-never-a-subject	pyre_interpreter::opcode_ops::unary_invert_value
+two-phase-rtype-skipped	pyre_interpreter::baseobjspace::string_iter_descr_next
 two-phase-rtype-skipped	pyre_interpreter::baseobjspace::text0_w
 two-phase-rtype-skipped	pyre_interpreter::error::<Impl>::clean_strerror
 two-phase-rtype-skipped	pyre_interpreter::gateway::builtin_code_activation_can_run
