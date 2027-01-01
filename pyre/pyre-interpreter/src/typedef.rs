@@ -29462,7 +29462,15 @@ fn bytes_decode(
         let value = unsafe { bytes_value(w_self) };
         let length = utf8_length_or_negative(value);
         if length >= 0 {
-            return crate::type_methods::newutf8(value, length as usize);
+            // unicodeobject.py decode_object wraps the same validated STR.
+            // W_BytesObject already holds its byte length. No new STR was
+            // allocated here, so there is no allocation failure to check.
+            let byte_len = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) };
+            return Ok(pyre_object::unicodeobject::w_str_from_storage_and_lengths(
+                value,
+                byte_len,
+                length as usize,
+            ));
         }
     }
     bytes_decode_object(w_self, w_encoding, w_errors)
@@ -29481,8 +29489,11 @@ fn is_utf8_name(encoding: *mut pyre_object::unicodeobject::Utf8Str) -> bool {
 /// points, or a negative number when `s` is not well formed.
 #[majit_macros::elidable_cannot_raise]
 fn utf8_length_or_negative(value: *mut pyre_object::unicodeobject::Utf8Str) -> i64 {
-    let value = unsafe { pyre_object::unicodeobject::utf8_payload_wtf8(value) };
-    pyre_object::rutf8::check_utf8_text(value, false)
+    let bytes = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    match pyre_object::rutf8::check_utf8(bytes, false) {
+        Ok(length) => length,
+        Err(error) => !error.pos,
+    }
 }
 
 #[majit_macros::dont_look_inside]

@@ -511,6 +511,16 @@ pub fn w_str_from_storage_and_length(
     } else {
         unsafe { utf8_payload_bytes(value) }.len()
     };
+    w_str_from_storage_and_lengths(value, byte_len, length)
+}
+
+/// `W_UnicodeObject.__init__` with both lengths already available. The byte
+/// count belongs to the same STR as the validated code-point count.
+pub fn w_str_from_storage_and_lengths(
+    value: *mut UnicodeValueStorage,
+    byte_len: usize,
+    length: usize,
+) -> *mut PyObject {
     crate::lltype::malloc_typed_managed(W_UnicodeObject {
         ob_header: PyObject {
             ob_type: &STR_TYPE as *const PyType,
