@@ -418,13 +418,6 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   and `perform_register_allocation_with_pairs` /
   `perform_register_allocation_all_kinds_with_pairs`
   (`pyre-jit/src/jit/regalloc.rs`).
-- **`blackhole_resume_via_rd_numb` hand-inlines a `_run_forever` loop**
-  (`pyre-jit/src/call_jit.rs`) although `blackhole.rs` now provides
-  `run_forever_with_portal` with a `LevelExit` (`Return` / `Exception`)
-  callback. Its only callers are three wrappers inside `blackhole.rs`; nothing
-  under `pyre/` uses it yet, so whether it now covers what the hand-inlined
-  loop needs (the bottommost `JitException` exit, per-iteration rooting of
-  `exception_last_value`) is still to be shown by migrating this site.
 - **`unported_category`** (`rtyper/cutover.rs`) classifies Skips by matching
   substrings of diagnostic strings (`UNPORTED_CATEGORIES`, 27 rows; plus
   `non_arm_skip_category`, 11 `contains` branches) and still depends on message
