@@ -977,11 +977,11 @@ pub struct WalkSession {
     /// `aborted_tracing` captured, so a single-frame adopt of the caller
     /// declines into entry replay.
     pub crossed_inline_subwalk: bool,
-    /// Raw buffers freed inside a subwalk that did not allocate them. Each
+    /// Raw buffers written or freed inside a subwalk that did not allocate them. Each
     /// is one counted effect, since that subwalk alone cannot run again. A
     /// subwalk that completes takes back the ones its caller's own region
-    /// allocated (`settle_raw_frees_of_completed_subwalk`).
-    pub raw_frees_below_floor: Vec<OpRef>,
+    /// allocated (`settle_raw_effects_of_completed_subwalk`).
+    pub raw_effects_below_floor: Vec<OpRef>,
     /// The frame box of a portal call being executed for its caller, with
     /// the `jit.virtual_ref` box `pyframe.py execute_frame`'s `ec.enter`
     /// recorded for it.  `record_walker_loop_callee_portal_call` sets it for
@@ -1155,7 +1155,7 @@ impl Default for WalkSession {
             root_debug_merge_point_py_pc: None,
             abort_in_subwalk: false,
             crossed_inline_subwalk: false,
-            raw_frees_below_floor: Vec::new(),
+            raw_effects_below_floor: Vec::new(),
             portal_call_frame: None,
             trace_too_long: false,
             keep_recording_too_long_tallied: false,
@@ -17404,11 +17404,7 @@ fn handle<Sym: WalkSym>(
                     // SAFETY: same contract as the raw_load arm — the walk
                     // executed the residuals that produced `addr`.
                     unsafe { raw_store_int(addr, ad.item_size(), v) };
-                    // pyjitpl.py execute_and_record performs the write once.
-                    // A native buffer may resize before a cut, so never save
-                    // its address for rollback. Resume the live frame stack.
-                    fbw_state::fbw_bump_executed_effect("raw_store");
-                    fbw_state::fbw_bump_heap_writing_effect("raw_store");
+                    residual_call::account_raw_store(ctx, base);
                 }
                 _ => {
                     return Err(DispatchError::UnsupportedOpname {
@@ -17454,11 +17450,7 @@ fn handle<Sym: WalkSym>(
                     // SAFETY: same contract as the raw_store_i arm — the walk
                     // executed the residuals that produced `addr`.
                     unsafe { raw_store_float(addr, ad.item_size(), v) };
-                    // pyjitpl.py execute_and_record performs the write once.
-                    // A native buffer may resize before a cut, so never save
-                    // its address for rollback. Resume the live frame stack.
-                    fbw_state::fbw_bump_executed_effect("raw_store");
-                    fbw_state::fbw_bump_heap_writing_effect("raw_store");
+                    residual_call::account_raw_store(ctx, base);
                 }
                 _ => {
                     return Err(DispatchError::UnsupportedOpname {

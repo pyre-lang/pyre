@@ -6429,15 +6429,42 @@ fn residual_frees_raw_buffer_allocated_after<Sym: WalkSym>(
     RAW_FREE_FNADDRS.contains(&func_ptr)
         && allboxes.get(1).is_some_and(|&buffer| {
             entry_index.is_none_or(|entry| opref_allocated_after(buffer, entry))
-                && ctx
-                    .trace_ctx
-                    .call_funcbox_of(buffer)
-                    .and_then(|funcbox| ctx.trace_ctx.box_value(funcbox))
-                    .is_some_and(|value| {
-                        matches!(value, majit_ir::Value::Int(addr)
-                            if RAW_MALLOC_FNADDRS.contains(&addr))
-                    })
+                && is_raw_allocation(ctx, buffer)
         })
+}
+
+fn is_raw_allocation<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>, buffer: OpRef) -> bool {
+    ctx.trace_ctx
+        .call_funcbox_of(buffer)
+        .and_then(|funcbox| ctx.trace_ctx.box_value(funcbox))
+        .is_some_and(|value| {
+            matches!(value, majit_ir::Value::Int(addr) if RAW_MALLOC_FNADDRS.contains(&addr))
+        })
+}
+
+/// pyjitpl.py execute_and_record writes once. As in OptVirtualize.optimize_RAW_STORE,
+/// the allocation box identifies a private buffer. Replaying its allocator
+/// produces fresh storage, just as for raw_free. Never journal a native address
+/// for undo: an intervening resize or free can invalidate it.
+pub(super) fn account_raw_store<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>, base: OpRef) {
+    let allocated = is_raw_allocation(ctx, base);
+    if !allocated
+        || !ctx
+            .fbw_mode
+            .subwalk_floor
+            .is_some_and(|floor| opref_allocated_after(base, floor._box_id))
+    {
+        fbw_bump_executed_effect("raw_store");
+        if allocated {
+            ctx.session.borrow_mut().raw_effects_below_floor.push(base);
+        }
+    }
+    if !allocated
+        || outermost_helper_entry_trace_index(ctx)
+            .is_some_and(|entry| !opref_allocated_after(base, entry))
+    {
+        fbw_bump_heap_writing_effect("raw_store");
+    }
 }
 
 /// The `raw_memset` / `raw_memclear` operations (`lloperation.py`): their only
@@ -6470,23 +6497,23 @@ fn residual_fills_block_allocated_after<Sym: WalkSym>(
             .is_some_and(|block| residual_ref_is_fresh_after_entry(ctx, block, entry_index, true))
 }
 
-/// Take back the effect count of raw frees once the subwalk that executed
+/// Take back the effect count of raw stores and frees once the subwalk that executed
 /// them has completed into a caller whose region begins at `floor`.
 ///
 /// Only the caller's region can run again from then on, and that allocates
 /// its buffers anew. A buffer older than `floor` stays counted until an outer
 /// caller is reached.
-pub(crate) fn settle_raw_frees_of_completed_subwalk(
+pub(crate) fn settle_raw_effects_of_completed_subwalk(
     session: &std::cell::RefCell<WalkSession>,
     floor: Option<majit_metainterp::recorder::TracePosition>,
 ) {
     let settled = {
-        let frees = &mut session.borrow_mut().raw_frees_below_floor;
-        let executed = frees.len();
-        frees.retain(|&buffer| {
+        let effects = &mut session.borrow_mut().raw_effects_below_floor;
+        let executed = effects.len();
+        effects.retain(|&buffer| {
             floor.is_some_and(|floor| !opref_allocated_after(buffer, floor._box_id))
         });
-        executed - frees.len()
+        executed - effects.len()
     };
     fbw_unbump_executed_effects(settled);
 }
@@ -8969,7 +8996,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             {
                 ctx.session
                     .borrow_mut()
-                    .raw_frees_below_floor
+                    .raw_effects_below_floor
                     .push(allboxes[1]);
             }
         }

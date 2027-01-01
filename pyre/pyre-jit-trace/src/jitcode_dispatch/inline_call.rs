@@ -29851,7 +29851,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                     outcome,
                     DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. }
                 ) {
-                    super::residual_call::settle_raw_frees_of_completed_subwalk(
+                    super::residual_call::settle_raw_effects_of_completed_subwalk(
                         ctx.session,
                         saved_subwalk_floor,
                     );
@@ -32416,7 +32416,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 | DispatchOutcome::SubRaise { .. })
                         )
                     {
-                        residual_call::settle_raw_frees_of_completed_subwalk(
+                        residual_call::settle_raw_effects_of_completed_subwalk(
                             parent.session,
                             parent.fbw_mode.subwalk_floor,
                         );
