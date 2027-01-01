@@ -1150,11 +1150,6 @@ fn propagate_shared(
 
     this.publish_pure_ops(ctx);
 
-    // Don't reset for GUARD_NO_EXCEPTION — it needs the previous state.
-    if op.opcode != OpCode::GuardNoException {
-        this.last_emitted_was_removed = false;
-    }
-
     // Clear any position arm the previous op left un-consumed, so the
     // one-shot cannot leak onto this op.
     //
@@ -1253,7 +1248,6 @@ fn propagate_shared(
             // `unroll.py:119-123`.
             if let Some(folded_value) = ctx.constant_fold(content) {
                 ctx.make_constant_box(&Operand::from_bound_op(identity_rc), folded_value);
-                this.last_emitted_was_removed = true;
                 return OptimizationResult::Remove;
             }
         }
@@ -1269,7 +1263,6 @@ fn propagate_shared(
             let b_old = Operand::from_bound_op(identity_rc);
             let b_cached = ctx.resolve_operand_operand(&cached_ref);
             ctx.make_equal_to(&b_old, &b_cached);
-            this.last_emitted_was_removed = true;
             return OptimizationResult::Remove;
         }
     }
@@ -1279,6 +1272,7 @@ fn propagate_shared(
     // op goes downstream, `_callback` saves then `emit_extra(nextop)`,
     // and the current op is not passed on from OptPure.
     if let Some(nextop_rc) = nextop {
+        this.last_emitted_was_removed = false;
         for i in 0..identity_rc.num_args() {
             let forced = this.force_box(optimizer, &identity_rc.arg(i), ctx);
             identity_rc.setarg(i, forced);
@@ -1296,6 +1290,7 @@ fn propagate_shared(
     }
 
     if canfold {
+        this.last_emitted_was_removed = false;
         return OptimizationResult::PassOn;
     }
 
@@ -1305,6 +1300,7 @@ fn propagate_shared(
         if this.last_emitted_was_removed {
             return OptimizationResult::Remove;
         }
+        this.last_emitted_was_removed = false;
         return OptimizationResult::PassOn;
     }
 
@@ -1441,6 +1437,7 @@ fn propagate_shared(
         // ahead of this call. `Emit` would append the op terminally and
         // skip OptHeap, stranding a postponed comparison whose result this
         // call consumes past its own definition (regalloc def-after-use).
+        this.last_emitted_was_removed = false;
         if start_index == 0 {
             // pure.py: replace CALL_PURE with CALL.
             let new_op = this.demote_call_pure(op);
@@ -1451,6 +1448,7 @@ fn propagate_shared(
         }
     }
 
+    this.last_emitted_was_removed = false;
     OptimizationResult::PassOn
 }
 
@@ -1740,6 +1738,17 @@ impl Optimization for OptPure {
 
     fn setup(&self) {
         self.state.borrow_mut().setup();
+    }
+
+    fn flush(
+        &self,
+        _opt: &mut Option<&mut crate::optimizeopt::optimizer::Optimizer>,
+        _ctx: &mut OptContext,
+    ) {
+        debug_assert!(
+            self.state.borrow().postponed_op.is_none(),
+            "pure.py OptPure.flush: assert self.postponed_op is None"
+        );
     }
 
     fn set_call_pure_results(&self, results: &crate::optimizeopt::util::ArgsDict) {
@@ -3947,6 +3956,95 @@ mod tests {
         assert!(
             constants.values().all(|v| !matches!(v, Value::Ref(_))),
             "backend constant pool must not retain a raw GcRef (use the gc_table); got {constants:?}"
+        );
+    }
+
+    #[test]
+    fn guard_no_exception_preserved_after_folded_or_csed_pure_op() {
+        // CALL_N -> INT_ADD(1, 2) (constant-folded) -> GUARD_NO_EXCEPTION:
+        // pure.py `optimize_default` never sets `last_emitted_operation = REMOVED`.
+        let (result, _arena) = run_pure(
+            0,
+            &[
+                op_spec(OpCode::CallN, &[]),
+                op_spec(
+                    OpCode::IntAdd,
+                    &[Arg::Const(Value::Int(1)), Arg::Const(Value::Int(2))],
+                ),
+                op_spec(OpCode::GuardNoException, &[]),
+                op_spec(OpCode::Finish, &[]),
+            ],
+            &mut majit_ir::ConstMap::default(),
+            &[],
+            true,
+        );
+        assert!(
+            result.iter().any(|o| o.opcode == OpCode::GuardNoException),
+            "GUARD_NO_EXCEPTION after constant-folded pure op must stay; got {result:?}"
+        );
+
+        // CALL_N -> INT_ADD(i0, i1) -> INT_ADD(i0, i1) (CSE'd) -> GUARD_NO_EXCEPTION:
+        let (result, _arena) = run_pure(
+            2,
+            &[
+                op_spec(OpCode::CallN, &[]),
+                op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
+                op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
+                op_spec(OpCode::GuardNoException, &[]),
+                op_spec(OpCode::Finish, &[]),
+            ],
+            &mut majit_ir::ConstMap::default(),
+            &[],
+            true,
+        );
+        assert_eq!(
+            result.iter().filter(|o| o.opcode == OpCode::IntAdd).count(),
+            1
+        );
+        assert!(
+            result.iter().any(|o| o.opcode == OpCode::GuardNoException),
+            "GUARD_NO_EXCEPTION after CSE'd pure op must stay; got {result:?}"
+        );
+    }
+
+    #[test]
+    fn guard_no_exception_still_removed_when_record_known_result_intervenes() {
+        // CALL_PURE_I (folded via call_pure_results) -> RECORD_KNOWN_RESULT -> GUARD_NO_EXCEPTION:
+        // RECORD_KNOWN_RESULT does not emit, so `last_emitted_was_removed` stays true.
+        let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
+        let fn1 = Operand::const_in(majit_ir::Const::Int(0x1000), &opt.arena);
+        let arg7 = Operand::const_in(majit_ir::Const::Int(7), &opt.arena);
+        let fn2 = Operand::const_in(majit_ir::Const::Int(0x2000), &opt.arena);
+        let i0_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(0));
+        let i1_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(1));
+        let i0 = Operand::InputArg(&i0_ia);
+        let i1 = Operand::InputArg(&i1_ia);
+
+        let call_pure = OpRc::new(Op::new(OpCode::CallPureI, &[fn1, arg7]));
+        call_pure.pos().set(OpRef::int_op(10));
+        let rec = OpRc::new(Op::new(OpCode::RecordKnownResult, &[i0, fn2, i1]));
+        rec.pos().set(OpRef::void_op(11));
+        let guard = OpRc::new(Op::new(OpCode::GuardNoException, &[]));
+        guard.pos().set(OpRef::void_op(12));
+        let finish = OpRc::new(Op::new(OpCode::Finish, &[]));
+        finish.pos().set(OpRef::void_op(13));
+        let ops = [call_pure, rec, guard, finish];
+        let scratch: Vec<Op> = ops.iter().map(|op| (**op).clone()).collect();
+        let (seeded, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&scratch);
+        for (op, seed) in ops.iter().zip(seeded.iter()) {
+            op.set_rd_resume_position(seed.rd_resume_position());
+        }
+        opt.snapshot_boxes = snapshots;
+        opt.record_call_pure_result(vec![Value::Int(0x1000), Value::Int(7)], Value::Int(42));
+        opt.add_pass(Box::new(OptPure::new()));
+
+        let mut constants = majit_ir::ConstMap::default();
+        let result = opt
+            .optimize_with_constants_and_inputs_oprc(&ops, &mut constants, 2)
+            .expect("test: unexpected InvalidLoop");
+        assert!(
+            !result.iter().any(|o| o.opcode == OpCode::GuardNoException),
+            "GUARD_NO_EXCEPTION must still be removed after folded CALL_PURE_I + RECORD_KNOWN_RESULT; got {result:?}"
         );
     }
 }
