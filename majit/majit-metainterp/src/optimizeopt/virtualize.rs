@@ -320,6 +320,13 @@ impl OptVirtualize {
             last_guard_pos: -1,
             avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
         };
+        // virtualize.py `make_virtual_raw_slice`: materialize discovered-constant offset.
+        if source_op_rc.num_args() >= 2 {
+            source_op_rc.setarg(
+                1,
+                Operand::const_in(majit_ir::Const::Int(offset), &ctx.arena),
+            );
+        }
         let b = Operand::from_bound_op(source_op_rc);
         ctx.set_ptr_info(&b, PtrInfo::VirtualRawSlice(opinfo));
     }
@@ -343,6 +350,13 @@ impl OptVirtualize {
             // SAFETY: op's descr is not set or cleared while this view lives.
             unsafe { source_op.descr_ref() }.map(|d| (*d).clone()),
         );
+        // virtualize.py `make_virtual_raw_memory`: materialize discovered-constant size.
+        if source_op_rc.num_args() >= 2 {
+            source_op_rc.setarg(
+                1,
+                Operand::const_in(majit_ir::Const::Int(size as i64), &ctx.arena),
+            );
+        }
         let b = Operand::from_bound_op(source_op_rc);
         ctx.set_ptr_info(&b, PtrInfo::VirtualRawBuffer(opinfo));
     }
@@ -495,6 +509,8 @@ impl OptVirtualize {
                     let b = Operand::from_bound_op(op_rc);
                     ctx.set_ptr_info(&b, PtrInfo::VirtualArray(vinfo));
                 }
+                // virtualize.py `make_varray`: materialize discovered-constant size on the op.
+                op_rc.setarg(0, Operand::const_in(majit_ir::Const::Int(size), &ctx.arena));
                 return OptimizationResult::Remove;
             }
         }
@@ -1125,6 +1141,7 @@ impl OptVirtualize {
         }
         let length = resolved.with_ptr_info(|opt| match opt {
             Some(PtrInfo::VirtualArray(vinfo)) => Some(vinfo.items.len() as i64),
+            Some(PtrInfo::VirtualArrayStruct(vinfo)) => Some(vinfo.element_fields.len() as i64),
             _ => None,
         });
         if let Some(len) = length {
@@ -1881,8 +1898,7 @@ impl OptVirtualize {
         // optimize_GUARD_NO_EXCEPTION / optimize_GUARD_NOT_FORCED read the
         // snapshot.
         let prior_emitted_was_removed = self.last_emitted_was_removed.get();
-        self.last_emitted_was_removed.set(false);
-        match op.opcode {
+        let result = match op.opcode {
             // virtualize.py: optimize_NEW_WITH_VTABLE → make_virtual.
             // InstancePtrInfo(descr, known_class, is_virtual=True)
             OpCode::NewWithVtable => self.optimize_new_with_vtable(op, op_rc, ctx),
@@ -2118,6 +2134,7 @@ impl OptVirtualize {
                         if op.num_args() >= 2
                             && let Some(size) =
                                 ctx.get_constant_int_box(&op.arg_ref(1).get_box_replacement(false))
+                            && size >= 0
                         {
                             // virtualize.py:53 func = source_op.getarg(0).getint()
                             let func =
@@ -2187,7 +2204,17 @@ impl OptVirtualize {
             // emit_guard_operation), which majit mirrors in
             // OptContext::emit / emit_guard_operation.
             _ => OptimizationResult::PassOn,
+        };
+        if matches!(
+            result,
+            OptimizationResult::PassOn
+                | OptimizationResult::Emit(_)
+                | OptimizationResult::Replace(_)
+                | OptimizationResult::Restart(_)
+        ) {
+            self.last_emitted_was_removed.set(false);
         }
+        result
     }
 
     fn setup(&self) {
@@ -8964,6 +8991,86 @@ mod tests {
             OpRef::input_arg_int(40),
             "the leaf TAGBOX must resolve to the SETFIELD_GC value i40; \
              got {failargs:?}"
+        );
+    }
+
+    #[test]
+    fn arraylen_gc_folds_virtual_array_struct() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 10);
+        let descr = array_descr(1);
+        let arr_box = crate::history::test_support::rooted_resop_operand(Type::Ref, 10);
+        ctx.set_ptr_info(
+            &arr_box,
+            PtrInfo::VirtualArrayStruct(ArrayStructInfo {
+                descr: descr.clone(),
+                element_fields: vec![
+                    majit_ir::ptr_info::VirtualFieldList::new(),
+                    majit_ir::ptr_info::VirtualFieldList::new(),
+                    majit_ir::ptr_info::VirtualFieldList::new(),
+                ],
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+        let pass = OptVirtualize::new();
+        let len_op = OpRc::new(Op::with_descr(OpCode::ArraylenGc, &[arr_box], descr));
+        len_op.pos().set(OpRef::int_op(11));
+        assert!(matches!(
+            pass.propagate_forward(&len_op, &len_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        assert_eq!(
+            ctx.get_constant_int_box(&Operand::from_bound_op(&len_op)),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn new_array_materializes_intbound_constant_size_and_raw_malloc_rejects_negative() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 10);
+        let n_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(0));
+        let n_box = Operand::InputArg(&n_ia);
+        ctx.setintbound(
+            &n_box,
+            &crate::optimizeopt::intutils::IntBound::from_constant(3),
+        );
+
+        let descr = array_descr(2);
+        let new_op = OpRc::new(Op::with_descr(OpCode::NewArray, &[n_box], descr));
+        new_op.pos().set(OpRef::ref_op(10));
+        let pass = OptVirtualize::new();
+        assert!(matches!(
+            pass.propagate_forward(&new_op, &new_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        assert_eq!(
+            new_op.arg(0).const_int(),
+            Some(3),
+            "virtualized NEW_ARRAY must rewrite discovered-constant size arg to ConstInt"
+        );
+
+        let fn_box = Operand::const_in(majit_ir::Const::Int(0x1000), &ctx.arena);
+        let neg_size = Operand::const_in(majit_ir::Const::Int(-1), &ctx.arena);
+        let call_descr = majit_ir::descr::make_call_descr(
+            vec![Type::Int],
+            Type::Int,
+            majit_ir::EffectInfo::new(
+                majit_ir::ExtraEffect::CanRaise,
+                OopSpecIndex::RawMallocVarsizeChar,
+            ),
+        );
+        let raw_malloc = OpRc::new(Op::with_descr(
+            OpCode::CallI,
+            &[fn_box, neg_size],
+            call_descr,
+        ));
+        raw_malloc.pos().set(OpRef::int_op(11));
+        assert!(
+            matches!(
+                pass.propagate_forward(&raw_malloc, &raw_malloc, &mut None, &mut ctx),
+                OptimizationResult::PassOn
+            ),
+            "negative RawMallocVarsizeChar size must not be virtualized"
         );
     }
 }
