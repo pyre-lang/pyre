@@ -255,6 +255,15 @@ pub struct EmptyArrayConstDescriptor {
     pub type_name: String,
 }
 
+/// FixedSizeListRepr.prepare_const, deferred until its item references
+/// have been relocated in the runtime process.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct PrebuiltGcArrayConstDescriptor {
+    pub constants_r_index: usize,
+    pub container_index: u32,
+    pub item_indices: Vec<usize>,
+}
+
 /// A prebuilt instance whose runtime object is materialized
 /// at jitcode-load time. `InstanceRepr.convert_const` / `convert_const_exact`
 /// mallocs immortal (`create_instance`) and
@@ -456,6 +465,8 @@ pub struct JitCodeBody {
     /// `convert_const_exact`. Default empty.
     #[serde(default)]
     pub prebuilt_instance_consts: Vec<PrebuiltInstanceConstDescriptor>,
+    #[serde(default)]
+    pub prebuilt_gcarray_consts: Vec<PrebuiltGcArrayConstDescriptor>,
     /// RPython `jitcode.py` `self.c_num_regs_i = chr(num_regs_i)`.
     /// The one-byte carrier is part of the JitCode format; both
     /// `JitCode.setup` and `Assembler.check_result` reject values that do not

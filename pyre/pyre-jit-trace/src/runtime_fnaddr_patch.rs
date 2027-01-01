@@ -944,6 +944,7 @@ fn materialize_prebuilt_unicode(bytes: &[u8], precomputed_hash: i64) -> i64 {
 pub struct AssemblyConstIntern {
     str_by_index: Vec<Option<i64>>,
     instance_by_index: Vec<Option<i64>>,
+    array_by_index: Vec<Option<i64>>,
 }
 
 impl AssemblyConstIntern {
@@ -1308,6 +1309,46 @@ pub fn materialize_prebuilt_instance_consts_in(
             );
             body.constants_r[idx] = addr.into();
         }
+    }
+}
+
+/// lltypesystem/rlist.py FixedSizeListRepr.prepare_const. All referenced
+/// objects are immortal and already patched, including unit variants.
+pub fn materialize_prebuilt_arrays(
+    body: &mut majit_jitcode::jitcode::JitCodeBody,
+    intern: &mut AssemblyConstIntern,
+) {
+    for desc in &body.prebuilt_gcarray_consts {
+        let id = desc.container_index as usize;
+        let slot = desc.constants_r_index;
+        assert_eq!(
+            body.constants_r[slot].get() as i64,
+            majit_jitcode::codewriter::assembler::PREBUILT_GCARRAY_CONST_SENTINEL_BASE
+                | i64::from(desc.container_index)
+        );
+        if intern.array_by_index.len() <= id {
+            intern.array_by_index.resize(id + 1, None);
+        }
+        let addr = intern.array_by_index[id].get_or_insert_with(|| {
+            let len = desc.item_indices.len();
+            let bytes = pyre_object::FIXED_ARRAY_ITEMS_OFFSET + len * std::mem::size_of::<usize>();
+            let array = majit_gc::header::alloc_varsize_with_gc_header_immortal(
+                bytes,
+                pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
+            ) as *mut usize;
+            assert!(!array.is_null());
+            // FixedObjectArray is a length word followed by pointer words.
+            unsafe {
+                array.write(len);
+                for (i, &index) in desc.item_indices.iter().enumerate() {
+                    array
+                        .add(i + 1)
+                        .write(body.constants_r[index].get() as usize);
+                }
+            }
+            array as i64
+        });
+        body.constants_r[slot] = (*addr).into();
     }
 }
 
@@ -2227,6 +2268,38 @@ mod tests {
         );
         let again = pyre_object::prebuilt_empty_object_array() as i64;
         assert_eq!(addr, again);
+    }
+
+    #[test]
+    fn prebuilt_reference_array_reuses_its_relocated_items_and_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_jitcode::codewriter::assembler::PREBUILT_GCARRAY_CONST_SENTINEL_BASE;
+        use majit_jitcode::jitcode::PrebuiltGcArrayConstDescriptor;
+        let item = pyre_object::prebuilt_empty_object_array() as i64;
+        let mut intern = AssemblyConstIntern::new();
+        let mut load = || {
+            let mut body = JitCodeBody {
+                constants_r: vec![
+                    item.into(),
+                    0i64.into(),
+                    PREBUILT_GCARRAY_CONST_SENTINEL_BASE.into(),
+                ],
+                prebuilt_gcarray_consts: vec![PrebuiltGcArrayConstDescriptor {
+                    constants_r_index: 2,
+                    container_index: 0,
+                    item_indices: vec![0, 1, 0],
+                }],
+                ..Default::default()
+            };
+            materialize_prebuilt_arrays(&mut body, &mut intern);
+            body.constants_r[2].get() as *const usize
+        };
+        let ptr = load();
+        assert_eq!(ptr, load());
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr, 4) },
+            &[3, item as usize, 0, item as usize]
+        );
     }
 
     #[test]

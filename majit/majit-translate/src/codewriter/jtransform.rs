@@ -21842,6 +21842,20 @@ fn raw_array_item_bytes(
     let spelling = if let Some(elem) =
         array_type_id.and_then(crate::codewriter::call::extract_element_type_from_str)
     {
+        // jtransform.py rewrite_op_direct_ptradd scales by sizeof(ITEM).
+        // The raw spelling of a positional tuple is "(...)" in an array,
+        // while layout_of keys the same fields by "Tuple<...>". Count
+        // inline rows before looking up the innermost struct's layout.
+        let mut leaf = elem.as_str();
+        let mut count = 1usize;
+        while let Some((item, len)) = crate::front::mir::shaped_array_parts(leaf) {
+            count = count.checked_mul(len)?;
+            leaf = item;
+        }
+        if let Some(fields) = leaf.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+            let layout = cc?.struct_layout_for(&format!("Tuple<{fields}>"))?;
+            return layout.size.checked_mul(count).filter(|&size| size > 0);
+        }
         if crate::front::mir::shaped_array_parts(&elem).is_some() {
             let empty = std::collections::HashSet::new();
             let flavors = cc.map(|cc| &cc.raw_alloc_flavor_structs).unwrap_or(&empty);
@@ -37571,6 +37585,16 @@ pub(crate) mod tests {
             )),
             "scalar item read is not getarraysubstruct, got {ops:?}"
         );
+    }
+
+    #[test]
+    fn raw_tuple_table_uses_row_and_element_strides() {
+        let cc = crate::call::CallControl::new();
+        let size = |ty| {
+            super::raw_array_item_bytes(Some(ty), &crate::model::ValueType::Ref(None), Some(&cc))
+        };
+        assert_eq!(size("[[(f64,f64);7];7]"), Some(112));
+        assert_eq!(size("[(f64,f64);7]"), Some(16));
     }
 
     #[test]

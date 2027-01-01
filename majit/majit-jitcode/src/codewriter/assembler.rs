@@ -101,6 +101,9 @@ pub fn is_empty_array_const_sentinel(bits: u64) -> bool {
 /// instance whose layout the descriptor already carries.
 pub const PREBUILT_INSTANCE_CONST_SENTINEL_BASE: i64 = 0x7E5C_0000_0000_0000u64 as i64;
 
+/// Immortal fixed-size list of prebuilt references.
+pub const PREBUILT_GCARRAY_CONST_SENTINEL_BASE: i64 = 0x7E5D_0000_0000_0000u64 as i64;
+
 /// `PREBUILT_INSTANCE_CONST_SENTINEL_BASE | ordinal`.
 pub fn prebuilt_instance_const_sentinel(ordinal: usize) -> i64 {
     debug_assert!(

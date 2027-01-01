@@ -17033,6 +17033,21 @@ impl<'a> Lowering<'a> {
                     }
                     let base = self.resolve_projection_base(mir_bb, *inner)?;
                     let bb_id = self.emit_bb(mir_bb);
+                    // A fixed list of instances already has its rtyped item
+                    // representation. Load the reference, not an inline struct.
+                    if let Some(array) =
+                        crate::call::array_from_concretetype(base.concretetype().as_ref())
+                        && array._gckind
+                            == crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc
+                        && array.OF == *crate::translator::rtyper::rclass::OBJECTPTR
+                    {
+                        return Ok(self.emit_interior_getitem(
+                            bb_id,
+                            base,
+                            idx_var,
+                            OBJECT_REF_GCARRAY_TYPE_ID,
+                        ));
+                    }
                     let container_item = tyref_is_container_type(&place_ty, self.llbc);
                     let res = self.graph.alloc_value_var_with_type(if container_item {
                         crate::model::ConcreteType::Signed
@@ -18160,6 +18175,20 @@ impl<'a> Lowering<'a> {
                         kind: op,
                     });
                     return Ok(res);
+                }
+                // A registered inline array is its raw storage, not an
+                // instance of Array<T;N>. getarraysubstruct does byte
+                // arithmetic on this address (jtransform.py direct_ptradd).
+                if let Some(op @ OpKind::ConstRefAddr(_)) = self.static_addr_op(&segments)
+                    && tyref_array_item(&place_ty, self.llbc).is_some()
+                    && !fixed_array_lowers_to_gcarray(&tyref_to_ast_string(&place_ty, self.llbc))
+                {
+                    let bb_id = self.emit_bb(mir_bb);
+                    let raw = self.emit_const_op_for_place(bb_id, &place_ty, op);
+                    raw.set_concretetype(Some(
+                        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address,
+                    ));
+                    return Ok(raw);
                 }
                 // A harvested `_alloc_flavor_ = "raw"` STRUCT static
                 // (`rclass.py getgcflavor`) is a prebuilt raw instance

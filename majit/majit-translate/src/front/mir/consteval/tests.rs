@@ -18,7 +18,7 @@ use crate::front::mir::tests::{
     gctype_trait_decl, i32_ty, init_fun, interior_adt, interior_meta, item_meta_json,
     llbc_with_types, llbc_with_types_funs_globals, llbc_with_types_funs_globals_traits,
     llbc_with_types_impls, named_const_global, nullary_calls_ending, option_enum, reader_fun,
-    scalar_ty, span_json, u32_ty, unit_fn_ptr, usize_ty,
+    scalar_ty, span_json, u32_ty, u64_ty, unit_fn_ptr, usize_ty,
 };
 
 /// `Isize`/`Usize` truncate to the target word (`lltype.py` `cast_primitive`).
@@ -588,6 +588,287 @@ fn const_eval_binop_folds_mixed_signedness_shifts_and_comparisons() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn const_eval_binop_folds_float_overflow_to_infinity() {
+    use super::{ConstLit, const_eval_binop, const_eval_unop};
+    use serde_json::json;
+
+    let product = const_eval_binop(
+        &json!({ "Mul": "Wrap" }),
+        ConstLit::Float((1e200_f64).to_bits()),
+        ConstLit::Float((1e200_f64).to_bits()),
+    );
+    match product {
+        Some(ConstLit::Float(bits)) => {
+            assert!(f64::from_bits(bits).is_infinite(), "1e200*1e200 is inf")
+        }
+        other => panic!("expected inf, got {other:?}"),
+    }
+    let f32_product = const_eval_binop(
+        &json!({ "Mul": "Wrap" }),
+        ConstLit::SingleFloat((1e20_f32).to_bits()),
+        ConstLit::SingleFloat((1e20_f32).to_bits()),
+    );
+    match f32_product {
+        Some(ConstLit::SingleFloat(bits)) => {
+            assert!(f32::from_bits(bits).is_infinite(), "1e20*1e20 f32 is inf")
+        }
+        other => panic!("expected f32 inf, got {other:?}"),
+    }
+    assert!(matches!(
+        const_eval_unop(&json!("Neg"), ConstLit::Float(1.0f64.to_bits())),
+        Some(ConstLit::Float(bits)) if f64::from_bits(bits) == -1.0
+    ));
+    assert!(matches!(
+        const_eval_unop(&json!("Neg"), ConstLit::SingleFloat(1.0f32.to_bits())),
+        Some(ConstLit::SingleFloat(bits)) if f32::from_bits(bits) == -1.0
+    ));
+}
+
+#[test]
+fn const_eval_binop_folds_float_inf_div_inf_to_nan() {
+    use super::{ConstLit, const_eval_binop};
+    use serde_json::json;
+
+    let inf = ConstLit::Float(f64::INFINITY.to_bits());
+    match const_eval_binop(&json!({ "Div": "UB" }), inf.clone(), inf) {
+        Some(ConstLit::Float(bits)) => {
+            assert!(f64::from_bits(bits).is_nan(), "inf/inf is NaN")
+        }
+        other => panic!("expected NaN, got {other:?}"),
+    }
+}
+
+#[test]
+fn const_eval_binop_folds_float_comparison() {
+    use super::{ConstLit, const_eval_binop};
+    use serde_json::json;
+
+    assert!(matches!(
+        const_eval_binop(
+            &json!("Lt"),
+            ConstLit::Float(1.0f64.to_bits()),
+            ConstLit::Float(2.0f64.to_bits())
+        ),
+        Some(ConstLit::Bool(true))
+    ));
+    assert!(matches!(
+        const_eval_binop(
+            &json!("Eq"),
+            ConstLit::Float(f64::NAN.to_bits()),
+            ConstLit::Float(f64::NAN.to_bits())
+        ),
+        Some(ConstLit::Bool(false))
+    ));
+    assert!(matches!(
+        const_eval_binop(
+            &json!("Lt"),
+            ConstLit::SingleFloat(1.0f32.to_bits()),
+            ConstLit::SingleFloat(2.0f32.to_bits())
+        ),
+        Some(ConstLit::Bool(true))
+    ));
+}
+
+fn f64_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Float": "F64"}})
+}
+
+fn float_const(text: &str) -> serde_json::Value {
+    serde_json::json!([{"Float": {"value": text, "ty": "F64"}}, f64_ty()])
+}
+
+fn named_f64_const_global(
+    def_id: u64,
+    path: &[&str],
+    source_text: &str,
+    is_local: bool,
+    init: u64,
+) -> serde_json::Value {
+    let mut global = named_const_global(def_id, path, source_text, is_local, "NamedConst", init);
+    let ty = f64_ty();
+    global["ty"] = ty.clone();
+    global["value"]["Value"][1][1] = ty;
+    global
+}
+
+fn init_f64_fun(def_id: u64, path: &[&str], body: serde_json::Value) -> serde_json::Value {
+    let mut fun = init_fun(def_id, path, body);
+    fun["signature"]["output"] = f64_ty();
+    fun
+}
+
+/// `P14 = 0.25 * std::f64::consts::PI`: the initializer reads a core
+/// float constant whose body is Opaque.
+fn mul_core_pi_init_body(pi_id: u64) -> serde_json::Value {
+    let ty = f64_ty();
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span_json(), "ty": ty}
+        ]},
+        "body": [{
+            "statements": [{
+                "span": span_json(),
+                "kind": {"Assign": [
+                    {"kind": {"Local": 0}, "ty": ty},
+                    {"BinaryOp": [
+                        {"Mul": "Wrap"},
+                        {"Const": float_const("0.25")},
+                        {"Read": {"kind": {"Global": {
+                            "generics": empty_generics(),
+                            "id": pi_id
+                        }}, "ty": ty}}
+                    ]}
+                ]}
+            }],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }})
+}
+
+#[test]
+fn eval_global_const_lit_folds_init_from_core_float_const() {
+    let pi_path = ["core", "f64", "consts", "PI"];
+    let p14_path = ["fixture", "P14"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([
+            null,
+            init_f64_fun(1, &pi_path, serde_json::json!("Opaque")),
+            init_f64_fun(2, &p14_path, mul_core_pi_init_body(1)),
+        ]),
+        serde_json::json!([
+            null,
+            named_f64_const_global(1, &pi_path, "pub const PI: f64;", false, 1),
+            named_f64_const_global(
+                2,
+                &p14_path,
+                "const P14: f64 = 0.25 * std::f64::consts::PI;",
+                true,
+                2
+            ),
+        ]),
+    );
+    match super::eval_global_const_lit(&llbc, 2, 0) {
+        Some(ConstLit::Float(bits)) => {
+            assert_eq!(bits, (0.25 * std::f64::consts::PI).to_bits())
+        }
+        other => panic!("P14 must fold from core PI, got {other:?}"),
+    }
+}
+
+fn from_bits_init_body(fun_id: u64, bits: u64) -> serde_json::Value {
+    let ty = f64_ty();
+    mir_json::unstructured(
+        span_json(),
+        0,
+        serde_json::json!([
+            {"index": 0, "name": null, "span": span_json(), "ty": ty}
+        ]),
+        serde_json::json!([
+            mir_json::block(
+                span_json(),
+                serde_json::json!([]),
+                mir_json::call(
+                    mir_json::fun(fun_id, empty_generics()),
+                    serde_json::json!([{"Const": [
+                        {"Integer": {"Unsigned": ["U64", bits.to_string()]}},
+                        u64_ty()
+                    ]}]),
+                    serde_json::json!({"kind": {"Local": 0}, "ty": ty}),
+                    1,
+                    2,
+                ),
+            ),
+            mir_json::block(span_json(), serde_json::json!([]), "Return"),
+            mir_json::block(span_json(), serde_json::json!([]), "UnwindResume"),
+        ]),
+    )
+}
+
+#[test]
+fn const_eval_init_body_folds_f64_from_bits() {
+    let bits = 0x5fdfffffffffffff_u64;
+    let path = ["fixture", "CM_SQRT_LARGE_DOUBLE"];
+    let from_bits = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["core", "f64", "<Impl>", "from_bits"], "", false),
+        "signature": mir_json::signature(serde_json::json!([u64_ty()]), f64_ty()),
+        "body": "Opaque",
+    });
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([
+            null,
+            init_f64_fun(1, &path, from_bits_init_body(2, bits)),
+            from_bits,
+        ]),
+        serde_json::json!([null]),
+    );
+    let init = llbc
+        .fn_by_id(1)
+        .and_then(|fd| fd.unstructured())
+        .expect("from_bits init body");
+    let op = super::const_eval_init_body(&llbc, &init).expect("from_bits folds");
+    assert!(
+        matches!(op, OpKind::ConstFloat(got) if got == bits),
+        "from_bits({bits:#x}) is ConstFloat, got {op:?}"
+    );
+    let transmute = const_eval_unop_transmute_from_bits(bits);
+    assert!(
+        matches!(transmute, Some(ConstLit::Float(got)) if got == bits),
+        "equal-width transmute is from_bits, got {transmute:?}"
+    );
+}
+
+fn const_eval_unop_transmute_from_bits(bits: u64) -> Option<ConstLit> {
+    super::const_eval_unop(
+        &serde_json::json!({ "Cast": "Transmute" }),
+        ConstLit::UInt(bits),
+    )
+}
+
+/// `rcomplex` / `special_value` float module globals must reach the graph
+/// as `Constant` (`flowcontext.py` `find_global`), not as a nullary call
+/// of the constant's own path.
+#[test]
+fn rcomplex_float_module_consts_are_not_residual_calls() {
+    let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+        return;
+    };
+    for name in [
+        "rcomplex::c_abs",
+        "rcomplex::c_sqrt",
+        "rcomplex::c_exp",
+        "rcomplex::c_phase",
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            for pair in segments.windows(2) {
+                let owner = pair[0].as_str();
+                let leaf = pair[1].as_str();
+                if matches!(owner, "special_value" | "rcomplex")
+                    && leaf.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                    && leaf.chars().any(|c| c.is_ascii_alphabetic())
+                {
+                    panic!("{name} residual call {segments:?}\n{}", graph.dump());
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -3569,6 +3850,150 @@ fn an_optional_number_is_an_instance_of_its_variant() {
     assert_eq!(value(2).as_deref(), Some(&some));
     // The number of a `char` does not tell its type.
     assert_eq!(value(4), None);
+}
+
+fn gapped_enum_ty() -> serde_json::Value {
+    serde_json::json!({"Adt": {"id": 1, "generics": empty_generics()}})
+}
+
+fn gapped_enum_decl() -> serde_json::Value {
+    let variant = |name: &str, disc: u8| {
+        serde_json::json!({
+            "name": name,
+            "fields": [],
+            "discriminant": {"Scalar": {"Unsigned": ["U8", disc.to_string()]}}
+        })
+    };
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["fixture", "E"], true),
+        "kind": {"Enum": [variant("A", 0), variant("B", 5), variant("C", 9)]},
+    })
+}
+
+fn enum_aggregate(
+    ty: &serde_json::Value,
+    variant: u64,
+    operands: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let head = ty.get("Adt").cloned().expect("Adt type");
+    serde_json::json!({"Aggregate": [{"Adt": [head, variant, null]}, operands]})
+}
+
+/// `TABLE = [Some(A), Some(B), Some(C)]` of `Option<E>` and `KIND = E::B`,
+/// where `E` is fieldless with discriminants 0, 5, 9.
+fn gapped_enum_constants() -> Llbc {
+    let e = gapped_enum_ty();
+    let option = option_of(e.clone());
+    let array = serde_json::json!({"Array": [option.clone(), 3, null]});
+    let local =
+        |i: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": i}, "ty": ty});
+    let e_agg =
+        |dest, variant| serde_json::json!([local(dest, &e), enum_aggregate(&e, variant, vec![])]);
+    let some = |dest, src| {
+        serde_json::json!([
+            local(dest, &option),
+            enum_aggregate(
+                &option,
+                1,
+                vec![serde_json::json!({"Move": local(src, &e)})]
+            )
+        ])
+    };
+    let table = assigning_body(
+        &[
+            array.clone(),
+            e.clone(),
+            option.clone(),
+            e.clone(),
+            option.clone(),
+            e.clone(),
+            option.clone(),
+        ],
+        vec![(
+            vec![
+                e_agg(1, 0),
+                some(2, 1),
+                e_agg(3, 1),
+                some(4, 3),
+                e_agg(5, 2),
+                some(6, 5),
+                serde_json::json!([
+                    local(0, &array),
+                    {"Aggregate": [
+                        {"Array": [option.clone(), 3, null]},
+                        [
+                            {"Move": local(2, &option)},
+                            {"Move": local(4, &option)},
+                            {"Move": local(6, &option)}
+                        ]
+                    ]}
+                ]),
+            ],
+            serde_json::json!("Return"),
+        )],
+    );
+    let kind = assigning_body(
+        &[e.clone()],
+        vec![(
+            vec![serde_json::json!([
+                local(0, &e),
+                enum_aggregate(&e, 1, vec![])
+            ])],
+            serde_json::json!("Return"),
+        )],
+    );
+    llbc_with_types_funs_globals(
+        "fixture",
+        vec![option_enum(0), gapped_enum_decl()],
+        vec![
+            const_fun(0, &["fixture", "TABLE"], &array, table),
+            const_fun(1, &["fixture", "KIND"], &e, kind),
+        ],
+        vec![
+            const_global(0, &["fixture", "TABLE"], &array, 0),
+            const_global(1, &["fixture", "KIND"], &e, 1),
+        ],
+    )
+}
+
+#[test]
+fn an_optional_fieldless_enum_array_is_a_list_of_variant_instances() {
+    let llbc = gapped_enum_constants();
+    let value =
+        super::eval_named_const_prebuilt_on_llbc(&llbc, 0).expect("Option<E> array evaluates");
+    let PrebuiltConst::List(items) = value.as_ref() else {
+        panic!("expected List, got {value:?}");
+    };
+    assert_eq!(items.len(), 3, "three Option<E> entries: {items:?}");
+    let payload = |item: &PrebuiltConst, expected: i64| {
+        let PrebuiltConst::Variant {
+            enum_root,
+            variant,
+            tag,
+            fields,
+        } = item
+        else {
+            panic!("expected Variant, got {item:?}");
+        };
+        assert_eq!(enum_root, "option::Option<E>");
+        assert_eq!(variant, "Some");
+        assert_eq!(*tag, 1);
+        assert_eq!(
+            fields.as_slice(),
+            &[("__pos_0".into(), PrebuiltConst::Int(expected))]
+        );
+    };
+    payload(&items[0], 0);
+    payload(&items[1], 5);
+    payload(&items[2], 9);
+}
+
+#[test]
+fn a_fieldless_enum_constant_is_its_discriminant_integer() {
+    let llbc = gapped_enum_constants();
+    let value = super::eval_named_const_prebuilt_on_llbc(&llbc, 1);
+    assert_eq!(value.as_deref(), Some(&PrebuiltConst::Int(5)));
 }
 
 /// A crate that has no initializer for the constants reads the values, and a
@@ -10148,4 +10573,33 @@ fn linked_transparent_field_keeps_a_repr_c_struct_raw() {
         assert!(!llbc.is_raw_pointee_path("unicodeobject::Utf8Str"));
         assert!(!llbc.is_raw_pointee_path("shared::Flags"));
     }
+}
+
+#[test]
+fn prebuilt_variant_table_loads_an_instance_reference() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "rustpython_compiler_core::bytecode::opcode_metadata::<Impl>::deopt",
+    )
+    .unwrap();
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::ArrayRead {
+                    gckind: crate::model::ArrayGcKind::Gc,
+                    taken_by_address: false,
+                    nolength: false,
+                    ..
+                }
+            ))
+    );
 }

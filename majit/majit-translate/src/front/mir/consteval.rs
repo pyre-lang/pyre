@@ -175,6 +175,19 @@ impl<'a> Lowering<'a> {
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        // FixedSizeListRepr.prepare_const allocates a GcArray of the
+        // converted items. An instance item is represented by OBJECTPTR.
+        if let OpKind::ConstPrebuilt { value, .. } = &op
+            && let PrebuiltConst::List(items) = value.as_ref()
+            && matches!(
+                items.first(),
+                Some(PrebuiltConst::Variant { .. } | PrebuiltConst::Struct { .. })
+            )
+        {
+            res.set_concretetype(Some(super::ptr_gcarray_lltype(
+                crate::translator::rtyper::rclass::OBJECTPTR.clone(),
+            )));
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: op,
@@ -1276,8 +1289,11 @@ fn eval_prebuilt_rvalue(
 /// that the same expression constructs in a function (`resolve_aggregate_adt`).
 ///
 /// Only an enum with numbers for all its payloads is an instance in every
-/// case. One without a payload is its discriminant, and a pointer, a string
-/// or a nonzero integer in an `Option` is the payload word itself.
+/// case. A payload that is itself an enum without payloads is that enum's
+/// discriminant integer. One without a payload is `PrebuiltConst::Int` of
+/// its discriminant (`aggregate_fieldless_enum_discriminant` /
+/// `AggregateShape::Discriminant`), and a pointer, a string or a nonzero
+/// integer in an `Option` is the payload word itself.
 fn eval_prebuilt_enum_aggregate(
     llbc: &Llbc,
     dest: &Place,
@@ -1298,10 +1314,12 @@ fn eval_prebuilt_enum_aggregate(
     };
     let index = adt.get(1)?.as_u64()?;
     let variant = variants.get(usize::try_from(index).ok()?)?;
+    if type_decl_is_fieldless_enum(decl, llbc) {
+        return eval_prebuilt_fieldless_enum_variant(variant, index);
+    }
     let tag = i64::try_from(index).ok()?;
     if variant.fields.len() != operands.len()
         || variant.discriminant_i64().is_some_and(|value| value != tag)
-        || variants.iter().all(|variant| variant.fields.is_empty())
         || tyref_option_fieldless_niche(&dest.ty, llbc).is_some()
     {
         return None;
@@ -1321,8 +1339,9 @@ fn eval_prebuilt_enum_aggregate(
             use_site("types"),
             use_site("const_generics"),
         );
-        tyref_node(&ty, llbc).is_some_and(|node| json_ty_is_copy_scalar(node, llbc))
-            && !tyref_is_char(&ty, llbc)
+        tyref_fieldless_enum_def(&ty, llbc).is_some()
+            || (tyref_node(&ty, llbc).is_some_and(|node| json_ty_is_copy_scalar(node, llbc))
+                && !tyref_is_char(&ty, llbc))
     };
     if !variants
         .iter()
@@ -1352,6 +1371,18 @@ fn eval_prebuilt_enum_aggregate(
         tag,
         fields,
     })
+}
+
+/// Construction of a fieldless-enum variant is the discriminant integer
+/// the same expression lowers to (`aggregate_fieldless_enum_discriminant`).
+fn eval_prebuilt_fieldless_enum_variant(
+    variant: &VariantDecl,
+    index: u64,
+) -> Option<PrebuiltConst> {
+    let tag = variant
+        .discriminant_i64()
+        .or_else(|| i64::try_from(index).ok())?;
+    Some(PrebuiltConst::Int(tag))
 }
 
 fn eval_prebuilt_adt_aggregate(
@@ -3794,16 +3825,33 @@ pub(in crate::front::mir) fn eval_global_const_lit(
     if let Some(init_id) = crate::front::llbc_hints::marker_init_fun_id(global) {
         if let Some(init) = llbc.fn_by_id(init_id) {
             if let Some(body) = init.unstructured() {
-                return const_eval_init_body_lit(llbc, &body, depth);
+                if let Some(lit) = const_eval_init_body_lit(llbc, &body, depth) {
+                    return Some(lit);
+                }
+            } else {
+                return const_eval_core_num_associated_const(llbc, def_id)
+                    .or_else(|| attached_const_lit(llbc, global))
+                    .or_else(|| primitive_float_const_lit(global));
             }
-            return const_eval_core_num_associated_const(llbc, def_id)
-                .or_else(|| attached_const_lit(llbc, global));
         }
     }
     if let Some(expr) = global.const_expr() {
-        return decode_const_lit(llbc, expr);
+        if let Some(lit) = decode_const_lit(llbc, expr) {
+            return Some(lit);
+        }
     }
-    const_eval_core_num_associated_const(llbc, def_id)
+    const_eval_core_num_associated_const(llbc, def_id).or_else(|| primitive_float_const_lit(global))
+}
+
+/// [`primitive_float_const`] as a [`ConstLit`] for an initializer that
+/// reads `f64::<NAME>` / `f64::consts::<NAME>`. The path is the global's
+/// `item_meta` (`flowcontext.py` `find_global`); the table is not copied.
+fn primitive_float_const_lit(global: &GlobalDecl) -> Option<ConstLit> {
+    match primitive_float_const(&static_key_segments(&global.item_meta.name))? {
+        OpKind::ConstFloat(bits) => Some(ConstLit::Float(bits)),
+        OpKind::ConstSingleFloat(bits) => Some(ConstLit::SingleFloat(bits)),
+        _ => None,
+    }
 }
 
 /// The literal another artefact evaluated for `global`, whose initializer is
@@ -4816,8 +4864,16 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                     };
                     let value = match &rvalue {
                         Rvalue::Use(op, _) => eval_operand(&locals, op)?,
-                        Rvalue::UnaryOp(kind, op) => {
-                            const_eval_unop(kind, eval_operand(&locals, op)?)?
+                        Rvalue::UnaryOp(kind, op) => const_eval_unop_to(
+                            kind,
+                            eval_operand(&locals, op)?,
+                            const_literal_ty(llbc, &place.ty),
+                        )?,
+                        Rvalue::Cast(kind, op, dest_ty) if cast_payload_is_transmute(kind) => {
+                            const_eval_equal_width_float_int_transmute(
+                                eval_operand(&locals, op)?,
+                                const_literal_ty(llbc, dest_ty),
+                            )?
                         }
                         Rvalue::Discriminant(place) => {
                             let PlaceKind::Local(local) = place.kind else {
@@ -4955,6 +5011,17 @@ pub(in crate::front::mir) fn const_eval_const_fn_call(
     if let Some(lit) = const_eval_overflow_intrinsic(llbc, *id, args) {
         return Some(lit);
     }
+    // `f64::from_bits` / `to_bits` (and f32) are Opaque in the artefact:
+    // core is outside the extraction set, so there is no body to run.
+    // Identify them by the resolved core/std path, as `size_of` does.
+    if !llbc.fn_by_id(*id)?.has_unstructured_body()
+        && let Some(lit) = const_eval_float_bits_call(llbc, *id, args)
+    {
+        return Some(const_narrow_to_target(
+            const_literal_ty(llbc, &call.dest.ty),
+            lit,
+        ));
+    }
     if reg
         .generics
         .get("types")
@@ -5049,6 +5116,86 @@ pub(in crate::front::mir) fn const_eval_size_align_call(
         const_literal_ty(llbc, &call.dest.ty),
         ConstLit::UInt(bytes),
     ))
+}
+
+/// `core::f64::<Impl>::from_bits` / `to_bits` (and f32 / `std::`).
+///
+/// The artefact records these as Opaque `const fn`s, so
+/// [`const_eval_const_fn_call`] cannot run a body. The host already
+/// knows the bitcast (`longlong2float` / `float2longlong` at run time);
+/// a const initializer needs the bits as a `Constant`.
+fn const_eval_float_bits_call(llbc: &Llbc, fun_id: u64, args: &[ConstLit]) -> Option<ConstLit> {
+    let path = llbc.fn_by_id(fun_id)?.item_meta.name_path_str();
+    let (method, width) = core_float_bits_method(path)?;
+    match (method, width, args) {
+        ("from_bits", 64, [ConstLit::UInt(bits)]) => Some(ConstLit::Float(*bits)),
+        ("from_bits", 64, [ConstLit::Int(n)]) => Some(ConstLit::Float(*n as u64)),
+        ("from_bits", 32, [ConstLit::UInt(bits)]) => Some(ConstLit::SingleFloat(*bits as u32)),
+        ("from_bits", 32, [ConstLit::Int(n)]) => Some(ConstLit::SingleFloat(*n as u32)),
+        ("to_bits", 64, [ConstLit::Float(bits)]) => Some(ConstLit::UInt(*bits)),
+        ("to_bits", 32, [ConstLit::SingleFloat(bits)]) => Some(ConstLit::UInt(u64::from(*bits))),
+        _ => None,
+    }
+}
+
+/// Leaf `from_bits` / `to_bits` on a primitive float impl in `core` / `std`.
+/// Longer prefixes (`f64::<Impl>::`) are tried first so a last-segment
+/// match cannot accept `position_from_bits` / bitflags `from_bits`.
+fn core_float_bits_method(path: &str) -> Option<(&'static str, u32)> {
+    const PREFIXES: &[(&str, u32)] = &[
+        ("core::f64::<Impl>::", 64),
+        ("std::f64::<Impl>::", 64),
+        ("core::f32::<Impl>::", 32),
+        ("std::f32::<Impl>::", 32),
+        ("core::f64::", 64),
+        ("std::f64::", 64),
+        ("core::f32::", 32),
+        ("std::f32::", 32),
+    ];
+    for (prefix, width) in PREFIXES {
+        let Some(leaf) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        if leaf.contains("::") {
+            continue;
+        }
+        let method = match leaf {
+            "from_bits" => "from_bits",
+            "to_bits" => "to_bits",
+            _ => continue,
+        };
+        return Some((method, *width));
+    }
+    None
+}
+
+fn cast_payload_is_transmute(kind: &serde_json::Value) -> bool {
+    kind.as_str() == Some("Transmute")
+        || kind
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("Transmute"))
+}
+
+/// Float↔integer transmute of equal width: the body of core's
+/// `from_bits` / `to_bits` when the artefact keeps it (`mem::transmute`).
+fn const_eval_equal_width_float_int_transmute(
+    v: ConstLit,
+    dest: Option<&serde_json::Value>,
+) -> Option<ConstLit> {
+    let dest_float = dest.and_then(|d| d.get("Float").and_then(serde_json::Value::as_str));
+    match (v, dest_float) {
+        (ConstLit::Float(bits), None) => Some(ConstLit::UInt(bits)),
+        (ConstLit::SingleFloat(bits), None) => Some(ConstLit::UInt(u64::from(bits))),
+        (ConstLit::UInt(bits), Some("F64")) | (ConstLit::UInt(bits), None) => {
+            Some(ConstLit::Float(bits))
+        }
+        (ConstLit::Int(n), Some("F64")) | (ConstLit::Int(n), None) => {
+            Some(ConstLit::Float(n as u64))
+        }
+        (ConstLit::UInt(bits), Some("F32")) => Some(ConstLit::SingleFloat(bits as u32)),
+        (ConstLit::Int(n), Some("F32")) => Some(ConstLit::SingleFloat(n as u32)),
+        _ => None,
+    }
 }
 
 /// Byte size / alignment of a `size_of` / `align_of` type argument.
@@ -5718,7 +5865,21 @@ pub(in crate::front::mir) fn const_eval_unop(
     kind: &serde_json::Value,
     v: ConstLit,
 ) -> Option<ConstLit> {
+    const_eval_unop_to(kind, v, None)
+}
+
+fn const_eval_unop_to(
+    kind: &serde_json::Value,
+    v: ConstLit,
+    dest: Option<&serde_json::Value>,
+) -> Option<ConstLit> {
     let name = operator_name(kind)?;
+    if name == "Cast" {
+        let payload = kind.as_object()?.get("Cast")?;
+        if cast_payload_is_transmute(payload) {
+            return const_eval_equal_width_float_int_transmute(v, dest);
+        }
+    }
     // A scalar int→int cast reads the operand's bits, and the two integer
     // carriers hold the same bits, so one evaluation serves both spellings
     // (`b'v' as i64` starts from an unsigned literal).  The destination's
@@ -5738,6 +5899,10 @@ pub(in crate::front::mir) fn const_eval_unop(
     }
     match (name, v) {
         ("Neg", ConstLit::Int(n)) => n.checked_neg().map(ConstLit::Int),
+        ("Neg", ConstLit::Float(bits)) => Some(ConstLit::Float((-f64::from_bits(bits)).to_bits())),
+        ("Neg", ConstLit::SingleFloat(bits)) => {
+            Some(ConstLit::SingleFloat((-f32::from_bits(bits)).to_bits()))
+        }
         ("Not", ConstLit::Bool(b)) => Some(ConstLit::Bool(!b)),
         ("Not", ConstLit::Int(n)) => Some(ConstLit::Int(!n)),
         ("Not", ConstLit::UInt(n)) => Some(ConstLit::UInt(!n)),
@@ -5989,6 +6154,50 @@ pub(in crate::front::mir) fn const_eval_binop(
             "BitOr" => Some(ConstLit::Bool(a | b)),
             _ => None,
         },
+        // IEEE arithmetic, including inf and NaN: a module global such as
+        // `INF = 1e200 * 1e200` is already a host `Constant` in
+        // `flowcontext.py` `find_global`. Wrap / UB modes still fold; the
+        // bits carrier does not drop a width the way the integer one does.
+        (ConstLit::Float(a), ConstLit::Float(b)) => {
+            const_eval_f64_binop(name, f64::from_bits(a), f64::from_bits(b))
+        }
+        (ConstLit::SingleFloat(a), ConstLit::SingleFloat(b)) => {
+            const_eval_f32_binop(name, f32::from_bits(a), f32::from_bits(b))
+        }
+        _ => None,
+    }
+}
+
+fn const_eval_f64_binop(name: &str, a: f64, b: f64) -> Option<ConstLit> {
+    match name {
+        "Add" => Some(ConstLit::Float((a + b).to_bits())),
+        "Sub" => Some(ConstLit::Float((a - b).to_bits())),
+        "Mul" => Some(ConstLit::Float((a * b).to_bits())),
+        "Div" => Some(ConstLit::Float((a / b).to_bits())),
+        "Rem" => Some(ConstLit::Float((a % b).to_bits())),
+        "Lt" => Some(ConstLit::Bool(a < b)),
+        "Le" => Some(ConstLit::Bool(a <= b)),
+        "Gt" => Some(ConstLit::Bool(a > b)),
+        "Ge" => Some(ConstLit::Bool(a >= b)),
+        "Eq" => Some(ConstLit::Bool(a == b)),
+        "Ne" => Some(ConstLit::Bool(a != b)),
+        _ => None,
+    }
+}
+
+fn const_eval_f32_binop(name: &str, a: f32, b: f32) -> Option<ConstLit> {
+    match name {
+        "Add" => Some(ConstLit::SingleFloat((a + b).to_bits())),
+        "Sub" => Some(ConstLit::SingleFloat((a - b).to_bits())),
+        "Mul" => Some(ConstLit::SingleFloat((a * b).to_bits())),
+        "Div" => Some(ConstLit::SingleFloat((a / b).to_bits())),
+        "Rem" => Some(ConstLit::SingleFloat((a % b).to_bits())),
+        "Lt" => Some(ConstLit::Bool(a < b)),
+        "Le" => Some(ConstLit::Bool(a <= b)),
+        "Gt" => Some(ConstLit::Bool(a > b)),
+        "Ge" => Some(ConstLit::Bool(a >= b)),
+        "Eq" => Some(ConstLit::Bool(a == b)),
+        "Ne" => Some(ConstLit::Bool(a != b)),
         _ => None,
     }
 }

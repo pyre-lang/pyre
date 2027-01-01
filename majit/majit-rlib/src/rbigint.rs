@@ -4474,7 +4474,7 @@ fn _truediv_overflow<T>() -> Result<T, RBigIntError> {
 /// not equivalent: for a subnormal result the power-of-two factor can become
 /// zero before it is multiplied by the exactly-representable mantissa.
 #[inline]
-fn _float_ldexp(mut value: f64, mut exponent: i64) -> f64 {
+pub(crate) fn _float_ldexp(mut value: f64, mut exponent: i64) -> f64 {
     while exponent > 1023 {
         value *= 2.0_f64.powi(1023);
         exponent -= 1023;
