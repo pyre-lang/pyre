@@ -8,7 +8,9 @@ root walker forwards that link while an external C reference owns it.
 
 ## Build option
 
-Extension loading is behind the non-default `cpyext` cargo feature. The switch
+[Native pyrex](../pyrex/Cargo.toml) enables the `cpyext` Cargo feature by
+default. See the [extension strategy](../c-extension-strategy.md) for the
+moving-GC and concurrency requirements. The switch
 itself is upstream's: `has_so_extension` (`pypy/module/imp/importing.py:60`)
 reads `config.objspace.usemodules.cpyext` and gates `create_dynamic`
 (`pypy/module/imp/interp_imp.py:49-51`). Build it with
@@ -26,13 +28,9 @@ unconditionally, so a `--withoutmod-cpyext` PyPy still names a suffix whose
 together — without the feature the import path advertises nothing it cannot
 load, which is also what pyre answered before extension loading existed.
 
-The consequence is why the feature is off rather than on:
-`importlib._bootstrap_external.EXTENSION_SUFFIXES` is that call's result, and
-`test_importlib/extension` skips its whole suite while the list is empty. A
-non-empty list un-skips 39 tests that load CPython's `_testsinglephase` and
-`_testmultiphase`; the ABI header below builds neither yet. Turn the feature on
-by default once slice 5 below lands and both modules build (slice 6 is Windows
-packaging, which the os gates make irrelevant to the default).
+With the feature disabled, the empty suffix list makes
+`test_importlib/extension` skip its suite. Use a feature-enabled build
+when checking extension loading.
 
 ## The header
 
