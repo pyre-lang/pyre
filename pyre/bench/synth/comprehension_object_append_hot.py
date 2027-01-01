@@ -1,9 +1,7 @@
-# pyre-check: max-pypy-ratio=32
-# The 102 ceiling (twice an old Windows 51.0x) put the derived floor at 25.5x.
-# Current readings sit at 9–14x (macos 9.1–11.3, windows 13.6, linux 11.2);
-# pypy above FLOOR_GATE_MIN_BASELINE_S then fails the floor. 32 leaves headroom
-# above the slowest current reading (13.6x) and the linux cranelift estimate
-# (~23x).
+# pyre-check: max-pypy-ratio=26
+# macOS dynasm measured 6.9x on the median retry, below the old 8x
+# floor. A 26x ceiling gives a 6.5x floor and covers the 24.9x Windows
+# reading with its short PyPy sample. Linux measured 8.5–10x.
 # An inlined list comprehension whose LIST_APPEND element lands in a list
 # Object-strategy (tuple / None / str / dict / f-string) folds through the #171
 # orthodox append. Its Object arm stores a GC ref and runs list_write_barrier,
