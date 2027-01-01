@@ -500,6 +500,22 @@ macro_rules! dict_strategy_class {
                 majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(view_as_kwargs)));
                 unsafe { <super::$ty as $crate::dictmultiobject::DictStrategyMethods>::view_as_kwargs(&*(strategy as *const _ as *const super::$ty), _w_dict) }
             }
+            /// Word-ABI residual of [`view_as_kwargs`]: one TupleRepr GCREF.
+            ///
+            /// The native pair is two words; `rtuple.py` `TupleRepr` is one.
+            /// `NATIVE_ENTRY_SUFFIX` (`"$native"`) names the native function
+            /// so `helper_fnaddr::word_entry` maps a field-loaded pointer here.
+            #[inline(never)]
+            unsafe extern "C" fn view_as_kwargs_word(strategy: i64, w_dict: i64) -> i64 {
+                majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(view_as_kwargs_word)));
+                let (item0, item1) = unsafe {
+                    view_as_kwargs(
+                        &*(strategy as usize as *const $crate::dictstrategy::DictStrategy),
+                        w_dict as usize as $crate::PyObjectRef,
+                    )
+                };
+                $crate::lltype::residual_gc_ptr_pair_to_word(item0, item1)
+            }
             #[inline(never)]
             unsafe fn walk_gc_refs(strategy: &$crate::dictstrategy::DictStrategy, w_dict: $crate::PyObjectRef, visitor: &mut dyn FnMut(*mut $crate::PyObjectRef)) -> () {
                 majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(walk_gc_refs)));
@@ -533,7 +549,16 @@ macro_rules! dict_strategy_class {
                 visit(concat!(module_path!(), "::listview_bytes"), $crate::lltype::FnPtrFieldFunction::of2(listview_bytes));
                 visit(concat!(module_path!(), "::listview_ascii"), $crate::lltype::FnPtrFieldFunction::of2(listview_ascii));
                 visit(concat!(module_path!(), "::listview_int"), $crate::lltype::FnPtrFieldFunction::of2(listview_int));
-                visit(concat!(module_path!(), "::view_as_kwargs"), $crate::lltype::FnPtrFieldFunction::of2(view_as_kwargs));
+                visit(concat!(module_path!(), "::view_as_kwargs"), $crate::lltype::FnPtrFieldFunction {
+                    addr: view_as_kwargs_word as *const () as usize,
+                    word_arguments: true,
+                    word_result: true,
+                });
+                visit(concat!(module_path!(), "::view_as_kwargs", "$native"), $crate::lltype::FnPtrFieldFunction {
+                    addr: view_as_kwargs as *const () as usize,
+                    word_arguments: true,
+                    word_result: true,
+                });
                 visit(concat!(module_path!(), "::walk_gc_refs"), $crate::lltype::FnPtrFieldFunction::of3(walk_gc_refs));
             }
             #[cfg(not(target_arch = "wasm32"))]

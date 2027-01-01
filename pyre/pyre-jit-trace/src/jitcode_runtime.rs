@@ -3105,6 +3105,10 @@ fn drain_unresolved_gccache_tids() {
     if !majit_gc::gc_sync::is_initialized() {
         return;
     }
+    // Mint before `register_unresolved_struct_tids` so this STRUCT is in
+    // GcCache even when no jitcode names it. The drain then stamps offsets
+    // 0 and 8 as GC pointers (`init_size_descr`).
+    let _ = pyre_object::lltype::view_as_kwargs_tuple_group();
     install_collector_tid_register();
     majit_gc::gc_sync::gc_op(|gc| {
         use majit_gc::GcAllocator;
@@ -9612,6 +9616,307 @@ mod tests {
             combine.calldescr().arg_classes.as_str(),
             "rrr",
             "call_function_ex_arguments_w zip-splits mixed args by this ABI"
+        );
+        let starstar = pathed_jitcode_cached("argument::combine_starstarargs_wrapped")
+            .expect("seeded argument::combine_starstarargs_wrapped");
+        assert_eq!(
+            starstar.calldescr().arg_classes.as_str(),
+            "rrrr",
+            "combine_starstarargs_wrapped zip-splits mixed args by this ABI"
+        );
+        let dispatcher = pathed_jitcode_cached("dictstrategy::DictStrategy::view_as_kwargs")
+            .expect("seeded dictstrategy::DictStrategy::view_as_kwargs");
+        assert!(
+            !dispatcher.calldescr().arg_classes.is_empty(),
+            "DictStrategy::view_as_kwargs redispatch must have an ABI"
+        );
+        let unicode =
+            pathed_jitcode_cached("dictmultiobject::w_dict_view_as_kwargs_unicode_strategy")
+                .or_else(|| {
+                    pathed_jitcode_cached(
+                        "dictmultiobject::w_dict_view_as_kwargs_unicode_strategy_look_inside_iff",
+                    )
+                })
+                .expect("seeded UnicodeDictStrategy.view_as_kwargs look_inside_iff body");
+        assert!(
+            !unicode.calldescr().arg_classes.is_empty(),
+            "unicode view_as_kwargs look_inside_iff must have an ABI"
+        );
+    }
+
+    /// Word-ABI `view_as_kwargs` tuple: MiniMark traces `__pos_0` / `__pos_1`
+    /// after a minor and a major when only that tuple is rooted.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn view_as_kwargs_tuple_survives_minor_and_major() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        crate::run_in_child(view_as_kwargs_tuple_survives_minor_and_major_body);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn view_as_kwargs_tuple_survives_minor_and_major_body() {
+        use majit_gc::GcAllocator;
+        use majit_gc::collector::MiniMarkGC;
+        use majit_gc::trace::TypeInfo;
+        use majit_ir::descr::{FieldDescr, SizeDescr};
+
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        assert!(
+            !majit_gc::gc_sync::is_initialized(),
+            "child process must start without a collector"
+        );
+        majit_gc::gc_sync::store_singleton(Box::new(MiniMarkGC::new()));
+        majit_gc::gc_sync::gc_op(|gc| {
+            let object_size = std::mem::size_of::<pyre_object::PyObject>();
+            while gc.types.len() < pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID as usize {
+                let _ = gc.register_type(TypeInfo::object(object_size));
+            }
+            let token = pyre_object::object_array::ITEMS_BLOCK_TOKEN;
+            let tid = gc.register_type(TypeInfo::varsize(
+                token.base_size,
+                token.item_size,
+                token.len_offset,
+                true,
+                Vec::new(),
+            ));
+            assert_eq!(tid, pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID);
+        });
+        materialize_gccache_owned_descrs();
+
+        fn collecting(type_id: u32, size: usize) -> pyre_object::gc_hook::GCREF {
+            majit_gc::gc_sync::gc_op(|gc| gc.alloc_with_type(type_id, size).0 as _)
+        }
+        fn young_nonmoving(type_id: u32, size: usize) -> pyre_object::gc_hook::GCREF {
+            majit_gc::gc_sync::gc_op(|gc| {
+                gc.alloc_young_nonmoving_typed_no_collect(type_id, size).0 as _
+            })
+        }
+        pyre_object::gc_hook::register_gc_alloc_collecting_hook(collecting);
+        pyre_object::gc_hook::register_gc_alloc_young_nonmoving_no_collect_hook(young_nonmoving);
+
+        let (ka, kb, va, vb, unicode) = unsafe {
+            let ka = pyre_object::w_str_new("a");
+            let kb = pyre_object::w_str_new("b");
+            let va = pyre_object::w_int_new(1);
+            let vb = pyre_object::w_int_new(2);
+            let unicode = pyre_object::w_dict_new();
+            pyre_object::w_dict_store(unicode, ka, va);
+            pyre_object::w_dict_store(unicode, kb, vb);
+            (ka, kb, va, vb, unicode)
+        };
+        let mut word_addr = None;
+        pyre_object::lltype::for_each_fnptr_field_function(|path, function| {
+            if path.ends_with("::unicode_dict_class::view_as_kwargs") {
+                word_addr = Some(function.addr);
+            }
+        });
+        let word: unsafe extern "C" fn(i64, i64) -> i64 = unsafe {
+            std::mem::transmute(word_addr.expect("unicode_dict_class::view_as_kwargs word"))
+        };
+        let strategy = unsafe { pyre_object::w_dict_get_strategy(unicode) };
+        let tuple_word = unsafe {
+            word(
+                strategy as *const _ as usize as i64,
+                unicode as usize as i64,
+            )
+        };
+        assert_ne!(tuple_word, 0, "tuple GCREF");
+
+        let mut tuple = GcRef(tuple_word as usize);
+        majit_gc::gc_sync::gc_op(|gc| unsafe {
+            gc.roots.add(&mut tuple);
+            gc.do_collect_nursery();
+            gc.do_collect_full();
+        });
+
+        let group = pyre_object::lltype::view_as_kwargs_tuple_group();
+        let offset_of = |name: &str| {
+            group
+                .field_descrs
+                .iter()
+                .find(|field| field.field_key() == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .offset()
+        };
+        let off0 = offset_of("__pos_0");
+        let off1 = offset_of("__pos_1");
+        let cache_key = group.size_descr.cache_key();
+        let tid = group.size_descr.type_id();
+        assert!(
+            majit_ir::descr::is_collector_size_tid(cache_key, tid),
+            "tuple tid {tid} must be a collector id"
+        );
+        let (names, values) = unsafe {
+            let base = tuple.0 as *mut u8;
+            (
+                base.add(off0)
+                    .cast::<*mut pyre_object::FixedObjectArray>()
+                    .read(),
+                base.add(off1)
+                    .cast::<*mut pyre_object::FixedObjectArray>()
+                    .read(),
+            )
+        };
+        unsafe {
+            assert!(!names.is_null());
+            assert!(!values.is_null());
+            assert_eq!((*names).len(), 2);
+            assert_eq!((*values).len(), 2);
+            assert_eq!((*names).as_slice(), &[ka, kb]);
+            assert_eq!((*values).as_slice(), &[va, vb]);
+        }
+    }
+
+    /// Adapter group and the `new` SizeDescr in a dict-strategy
+    /// `view_as_kwargs` jitcode share cache_key, size, and field offsets.
+    ///
+    /// ICT of `unicode_dict_class::VTABLE.method_view_as_kwargs` hits the
+    /// class wrapper / dispatcher (`news=[]`). The pair `newtuple` lives in
+    /// the orig body (`_orig_w_dict_view_as_kwargs_unicode_strategy`) and
+    /// the `look_inside_iff` trampoline (`w_dict_view_as_kwargs_unicode_strategy`).
+    #[test]
+    fn view_as_kwargs_jitcode_tuple_matches_adapter_group() {
+        use majit_ir::descr::{FieldDescr, SizeDescr};
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        let group = pyre_object::lltype::view_as_kwargs_tuple_group();
+        let expected_key = group.size_descr.cache_key();
+        let expected_size = group.size_descr.size();
+        let expected_offs: Vec<(String, usize)> = group
+            .field_descrs
+            .iter()
+            .map(|field| (field.field_key().to_string(), field.offset()))
+            .collect();
+        let news_of = |code: &[u8]| -> Vec<(u64, usize, Vec<(String, usize)>)> {
+            let mut seen = Vec::new();
+            for op in decoded_ops(code) {
+                if !op.key.starts_with("new/d>r") {
+                    continue;
+                }
+                let Some(d_index) = decoded_op_descr_index(code, &op) else {
+                    continue;
+                };
+                let Some(descr) = descr_ref_at(d_index as usize) else {
+                    continue;
+                };
+                let Some(sd) = descr.as_size_descr() else {
+                    continue;
+                };
+                let fields: Vec<(String, usize)> = sd
+                    .all_fielddescrs()
+                    .iter()
+                    .map(|field| (field.field_key().to_string(), field.offset()))
+                    .collect();
+                seen.push((sd.cache_key(), sd.size(), fields));
+            }
+            seen
+        };
+        let slot =
+            pyre_object::dictmultiobject::unicode_dict_class::VTABLE.method_view_as_kwargs as usize;
+        let mut word_addr = None;
+        pyre_object::lltype::for_each_fnptr_field_function(|path, function| {
+            if path.ends_with("::unicode_dict_class::view_as_kwargs") {
+                word_addr = Some(function.addr);
+            }
+        });
+        let mut candidates: Vec<(&str, Option<usize>)> = vec![
+            (
+                "dictmultiobject::_orig_w_dict_view_as_kwargs_unicode_strategy",
+                compute_pathed_jitcode_index(
+                    "dictmultiobject::_orig_w_dict_view_as_kwargs_unicode_strategy",
+                ),
+            ),
+            (
+                "dictmultiobject::w_dict_view_as_kwargs_unicode_strategy",
+                compute_pathed_jitcode_index(
+                    "dictmultiobject::w_dict_view_as_kwargs_unicode_strategy",
+                ),
+            ),
+            (
+                "dictmultiobject::UnicodeDictStrategy::view_as_kwargs",
+                compute_pathed_jitcode_index(
+                    "dictmultiobject::UnicodeDictStrategy::view_as_kwargs",
+                ),
+            ),
+            (
+                "dictmultiobject::unicode_dict_class::view_as_kwargs",
+                compute_pathed_jitcode_index("dictmultiobject::unicode_dict_class::view_as_kwargs"),
+            ),
+            (
+                "dictstrategy::DictStrategy::view_as_kwargs",
+                compute_pathed_jitcode_index("dictstrategy::DictStrategy::view_as_kwargs"),
+            ),
+            (
+                "baseobjspace::view_as_kwargs",
+                compute_pathed_jitcode_index("baseobjspace::view_as_kwargs"),
+            ),
+            (
+                "argument::combine_starstarargs_wrapped",
+                compute_pathed_jitcode_index("argument::combine_starstarargs_wrapped"),
+            ),
+            ("ict-native", indirectcalltarget_index_for_address(slot)),
+            (
+                "ict-word",
+                word_addr.and_then(indirectcalltarget_index_for_address),
+            ),
+        ];
+        let mut seen_indices = std::collections::HashSet::new();
+        let mut dumps = Vec::new();
+        let mut matched = false;
+        for (label, index) in candidates.drain(..) {
+            let Some(index) = index else {
+                dumps.push(format!("{label}: missing"));
+                continue;
+            };
+            if !seen_indices.insert(index) {
+                dumps.push(format!("{label}#{index}: duplicate"));
+                continue;
+            }
+            let Some(jc) = get_jitcode_by_index(index) else {
+                dumps.push(format!("{label}#{index}: no jitcode"));
+                continue;
+            };
+            let news = news_of(&jc.code);
+            dumps.push(format!(
+                "{}#{} name={} news={:?}",
+                label, index, jc.name, news
+            ));
+            for (key, size, fields) in &news {
+                let is_pair = *size == expected_size
+                    && expected_offs
+                        .iter()
+                        .all(|(name, offset)| fields.iter().any(|(n, o)| n == name && o == offset));
+                if *key == expected_key {
+                    assert_eq!(*size, expected_size, "view_as_kwargs new size");
+                    for (name, offset) in &expected_offs {
+                        assert!(
+                            fields
+                                .iter()
+                                .any(|(got_name, got_off)| got_name == name && got_off == offset),
+                            "view_as_kwargs new missing {name}@{offset}, got {fields:?}"
+                        );
+                    }
+                    matched = true;
+                    break;
+                }
+                if is_pair {
+                    panic!(
+                        "view_as_kwargs jitcode {} ({label}) pair new SizeDescr cache_key {key:#x} \
+                         size {size} fields {fields:?}; adapter cache_key {expected_key:#x} \
+                         size {expected_size}",
+                        jc.name
+                    );
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        assert!(
+            matched,
+            "view_as_kwargs jitcode has no new SizeDescr with adapter cache_key {expected_key:#x} \
+             size {expected_size}; candidates:\n{}",
+            dumps.join("\n")
         );
     }
 }

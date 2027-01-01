@@ -10531,16 +10531,20 @@ pub(crate) fn record_operator_tail_residual<Sym: WalkSym>(
 /// The FuncRun level's handler
 /// ([`crate::operator_continuation::OperatorTail::except_call`]) on
 /// `(w_func, exc)`, for an exception that leaves the binder. The helper always
-/// raises, so the call is void and the CALL's destination stays as it is.
+/// raises; the level's body calls it with `residual_call_r_r`, so the call has
+/// a result box, null after the raise, and `dst` takes it
+/// (`do_residual_call`'s `make_result_of_lastop`).
 pub(crate) fn record_operator_tail_except_residual<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
+    dst: usize,
+    dst_bank: char,
     tail: crate::operator_continuation::OperatorTail,
     w_func: OpRef,
     exc: OpRef,
 ) -> Result<OperatorTailResidual, DispatchError> {
     let call = tail.except_call().expect("the level catches exceptions");
-    record_operator_tail_residual_inner(ctx, op, 0, 'v', call, &[w_func, exc], None)
+    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[w_func, exc], None)
 }
 
 /// Returning sibling of [`record_operator_tail_except_residual`]: the
@@ -10605,12 +10609,9 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         .collect();
     let funcptr = ctx.trace_ctx.const_int(helper);
     let arg_types: Vec<Type> = vec![Type::Ref; args.len()];
-    let result_type = if dst_bank == 'v' {
-        Type::Void
-    } else {
-        Type::Ref
-    };
-    let descr = majit_metainterp::make_call_descr_with_effect(&arg_types, result_type, ei.clone());
+    // Every helper of `operator_continuation` returns a reference word.
+    debug_assert_eq!(dst_bank, 'r', "an operator tail call has a Ref result");
+    let descr = majit_metainterp::make_call_descr_with_effect(&arg_types, Type::Ref, ei.clone());
     let call_descr = descr
         .as_call_descr()
         .expect("make_call_descr_with_effect returns a CallDescr");
@@ -10630,7 +10631,7 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         call_descr,
         op.pc,
         op.next_pc,
-        (dst_bank != 'v').then_some((dst_bank, dst)),
+        Some((dst_bank, dst)),
     )
     .is_some()
     {

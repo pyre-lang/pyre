@@ -1769,12 +1769,26 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 parent_frames,
                 true,
             )?;
-            return walker_capture_transparent_helper_snapshot(
-                ctx,
-                op_pc,
-                frames,
-                scope.guard_stamp,
-            );
+            walker_capture_transparent_helper_snapshot(ctx, op_pc, frames, scope.guard_stamp)?;
+            // The frames just numbered are right only while an exception
+            // unwinds them. Without one the helper returns into the Python
+            // frame paused after the CALL, and that return is not the CALL's
+            // result here. `Optimizer.emit_guard_operation` gives a following
+            // guard the resume data of `_last_guard_op`, so end that run with
+            // `KEEPALIVE`, which `do_residual_call` (`pyjitpl.py`) records on
+            // the virtualizable: the next guard then keeps its own CALL-entry
+            // numbering. `emit_guard_operation` already drops
+            // `_last_guard_op` after a `GUARD_EXCEPTION`.
+            if ctx.trace_ctx.last_guard_opcode() == Some(OpCode::GuardNoException)
+                && unpublished_helper_resumes_at_call_entry(ctx)
+            {
+                let vablebox = ctx
+                    .trace_ctx
+                    .standard_virtualizable_box()
+                    .ok_or(DispatchError::callee_inline_unsupported(op_pc))?;
+                ctx.trace_ctx.record_op(OpCode::Keepalive, &[vablebox]);
+            }
+            return Ok(());
         }
         if helper_chain == HelperChain::Numbered {
             match numbered_helper_guard_resume(
