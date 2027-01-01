@@ -915,6 +915,7 @@ impl AssemblerExt for Assembler {
             reloc_consts_r: Vec::new(),
             empty_array_consts: Vec::new(),
             prebuilt_instance_consts: Vec::new(),
+            prebuilt_gcarray_consts: Vec::new(),
             prebuilt_instance_live: Vec::new(),
             num_regs_i,
             num_regs_r,
@@ -1059,6 +1060,7 @@ impl AssemblerExt for Assembler {
             reloc_consts_r: state.reloc_consts_r,
             empty_array_consts: state.empty_array_consts,
             prebuilt_instance_consts: state.prebuilt_instance_consts,
+            prebuilt_gcarray_consts: state.prebuilt_gcarray_consts,
             c_num_regs_i: num_regs_i as u8,
             c_num_regs_r: num_regs_r as u8,
             c_num_regs_f: num_regs_f as u8,
@@ -4846,6 +4848,42 @@ impl AssemblerEncode for Assembler {
             }
             _ => value,
         };
+        // rlist.py AbstractBaseListRepr.convert_const: pool the source
+        // list by identity and convert each item with its own repr.
+        if let ConstValue::List(items) = value {
+            use majit_jitcode::codewriter::assembler::PREBUILT_GCARRAY_CONST_SENTINEL_BASE;
+            let lists = &mut live_ref_consts_mut(self).prebuilt_lists;
+            let id = lists
+                .iter()
+                .position(|v| std::sync::Arc::ptr_eq(v, items))
+                .unwrap_or_else(|| {
+                    lists.push(items.clone());
+                    lists.len() - 1
+                });
+            let container_index = u32::try_from(id).expect("prebuilt list index");
+            let bits = PREBUILT_GCARRAY_CONST_SENTINEL_BASE | i64::from(container_index);
+            if !state
+                .prebuilt_gcarray_consts
+                .iter()
+                .any(|d| d.container_index == container_index)
+            {
+                let item_indices = items
+                    .iter()
+                    .map(|item| {
+                        let reg = self.emit_const_r(item, state, callcontrol);
+                        usize::from(reg) - state.num_regs_r
+                    })
+                    .collect();
+                state.prebuilt_gcarray_consts.push(
+                    super::jitcode::PrebuiltGcArrayConstDescriptor {
+                        constants_r_index: state.constants_r.len(),
+                        container_index,
+                        item_indices,
+                    },
+                );
+            }
+            return self.emit_const_r_bits(bits, state);
+        }
         // A prebuilt `Ptr(STR)` constant cannot be baked as a runtime
         // address: the translator runs in a separate build-script process,
         // so the `_ptr` target is process-local garbage at runtime.  Record
@@ -5405,6 +5443,7 @@ fn llptr_same_container(
 struct LiveRefConsts {
     str_containers: Vec<crate::translator::rtyper::lltypesystem::lltype::_ptr>,
     prebuilt_instances: Vec<crate::flowspace::model::HostObject>,
+    prebuilt_lists: Vec<std::sync::Arc<Vec<ConstValue>>>,
 }
 
 fn live_ref_consts_mut(asm: &mut Assembler) -> &mut LiveRefConsts {
@@ -5412,6 +5451,7 @@ fn live_ref_consts_mut(asm: &mut Assembler) -> &mut LiveRefConsts {
         asm.live_ref_consts = Some(Box::new(LiveRefConsts {
             str_containers: Vec::new(),
             prebuilt_instances: Vec::new(),
+            prebuilt_lists: Vec::new(),
         }));
     }
     asm.live_ref_consts
@@ -5596,6 +5636,7 @@ struct AssemblyState {
     /// committed to [`JitCodeBody::prebuilt_instance_consts`]. Keyed by
     /// the live HostObject (`convert_const_exact` / `emit_const`).
     prebuilt_instance_consts: Vec<super::jitcode::PrebuiltInstanceConstDescriptor>,
+    prebuilt_gcarray_consts: Vec<super::jitcode::PrebuiltGcArrayConstDescriptor>,
     /// Live HostObject for each [`Self::prebuilt_instance_consts`] entry
     /// (`assembler.py` `constants_dict` retains `value._obj.container`).
     prebuilt_instance_live: Vec<crate::flowspace::model::HostObject>,
@@ -8764,12 +8805,12 @@ fn op_kind_to_opname(kind: &crate::model::OpKind) -> String {
         // shared `constants_f` pool, then a `float_copy` op moves it into
         // the SSA destination register.
         OpKind::ConstFloat(_) => "float_copy".into(),
+        OpKind::ConstPrebuilt { .. } => unreachable!("unbound prebuilt constant at assembly"),
         // Prefix only; `encode_op` builds the full key from dest kind
         // (`history.py getkind`). A raw Ptr dest is `int_copy`.
         OpKind::ConstStr(_)
         | OpKind::ConstInternedStr(_)
         | OpKind::ConstRef(_)
-        | OpKind::ConstPrebuilt { .. }
         | OpKind::ConstRefNull
         | OpKind::ConstRefAddr(_) => "ref_copy".into(),
         // `ConstNone` (Void `None`) is const-inlined by the flowspace
@@ -13001,6 +13042,7 @@ mod tests {
             reloc_consts_r: Vec::new(),
             empty_array_consts: Vec::new(),
             prebuilt_instance_consts: Vec::new(),
+            prebuilt_gcarray_consts: Vec::new(),
             prebuilt_instance_live: Vec::new(),
             num_regs_i: 4,
             num_regs_r: 0,
@@ -13122,6 +13164,26 @@ mod tests {
         assert_eq!(state.code, vec![asm.insns[key], 0, 0]);
         assert!(state.constants_i.is_empty());
         assert!(state.constants_r.is_empty());
+    }
+
+    #[test]
+    fn prebuilt_reference_list_is_a_single_copy_operand() {
+        let (result, regallocs) = color_result(RegKind::Ref, 0);
+        let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        let class = bk.intern_enum_variant_host("option::Option<Opcode>", "None");
+        crate::translator::rtyper::unit_variant_fold::stamp_unit_variant_discriminant(&class, 0);
+        let item = ConstValue::HostObject(HostObject::new_instance(class, Vec::new()));
+        let list = ConstValue::List(std::sync::Arc::new(vec![item; 256]));
+        let op =
+            crate::codewriter::jtransform::materialize_const_result(result, &Constant::new(list));
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        state.num_regs_r = 1;
+        asm.encode_op(&op, &regallocs, &mut state, None);
+        assert_eq!(state.code, vec![asm.insns["ref_copy/r>r"], 2, 0]);
+        assert_eq!(state.prebuilt_gcarray_consts[0].item_indices, vec![0; 256]);
+        assert_eq!(state.prebuilt_gcarray_consts[0].constants_r_index, 1);
+        assert!(!asm.insns.contains_key("ref_copy/>r"));
     }
 
     #[test]

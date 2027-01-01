@@ -10574,3 +10574,32 @@ fn linked_transparent_field_keeps_a_repr_c_struct_raw() {
         assert!(!llbc.is_raw_pointee_path("shared::Flags"));
     }
 }
+
+#[test]
+fn prebuilt_variant_table_loads_an_instance_reference() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "rustpython_compiler_core::bytecode::opcode_metadata::<Impl>::deopt",
+    )
+    .unwrap();
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::ArrayRead {
+                    gckind: crate::model::ArrayGcKind::Gc,
+                    taken_by_address: false,
+                    nolength: false,
+                    ..
+                }
+            ))
+    );
+}

@@ -1349,7 +1349,10 @@ fn plan_normal_link_payload_slots(
     }
     let cone = cone_dominated_by(graph, some);
     let some_reach = reachable_from(graph, some);
-    let none_reach = reachable_from(graph, none);
+    // Re-entering next() defines a fresh result. A path from exhaustion
+    // through the next iteration is not a merge of the two outcomes.
+    let producer = edges.first_producer(opt).map(|(b, _)| b as usize);
+    let none_reach = reachable_from_avoiding(graph, none, producer);
     let mut slots: Vec<(usize, usize)> = Vec::new();
     if let Some(pos) = seed_pos {
         if graph.blocks[some].inputargs.get(pos).is_none() {
@@ -1357,24 +1360,13 @@ fn plan_normal_link_payload_slots(
         }
         slots.push((some, pos));
     }
-    for b in 0..graph.blocks.len() {
-        if !cone.get(b).copied().unwrap_or(false) {
-            continue;
-        }
-        if b < none_reach.len() && none_reach[b] && b < some_reach.len() && some_reach[b] {
-            for recv in &graph.blocks[b].inputargs {
-                if traces_to_next_result(graph, edges, recv, opt)
-                    && block_observes_var(&graph.blocks[b], recv)
-                {
-                    return Err(format!("{name}: shared Some(_)|None arm reads the payload"));
-                }
-            }
-            continue;
-        }
-        for (j, v) in graph.blocks[b].inputargs.iter().enumerate() {
-            if traces_to_next_result(graph, edges, v, opt) && !slots.contains(&(b, j)) {
-                slots.push((b, j));
-            }
+    // Only seed at the normal edge. Beyond that edge the element may
+    // itself be a variant (e.g. FmtArg::Obj). Its own __pos_0 is not
+    // Option::Some's payload. Follow forwarding links below, stopping
+    // where a projection or a use consumes the original carrier.
+    for (j, v) in graph.blocks[some].inputargs.iter().enumerate() {
+        if Some(j) != seed_pos && traces_to_next_result(graph, edges, v, opt) {
+            slots.push((some, j));
         }
     }
     let mut i = 0;
@@ -2226,6 +2218,22 @@ fn rewire_one_next_site(
 mod tests {
     use super::*;
     use crate::model::{ExitCase, LinkArg};
+
+    #[test]
+    fn nested_range_and_variant_slice_loops_lower_next() {
+        use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
+        for (path, name) in [
+            (OBJECT_ULLBC, "rutf8::create_utf8_index_storage"),
+            (INTERPRETER_ULLBC, "argument::raise_type_error"),
+        ] {
+            let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+                continue;
+            };
+            let graph = crate::test_support::lower_function(llbc, name).unwrap();
+            assert_eq!(residual_iterator_next_count(&graph), 0, "{name}");
+            assert!(native_iter_next_count(&graph) > 0, "{name}");
+        }
+    }
 
     /// A graph holding just the `iter` op the fold anchors on, over a
     /// container that is either the `range()` builtin's result or an

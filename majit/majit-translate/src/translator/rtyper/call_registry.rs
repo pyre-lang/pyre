@@ -873,19 +873,25 @@ impl CallRegistry {
         Ok(materialized)
     }
 
-    /// Give every definition of an enum constant in `graph` the instance
+    /// Give every definition of a prebuilt constant in `graph` the instance
     /// that annotation made of it, so the codewriter emits that constant.
     pub(crate) fn bind_prebuilt_variants(
         &self,
         graph: &mut FunctionGraph,
     ) -> Result<(), TyperError> {
         for op in graph.blocks.iter_mut().flat_map(|b| &mut b.operations) {
-            if let OpKind::ConstPrebuilt { key, value } = &op.kind
-                && matches!(value.as_ref(), PrebuiltConst::Variant { .. })
-                && let ConstValue::HostObject(instance) =
-                    self.materialize_prebuilt_global(key, value)?
-            {
-                op.kind = OpKind::ConstRef(instance);
+            if let OpKind::ConstPrebuilt { key, value } = &op.kind {
+                let Some(result) = op.result.clone() else {
+                    continue;
+                };
+                let value = self.materialize_prebuilt_global(key, value)?;
+                // FixedSizeListRepr.convert_const keeps a single container.
+                // Leave the list as the source operand of the copy so the
+                // assembler can relocate its elements with the container.
+                *op = crate::codewriter::jtransform::materialize_const_result(
+                    result,
+                    &Constant::new(value),
+                );
             }
         }
         Ok(())

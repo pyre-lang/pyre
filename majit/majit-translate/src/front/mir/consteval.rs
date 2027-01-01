@@ -175,6 +175,19 @@ impl<'a> Lowering<'a> {
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        // FixedSizeListRepr.prepare_const allocates a GcArray of the
+        // converted items. An instance item is represented by OBJECTPTR.
+        if let OpKind::ConstPrebuilt { value, .. } = &op
+            && let PrebuiltConst::List(items) = value.as_ref()
+            && matches!(
+                items.first(),
+                Some(PrebuiltConst::Variant { .. } | PrebuiltConst::Struct { .. })
+            )
+        {
+            res.set_concretetype(Some(super::ptr_gcarray_lltype(
+                crate::translator::rtyper::rclass::OBJECTPTR.clone(),
+            )));
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: op,

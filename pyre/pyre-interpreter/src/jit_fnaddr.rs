@@ -11544,6 +11544,27 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             v.push((rest, addr as i64));
         }
     });
+    // rpython/rlib/special_value.py build_table: these module globals
+    // are immutable. Relocate the raw array bases in the target process.
+    macro_rules! special_tables {
+        ($($name:ident),+ $(,)?) => {
+            $(v.push((concat!("special_value::", stringify!($name)),
+                std::ptr::addr_of!(majit_rlib::special_value::$name) as i64));)+
+        };
+    }
+    special_tables!(
+        acos_special_values,
+        acosh_special_values,
+        asinh_special_values,
+        atanh_special_values,
+        log_special_values,
+        sqrt_special_values,
+        exp_special_values,
+        cosh_special_values,
+        sinh_special_values,
+        tanh_special_values,
+        rect_special_values,
+    );
     v.extend(pyre_class_typeidcell_addrs());
     v.extend(crate::module::_weakref::interp__weakref::type_cell_addrs());
     if let Some(hooks) = crate::importing::optional_module_hooks() {
