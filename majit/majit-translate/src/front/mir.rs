@@ -11803,7 +11803,12 @@ pub(crate) fn harvest_declared_gc_facts(llbc: &Llbc) -> DeclaredGcFacts {
     let flavor_raw =
         crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc));
     for td in llbc.iter_type_decls() {
-        if type_decl_is_drop_gc_instance(td, llbc, &flavor_raw) {
+        // rutf8.py Utf8StringBuilder._s holds a STRINGBUILDERPTR, not
+        // an inlined integer. An instance storing that GC reference needs
+        // a GC layout even when its host representation is stack allocated.
+        let holds_builder = matches!(&td.kind, TypeDeclKind::Struct(fields)
+            if fields.iter().any(|field| tyref_is_string_builder(&field.ty, llbc)));
+        if holds_builder || type_decl_is_drop_gc_instance(td, llbc, &flavor_raw) {
             facts.seeds.push(struct_id_for_type_decl(td));
         }
     }

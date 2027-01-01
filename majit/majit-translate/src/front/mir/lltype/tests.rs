@@ -42719,3 +42719,38 @@ fn string_return_class_private_formal_external_callers() {
         None,
     ));
 }
+
+#[test]
+fn string_builder_field_keeps_its_owner_in_gc_storage() {
+    let word = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let builder = struct_decl(
+        0,
+        ident_path(&["pyre_object", "rstring", "StringBuilder"]),
+        serde_json::json!([{"name": null, "ty": word, "attr_info": null}]),
+        false,
+    );
+    let owner = struct_decl(
+        1,
+        ident_path(&["pyre_object", "rutf8", "Utf8StringBuilder"]),
+        serde_json::json!([
+            {"name": "_s", "ty": adt_ty_json(0), "attr_info": null},
+            {"name": "_lgt", "ty": word, "attr_info": null}
+        ]),
+        false,
+    );
+    let llbc = llbc_with_types(
+        "pyre_object",
+        vec![builder, owner, multi_field_struct_decl(2)],
+        vec![],
+    );
+    let declared = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    assert!(declared.contains(&super::struct_id_for_type_decl(llbc.type_by_id(1).unwrap())));
+    assert!(!declared.contains(&super::struct_id_for_type_decl(llbc.type_by_id(2).unwrap())));
+    let gc = std::collections::HashSet::new();
+    let raw = |id| tyref_is_raw_struct_value(&TyRef::Other(adt_ty_json(id).into()), &llbc, &gc);
+    assert!(!raw(1), "rbuilder.py STRINGBUILDER is a GcStruct");
+    assert!(
+        raw(2),
+        "two ordinary integer fields still form a raw struct"
+    );
+}

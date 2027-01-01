@@ -8563,10 +8563,13 @@ impl TraceCtx {
                 }
                 _ => None,
             };
-            let stamp = value_pin
-                .as_ref()
-                .map(|g| Value::Ref(g.get()))
-                .unwrap_or(concrete);
+            // Each record below can move the value: read the pin at each use.
+            let live_value = || {
+                value_pin
+                    .as_ref()
+                    .map(|g| Value::Ref(g.get()))
+                    .unwrap_or(concrete)
+            };
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
             // `optimize_VIRTUAL_REF_FINISH` (`virtualize.py`) emits
@@ -8585,7 +8588,7 @@ impl TraceCtx {
                     index,
                     index_runtime_value,
                     value,
-                    stamp,
+                    live_value(),
                     adescr.clone(),
                     false,
                 );
@@ -8601,11 +8604,11 @@ impl TraceCtx {
                         vable_ptr,
                         &fdescr,
                         index_runtime_value,
-                        stamp,
+                        live_value(),
                     )
                 });
                 if !written && let Some(ptr) = self.live_ptr_of(array_opref) {
-                    self.array_store(ptr, index_runtime_value, &adescr, stamp);
+                    self.array_store(ptr, index_runtime_value, &adescr, live_value());
                 }
             }
             return VableArrayStore::Stored(None);

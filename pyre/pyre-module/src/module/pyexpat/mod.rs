@@ -1907,10 +1907,11 @@ impl<'a> MiniXmlParser<'a> {
                 return self.call_handler_raw("CharacterDataHandler", &[w_str_new_managed(text)]);
             }
             self.char_buffer.push_str(text);
+            let w_used = w_int_new(self.char_buffer.len() as i64);
             pyre_interpreter::baseobjspace::setdictvalue_native(
                 self.parser(),
                 "buffer_used",
-                w_int_new(self.char_buffer.len() as i64),
+                w_used,
             );
             Ok(())
         } else {
@@ -2153,35 +2154,41 @@ impl<'a> MiniXmlParser<'a> {
         // `XML_GetErrorLineNumber` / `XML_GetErrorColumnNumber` /
         // `XML_GetErrorByteIndex` are `#define`d to the `XML_GetCurrent*`
         // functions (`expat.h`).
+        let w_line = w_int_new(pos.line as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "CurrentLineNumber",
-            w_int_new(pos.line as i64),
+            w_line,
         );
+        let w_col = w_int_new(pos.col as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "CurrentColumnNumber",
-            w_int_new(pos.col as i64),
+            w_col,
         );
+        let w_index = w_int_new(pos.index as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "CurrentByteIndex",
-            w_int_new(pos.index as i64),
+            w_index,
         );
+        let w_err_line = w_int_new(pos.line as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "ErrorLineNumber",
-            w_int_new(pos.line as i64),
+            w_err_line,
         );
+        let w_err_col = w_int_new(pos.col as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "ErrorColumnNumber",
-            w_int_new(pos.col as i64),
+            w_err_col,
         );
+        let w_err_index = w_int_new(pos.index as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "ErrorByteIndex",
-            w_int_new(pos.index as i64),
+            w_err_index,
         );
     }
 
@@ -2509,23 +2516,27 @@ impl<'a> MiniXmlParser<'a> {
         if handler.is_null() || unsafe { is_none(handler) } {
             return Ok(());
         }
-        // A handler held on the class comes back as a freshly bound method that
-        // only this local names, and the base lookup below is a full `getattr`
-        // that can run Python.  Pin it for the window between the two; a method
-        // does not move, so the local is not read back.  `base` needs nothing:
-        // it is the parser's own attribute and stays reachable through it.
+        // The `getattr` of `base` can run Python and each string allocates, so
+        // the call reads all five words from their slots.
         let roots = pyre_object::gc_roots::push_roots();
-        let handler = roots.pin_root(handler);
-        let base = pyre_interpreter::baseobjspace::getattr_str(self.parser(), "_pyre_base")
-            .unwrap_or_else(|_| w_none());
-        let w_context = roots.pin_root(w_str_new_managed(context));
-        let w_sysid = roots.pin_root(w_str_new_managed(sysid));
-        let w_pubid = pubid
-            .map(|s| roots.pin_root(w_str_new_managed(s)))
-            .unwrap_or_else(w_none);
+        let handler_slot = roots.base();
+        let _ = roots.pin_root(handler);
+        let args_slot = handler_slot + 1;
+        let _ = roots.pin_root(w_str_new_managed(context));
+        let _ = roots.pin_root(
+            pyre_interpreter::baseobjspace::getattr_str(self.parser(), "_pyre_base")
+                .unwrap_or_else(|_| w_none()),
+        );
+        let _ = roots.pin_root(w_str_new_managed(sysid));
+        let _ = roots.pin_root(pubid.map_or_else(w_none, w_str_new_managed));
         let ret = pyre_interpreter::call::call_function_impl_result(
-            handler,
-            &[w_context, base, w_sysid, w_pubid],
+            roots.get(handler_slot),
+            &[
+                roots.get(args_slot),
+                roots.get(args_slot + 1),
+                roots.get(args_slot + 2),
+                roots.get(args_slot + 3),
+            ],
         )?;
         if handler_int_rv(ret, "ExternalEntityRef")? == 0 {
             return Err(self.make_error_at("error in processing external entity reference", pos));
@@ -2615,35 +2626,41 @@ impl<'a> MiniXmlParser<'a> {
     }
 
     fn update_position_slots(&self) {
+        let w_line = w_int_new(self.pos.line as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "CurrentLineNumber",
-            w_int_new(self.pos.line as i64),
+            w_line,
         );
+        let w_col = w_int_new(self.pos.col as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "CurrentColumnNumber",
-            w_int_new(self.pos.col as i64),
+            w_col,
         );
+        let w_index = w_int_new(self.pos.index as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "CurrentByteIndex",
-            w_int_new(self.pos.index as i64),
+            w_index,
         );
+        let w_err_line = w_int_new(self.pos.line as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "ErrorLineNumber",
-            w_int_new(self.pos.line as i64),
+            w_err_line,
         );
+        let w_err_col = w_int_new(self.pos.col as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "ErrorColumnNumber",
-            w_int_new(self.pos.col as i64),
+            w_err_col,
         );
+        let w_err_index = w_int_new(self.pos.index as i64);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             self.parser(),
             "ErrorByteIndex",
-            w_int_new(self.pos.index as i64),
+            w_err_index,
         );
     }
 }
@@ -2795,41 +2812,44 @@ fn publish_error(parser: PyObjectRef, msg: &str, pos: XmlPos) -> pyre_interprete
     let roots = pyre_object::gc_roots::push_roots();
     let slot = roots.base();
     let _ = roots.pin_root(parser);
+    let w_err_line = w_int_new(pos.line as i64);
     pyre_interpreter::baseobjspace::setdictvalue_native(
         roots.get(slot),
         "ErrorLineNumber",
-        w_int_new(pos.line as i64),
+        w_err_line,
     );
+    let w_err_col = w_int_new(pos.col as i64);
     pyre_interpreter::baseobjspace::setdictvalue_native(
         roots.get(slot),
         "ErrorColumnNumber",
-        w_int_new(pos.col as i64),
+        w_err_col,
     );
+    let w_err_index = w_int_new(pos.index as i64);
     pyre_interpreter::baseobjspace::setdictvalue_native(
         roots.get(slot),
         "ErrorByteIndex",
-        w_int_new(pos.index as i64),
+        w_err_index,
     );
+    let w_line = w_int_new(pos.line as i64);
     pyre_interpreter::baseobjspace::setdictvalue_native(
         roots.get(slot),
         "CurrentLineNumber",
-        w_int_new(pos.line as i64),
+        w_line,
     );
+    let w_col = w_int_new(pos.col as i64);
     pyre_interpreter::baseobjspace::setdictvalue_native(
         roots.get(slot),
         "CurrentColumnNumber",
-        w_int_new(pos.col as i64),
+        w_col,
     );
+    let w_index = w_int_new(pos.index as i64);
     pyre_interpreter::baseobjspace::setdictvalue_native(
         roots.get(slot),
         "CurrentByteIndex",
-        w_int_new(pos.index as i64),
+        w_index,
     );
-    pyre_interpreter::baseobjspace::setdictvalue_native(
-        roots.get(slot),
-        "ErrorCode",
-        w_int_new(code),
-    );
+    let w_code = w_int_new(code);
+    pyre_interpreter::baseobjspace::setdictvalue_native(roots.get(slot), "ErrorCode", w_code);
     pyexpat_error(
         format!("{msg}: line {}, column {}", pos.line, pos.col),
         code,
@@ -2891,21 +2911,24 @@ fn decode_xml_bytes(
         };
         if keep_pending {
             pyre_object::with_roots!(parser => set_parser_pending_raw(parser, &buf));
-            pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
+            let w_kind =
+                pyre_object::with_roots!(parser => w_int_new(if buf.is_empty() { 0 } else { 1 }));
+            pyre_interpreter::baseobjspace::setdictvalue_native(
                 parser,
                 "_pyre_partial_tail_kind",
-                w_int_new(if buf.is_empty() { 0 } else { 1 }),
-            ));
+                w_kind,
+            );
             return Ok(String::new());
         }
     }
     pyre_object::with_roots!(parser => set_parser_pending_raw(parser, &[]));
     let enc = pyre_object::with_roots!(parser => declared_or_forced_encoding(parser, &buf))?;
     let normalized = normalize_encoding(&enc);
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
+    let mut w_enc = pyre_object::with_roots!(parser => w_str_new_managed(&normalized));
+    pyre_object::with_roots!(parser, w_enc => pyre_interpreter::baseobjspace::setdictvalue_native(
         parser,
         "_pyre_forced_encoding",
-        w_str_new_managed(&normalized),
+        w_enc,
     ));
     let prev = pyre_object::with_roots!(parser => parser_pending(parser));
     let (text, pending, kind) = match normalized.as_str() {
@@ -2968,11 +2991,8 @@ fn decode_xml_bytes(
         ));
     }
     pyre_object::with_roots!(parser => set_parser_pending_raw(parser, &pending));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_partial_tail_kind",
-        w_int_new(kind),
-    ));
+    let w_kind = pyre_object::with_roots!(parser => w_int_new(kind));
+    pyre_interpreter::baseobjspace::setdictvalue_native(parser, "_pyre_partial_tail_kind", w_kind);
     Ok(text)
 }
 
@@ -3157,12 +3177,9 @@ fn parser_pending(parser: PyObjectRef) -> String {
     }
 }
 
-fn set_parser_pending(parser: PyObjectRef, pending: &str) {
-    pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_pending_xml",
-        w_str_new_managed(pending),
-    );
+fn set_parser_pending(mut parser: PyObjectRef, pending: &str) {
+    let w_pending = pyre_object::with_roots!(parser => w_str_new_managed(pending));
+    pyre_interpreter::baseobjspace::setdictvalue_native(parser, "_pyre_pending_xml", w_pending);
 }
 
 fn get_parser_int(parser: PyObjectRef, name: &str, default: i64) -> i64 {
@@ -3183,12 +3200,9 @@ fn get_emit_upto(parser: PyObjectRef) -> usize {
     get_parser_int(parser, "_pyre_emit_upto", 0).max(0) as usize
 }
 
-fn set_emit_upto(parser: PyObjectRef, value: usize) {
-    pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_emit_upto",
-        w_int_new(value as i64),
-    );
+fn set_emit_upto(mut parser: PyObjectRef, value: usize) {
+    let w_value = pyre_object::with_roots!(parser => w_int_new(value as i64));
+    pyre_interpreter::baseobjspace::setdictvalue_native(parser, "_pyre_emit_upto", w_value);
 }
 
 fn parse_impl(
@@ -3217,10 +3231,11 @@ fn parse_impl(
         .map(is_true_obj)
         .unwrap_or(false)
     {
+        let w_enc = w_str_new_managed("utf-8");
         pyre_interpreter::baseobjspace::setdictvalue_native(
             roots.get(base + 1),
             "_pyre_forced_encoding",
-            w_str_new_managed("utf-8"),
+            w_enc,
         );
     }
     pyre_interpreter::baseobjspace::setdictvalue_native(
@@ -3532,10 +3547,11 @@ mod xmlparser_class {
                 let flag = pyre_object::with_roots!(
                     self_obj, flag => pyre_interpreter::baseobjspace::gateway_int_w(flag)
                 )?;
+                let w_flag = pyre_object::with_roots!(self_obj => w_int_new(flag));
                 pyre_interpreter::baseobjspace::setdictvalue_native(
                     self_obj,
                     "_pyre_param_entity_parsing",
-                    w_int_new(flag),
+                    w_flag,
                 );
                 Ok(w_int_new(1))
             }
@@ -3588,11 +3604,12 @@ mod xmlparser_class {
                         0,
                     ));
                 }
-                pyre_object::with_roots!(self_obj => pyre_interpreter::baseobjspace::setdictvalue_native(
+                let w_factor = pyre_object::with_roots!(self_obj => w_float_new(value));
+                pyre_interpreter::baseobjspace::setdictvalue_native(
                     self_obj,
                     "_pyre_billion_max_factor",
-                    w_float_new(value),
-                ));
+                    w_factor,
+                );
                 Ok(w_none())
             }
             fn ExternalEntityParserCreate(
@@ -3668,115 +3685,60 @@ mod xmlparser_class {
     }
 }
 
-fn init_parser_slots(mut parser: PyObjectRef) {
+fn init_parser_slots(parser: PyObjectRef) {
+    let roots = pyre_object::gc_roots::push_roots();
+    let parser_slot = roots.base();
+    let _ = roots.pin_root(parser);
+    let put = |name: &str, value: PyObjectRef| {
+        pyre_interpreter::baseobjspace::setdictvalue_native(roots.get(parser_slot), name, value);
+    };
     for h in HANDLER_NAMES {
-        pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(parser, h, w_none()));
+        put(h, w_none());
     }
-    let set_int = |parser: PyObjectRef, name: &str, v: i64| {
-        pyre_interpreter::baseobjspace::setdictvalue_native(parser, name, w_int_new(v));
-    };
-    let set_bool = |parser: PyObjectRef, name: &str, v: bool| {
-        pyre_interpreter::baseobjspace::setdictvalue_native(parser, name, w_bool_from(v));
-    };
-    pyre_object::with_roots!(parser => set_bool(parser, "buffer_text", false));
-    pyre_object::with_roots!(parser => set_int(parser, "buffer_size", 8192));
-    pyre_object::with_roots!(parser => set_int(parser, "buffer_used", 0));
-    pyre_object::with_roots!(parser => set_bool(parser, "ordered_attributes", false));
-    pyre_object::with_roots!(parser => set_bool(parser, "specified_attributes", false));
-    pyre_object::with_roots!(parser => set_bool(parser, "namespace_prefixes", false));
-    pyre_object::with_roots!(parser => set_int(parser, "ErrorCode", 0));
-    pyre_object::with_roots!(parser => set_int(parser, "ErrorLineNumber", 0));
-    pyre_object::with_roots!(parser => set_int(parser, "ErrorColumnNumber", 0));
-    pyre_object::with_roots!(parser => set_int(parser, "ErrorByteIndex", 0));
-    pyre_object::with_roots!(parser => set_int(parser, "CurrentLineNumber", 0));
-    pyre_object::with_roots!(parser => set_int(parser, "CurrentColumnNumber", 0));
-    pyre_object::with_roots!(parser => set_int(parser, "CurrentByteIndex", 0));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(parser, "intern", w_dict_new()));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(parser, "_pyre_pending_xml", w_str_new("")));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(parser, "_pyre_emit_upto", w_int_new(0)));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_finished",
-        w_bool_from(false),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(parser, "_pyre_base", w_none()));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_use_foreign_dtd",
-        w_bool_from(false),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_reparse_deferral",
-        w_bool_from(true),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_is_subparser",
-        w_bool_from(false),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_default_kind",
-        w_none(),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_default_expand",
-        w_bool_from(true),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_encoding_detected",
-        w_bool_from(false),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_unknown_map_text",
-        w_none(),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
+    put("buffer_text", w_bool_from(false));
+    put("buffer_size", w_int_new(8192));
+    put("buffer_used", w_int_new(0));
+    put("ordered_attributes", w_bool_from(false));
+    put("specified_attributes", w_bool_from(false));
+    put("namespace_prefixes", w_bool_from(false));
+    put("ErrorCode", w_int_new(0));
+    put("ErrorLineNumber", w_int_new(0));
+    put("ErrorColumnNumber", w_int_new(0));
+    put("ErrorByteIndex", w_int_new(0));
+    put("CurrentLineNumber", w_int_new(0));
+    put("CurrentColumnNumber", w_int_new(0));
+    put("CurrentByteIndex", w_int_new(0));
+    put("intern", w_dict_new());
+    put("_pyre_pending_xml", w_str_new(""));
+    put("_pyre_emit_upto", w_int_new(0));
+    put("_pyre_finished", w_bool_from(false));
+    put("_pyre_base", w_none());
+    put("_pyre_use_foreign_dtd", w_bool_from(false));
+    put("_pyre_reparse_deferral", w_bool_from(true));
+    put("_pyre_is_subparser", w_bool_from(false));
+    put("_pyre_default_kind", w_none());
+    put("_pyre_default_expand", w_bool_from(true));
+    put("_pyre_encoding_detected", w_bool_from(false));
+    put("_pyre_unknown_map_text", w_none());
+    put(
         "_pyre_pending_raw",
         pyre_object::bytesobject::w_bytes_from_bytes(&[]),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_partial_tail_kind",
-        w_int_new(0),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_parsing_started",
-        w_bool_from(false),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_deferred_incomplete",
-        w_bool_from(false),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_param_entity_parsing",
-        w_int_new(0),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
+    );
+    put("_pyre_partial_tail_kind", w_int_new(0));
+    put("_pyre_parsing_started", w_bool_from(false));
+    put("_pyre_deferred_incomplete", w_bool_from(false));
+    put("_pyre_param_entity_parsing", w_int_new(0));
+    put(
         "_pyre_billion_threshold",
         // EXPAT_BILLION_LAUGHS_ATTACK_PROTECTION_ACTIVATION_THRESHOLD_DEFAULT
         w_int_new(8388608),
-    ));
-    pyre_object::with_roots!(parser => pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
+    );
+    put(
         "_pyre_billion_max_factor",
         // EXPAT_BILLION_LAUGHS_ATTACK_PROTECTION_MAXIMUM_AMPLIFICATION_DEFAULT
         w_float_new(100.0),
-    ));
-    pyre_interpreter::baseobjspace::setdictvalue_native(
-        parser,
-        "_pyre_not_standalone_pending",
-        w_bool_from(false),
     );
+    put("_pyre_not_standalone_pending", w_bool_from(false));
 }
 
 /// `ParserCreate()`'s spelling for a `str`-or-`None` parameter handed
@@ -3835,10 +3797,11 @@ fn parser_create3(
                 "namespace_separator must be at most one character, omitted, or None",
             ));
         }
+        let w_sep = w_str_new_managed(value);
         pyre_interpreter::baseobjspace::setdictvalue_native(
             roots.get(base + 3),
             "_pyre_namespace_separator",
-            w_str_new_managed(value),
+            w_sep,
         );
     } else {
         return Err(parser_create_not_str(
@@ -4084,10 +4047,11 @@ pyre_interpreter::py_module! {
         let model_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = ns_roots.pin_root(make_namespace("pyexpat.model"));
         for (name, value) in MODEL_CONSTANTS {
+            let w_value = w_int_new(*value);
             pyre_interpreter::baseobjspace::setdictvalue_native(
                 ns_roots.get(model_slot),
                 name,
-                w_int_new(*value),
+                w_value,
             );
         }
         pyre_interpreter::__pyre_put_new!(ns_slot, "model", ns_roots.get(model_slot));

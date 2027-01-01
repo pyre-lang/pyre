@@ -148,24 +148,68 @@ unsafe impl GlobalAlloc for ProcessAllocator {
     }
 }
 
+/// The alignment that `malloc` guarantees, as in `std::alloc::System`.
 #[cfg(feature = "mimalloc")]
+const MIN_ALIGN: usize = if cfg!(target_pointer_width = "64") {
+    16
+} else {
+    8
+};
+
+/// Whether a block of `size` bytes from `mi_malloc` has the alignment `align`.
+///
+/// `mi_malloc_aligned` allocates `align - 1` more bytes when no block of the
+/// size is free, and marks the page so that each `mi_free` looks for the start
+/// of the block.
+#[cfg(feature = "mimalloc")]
+#[inline(always)]
+const fn malloc_aligns(size: usize, align: usize) -> bool {
+    align <= MIN_ALIGN && align <= size
+}
+
+#[cfg(feature = "mimalloc")]
+#[inline(always)]
 unsafe fn inner_alloc(layout: Layout) -> *mut u8 {
-    unsafe { mimalloc::MiMalloc.alloc(layout) }
+    let (size, align) = (layout.size(), layout.align());
+    unsafe {
+        if malloc_aligns(size, align) {
+            libmimalloc_sys::mi_malloc(size).cast()
+        } else {
+            libmimalloc_sys::mi_malloc_aligned(size, align).cast()
+        }
+    }
 }
 
 #[cfg(feature = "mimalloc")]
+#[inline(always)]
 unsafe fn inner_alloc_zeroed(layout: Layout) -> *mut u8 {
-    unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    let (size, align) = (layout.size(), layout.align());
+    unsafe {
+        if malloc_aligns(size, align) {
+            libmimalloc_sys::mi_zalloc(size).cast()
+        } else {
+            libmimalloc_sys::mi_zalloc_aligned(size, align).cast()
+        }
+    }
 }
 
 #[cfg(feature = "mimalloc")]
-unsafe fn inner_dealloc(ptr: *mut u8, layout: Layout) {
-    unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+#[inline(always)]
+unsafe fn inner_dealloc(ptr: *mut u8, _layout: Layout) {
+    unsafe { libmimalloc_sys::mi_free(ptr.cast()) }
 }
 
 #[cfg(feature = "mimalloc")]
+#[inline(always)]
 unsafe fn inner_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+    let align = layout.align();
+    unsafe {
+        if malloc_aligns(new_size, align) {
+            libmimalloc_sys::mi_realloc(ptr.cast(), new_size).cast()
+        } else {
+            libmimalloc_sys::mi_realloc_aligned(ptr.cast(), new_size, align).cast()
+        }
+    }
 }
 
 #[cfg(not(feature = "mimalloc"))]

@@ -1592,20 +1592,18 @@ fn cfield_new(
     size: usize,
     index: usize,
 ) -> PyObjectRef {
-    let inst = pyre_object::w_instance_new(cfield_type());
-    // The instance `dict` moves, and every insertion below allocates: the
-    // value, the key string `w_dict_setitem_str` builds, and the dict's own
-    // storage when it grows.  A minor collection anywhere in that run
-    // relocates the dict, so the word is read back out of a root slot for
-    // each insertion.
+    // The instance is nursery-born; `getdict_native` and every insertion
+    // below allocate, so later uses read the pin's slot.
     let roots = pyre_object::gc_roots::push_roots();
-    let inst_slot = roots.base();
-    let inst = roots.pin_root(inst);
-    let proto_slot = inst_slot + 1;
+    let proto_slot = roots.base();
     let _ = roots.pin_root(proto);
-    // The dict lands in the slot after `proto`.
-    let d_slot = inst_slot + 2;
-    let _ = roots.pin_root(pyre_interpreter::baseobjspace::getdict_native(inst));
+    let inst_slot = proto_slot + 1;
+    let _ = roots.pin_root(pyre_object::w_instance_new(cfield_type()));
+    // The dict lands in the slot after the instance.
+    let d_slot = inst_slot + 1;
+    let _ = roots.pin_root(pyre_interpreter::baseobjspace::getdict_native(
+        roots.get(inst_slot),
+    ));
     let put = |key: &str, value: PyObjectRef| {
         // SAFETY: the slot holds the instance dict pinned above.
         unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), key, value) };
@@ -2178,23 +2176,24 @@ fn structure_new(args: &[PyObjectRef]) -> PyResult {
         .ok_or_else(|| pyre_interpreter::PyError::type_error("abstract class"))?;
     let size = pyre_object::with_roots!(cls, info => stginfo::stginfo_size(info));
     pyre_object::with_roots!(cls => stginfo::stginfo_mark_final(info));
-    let mut obj = pyre_object::w_instance_new(cls);
-    let d = pyre_object::with_roots!(obj => pyre_interpreter::baseobjspace::getdict_native(obj));
+    // The type and instance are nursery-born; `push_roots`, `getdict_native`
+    // and `w_bytearray_new` can move them, so later uses read the pin slots.
+    let roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = roots.base();
+    let _ = roots.pin_root(cls);
+    let obj_slot = cls_slot + 1;
+    let _ = roots.pin_root(pyre_object::w_instance_new(roots.get(cls_slot)));
+    let d = pyre_interpreter::baseobjspace::getdict_native(roots.get(obj_slot));
     if d.is_null() {
         return Err(pyre_interpreter::PyError::type_error(
             "ctypes instance has no dict",
         ));
     }
-    // The instance `dict` moves and the buffer allocates, so the buffer is
-    // built first and the dict word is read back out of a root slot for the
-    // store; `obj` moves too and is reloaded for the return.
-    let roots = pyre_object::gc_roots::push_roots();
-    let _ = roots.pin_root(obj);
-    let d_slot = roots.base() + 1;
+    let d_slot = obj_slot + 1;
     let _ = roots.pin_root(d);
     let buffer = pyre_object::w_bytearray_new(size);
     unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), "_b_", buffer) };
-    Ok(roots.get(roots.base()))
+    Ok(roots.get(obj_slot))
 }
 
 /// `StructOrUnion.__new__(cls)` — the base `__new__`, not a subclass
@@ -2559,18 +2558,21 @@ fn array_new(args: &[PyObjectRef]) -> PyResult {
         .filter(|&i| stginfo::stginfo_proto(i).is_some())
         .ok_or_else(|| pyre_interpreter::PyError::type_error("abstract class"))?;
     let size = pyre_object::with_roots!(cls => stginfo::stginfo_size(info));
-    let mut obj = pyre_object::w_instance_new(cls);
-    let d = pyre_object::with_roots!(obj => pyre_interpreter::baseobjspace::getdict_native(obj));
+    // The type and instance are nursery-born; `push_roots`, `getdict_native`
+    // and `w_bytearray_new` can move them, so later uses read the pin slots.
+    let roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = roots.base();
+    let _ = roots.pin_root(cls);
+    let obj_slot = cls_slot + 1;
+    let _ = roots.pin_root(pyre_object::w_instance_new(roots.get(cls_slot)));
+    let d = pyre_interpreter::baseobjspace::getdict_native(roots.get(obj_slot));
     if d.is_null() {
         return Err(pyre_interpreter::PyError::type_error(
             "ctypes instance has no dict",
         ));
     }
-    // The instance and its dict are nursery-born; `w_bytearray_new` and
-    // the dict store collect (`framework.py gct_direct_call`).
-    let roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = roots.pin_roots(&[obj, d]);
     let d_slot = obj_slot + 1;
+    let _ = roots.pin_root(d);
     let buffer = pyre_object::w_bytearray_new(size);
     unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), "_b_", buffer) };
     Ok(roots.get(obj_slot))
@@ -3154,23 +3156,25 @@ fn pointer_new(args: &[PyObjectRef]) -> PyResult {
             "Cannot create instance: has no _type_",
         ));
     }
-    let mut obj = pyre_object::w_instance_new(cls);
-    let d = pyre_object::with_roots!(obj => pyre_interpreter::baseobjspace::getdict_native(obj));
+    // The type and instance are nursery-born; `push_roots`, `getdict_native`
+    // and `w_bytearray_new` can move them, so later uses read the pin slots.
+    let roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = roots.base();
+    let _ = roots.pin_root(cls);
+    let obj_slot = cls_slot + 1;
+    let _ = roots.pin_root(pyre_object::w_instance_new(roots.get(cls_slot)));
+    let d = pyre_interpreter::baseobjspace::getdict_native(roots.get(obj_slot));
     if d.is_null() {
         return Err(pyre_interpreter::PyError::type_error(
             "ctypes instance has no dict",
         ));
     }
-    // The instance and its `dict` move under the buffer allocation; both are
-    // read back out of their root slots.
-    let roots = pyre_object::gc_roots::push_roots();
-    let _ = roots.pin_root(obj);
-    let d_slot = roots.base() + 1;
+    let d_slot = obj_slot + 1;
     let _ = roots.pin_root(d);
     let psize = cfield::pointer_size();
     let buffer = pyre_object::w_bytearray_new(psize);
     unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), "_b_", buffer) };
-    Ok(roots.get(roots.base()))
+    Ok(roots.get(obj_slot))
 }
 
 fn pointer_init(args: &[PyObjectRef]) -> PyResult {

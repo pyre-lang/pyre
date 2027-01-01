@@ -5636,7 +5636,9 @@ pub(in crate::front::mir) fn adt_path_is_phantom_data(llbc: &Llbc, def_id: u64) 
         .is_some_and(|td| td.item_meta.name_path().ends_with("::PhantomData"))
 }
 
-/// `Vec` / `String` / `Rc` and the object header. A pointer cycle through
+/// `rbuilder.py`'s STRINGBUILDER is a GcStruct. Its handle is a GC
+/// pointer even though the untranslated wrapper stores an integer word.
+/// A pointer cycle through
 /// `PyObject` is not raw storage: the header holds a class pointer.
 pub(in crate::front::mir) fn adt_path_is_gc_container(llbc: &Llbc, def_id: u64) -> bool {
     let Some(path) = llbc
@@ -5647,7 +5649,8 @@ pub(in crate::front::mir) fn adt_path_is_gc_container(llbc: &Llbc, def_id: u64) 
     };
     matches!(
         path,
-        "alloc::vec::Vec"
+        STRING_BUILDER_PATH
+            | "alloc::vec::Vec"
             | "alloc::string::String"
             | "std::vec::Vec"
             | "std::string::String"

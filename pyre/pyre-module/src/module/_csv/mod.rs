@@ -888,12 +888,9 @@ fn reader_next_inner(mut self_obj: PyObjectRef) -> Result<PyObjectRef, PyError> 
         }
     }
 
+    let w_line = pyre_object::w_int_new(line_num);
     let self_obj = gc_roots::shadow_stack_get(self_slot);
-    pyre_interpreter::baseobjspace::setattr_str(
-        self_obj,
-        "line_num",
-        pyre_object::w_int_new(line_num),
-    )?;
+    pyre_interpreter::baseobjspace::setattr_str(self_obj, "line_num", w_line)?;
 
     let result = pyre_object::listobject::w_list_new(Vec::new());
     let result_slot = gc_roots::shadow_stack_len();
@@ -1255,18 +1252,20 @@ pyre_interpreter::py_module! {
             #[default(pyre_object::PY_NULL)] mut strict: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
             let mut w_iter = pyre_object::with_roots!(delimiter, dialect, doublequote, escapechar, lineterminator, quotechar, quoting, skipinitialspace, strict => pyre_interpreter::baseobjspace::iter(iterable))?;
-            let mut dialect_obj = pyre_object::with_roots!(w_iter => resolve_dialect(
+            let dialect_obj = pyre_object::with_roots!(w_iter => resolve_dialect(
                 dialect, delimiter, doublequote, escapechar, lineterminator,
                 quotechar, quoting, skipinitialspace, strict,
             ))?;
-            let r = pyre_object::with_roots!(dialect_obj, w_iter => pyre_object::w_instance_new(reader_class::type_object()));
+            // The reader is nursery-born; each setattr below allocates, so the
+            // instance is pinned after its operands and every use reads the slot.
             let _roots = gc_roots::push_roots();
-            let slot = gc_roots::shadow_stack_len();
-            let _ = gc_roots::pin_root(r);
+            let dialect_slot = gc_roots::shadow_stack_len();
             let _ = gc_roots::pin_root(dialect_obj);
             let _ = gc_roots::pin_root(w_iter);
-            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "dialect", gc_roots::shadow_stack_get(slot + 1))?;
-            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "_iterator", gc_roots::shadow_stack_get(slot + 2))?;
+            let slot = gc_roots::shadow_stack_len();
+            let _ = gc_roots::pin_root(pyre_object::w_instance_new(reader_class::type_object()));
+            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "dialect", gc_roots::shadow_stack_get(dialect_slot))?;
+            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "_iterator", gc_roots::shadow_stack_get(dialect_slot + 1))?;
             pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "line_num", pyre_object::w_int_new(0))?;
             pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "_reading", pyre_object::w_bool_from(false))?;
             Ok(gc_roots::shadow_stack_get(slot))
@@ -1292,21 +1291,23 @@ pyre_interpreter::py_module! {
             // A missing `write` attribute is a TypeError ("argument 1 must
             // have a write method"); a `write` whose access itself raises
             // (e.g. a property) propagates that error unchanged.
-            let mut w_write = match pyre_object::with_roots!(dialect_obj => pyre_interpreter::baseobjspace::getattr_str(fileobj, "write")) {
+            let w_write = match pyre_object::with_roots!(dialect_obj => pyre_interpreter::baseobjspace::getattr_str(fileobj, "write")) {
                 Ok(w) => w,
                 Err(e) if e.kind == pyre_interpreter::PyErrorKind::AttributeError => {
                     return Err(PyError::type_error("argument 1 must have a write method"));
                 }
                 Err(e) => return Err(e),
             };
-            let w = pyre_object::with_roots!(dialect_obj, w_write => pyre_object::w_instance_new(writer_class::type_object()));
+            // The writer is nursery-born; each setattr below allocates, so the
+            // instance is pinned after its operands and every use reads the slot.
             let _roots = gc_roots::push_roots();
-            let slot = gc_roots::shadow_stack_len();
-            let _ = gc_roots::pin_root(w);
+            let dialect_slot = gc_roots::shadow_stack_len();
             let _ = gc_roots::pin_root(dialect_obj);
             let _ = gc_roots::pin_root(w_write);
-            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "dialect", gc_roots::shadow_stack_get(slot + 1))?;
-            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "_write", gc_roots::shadow_stack_get(slot + 2))?;
+            let slot = gc_roots::shadow_stack_len();
+            let _ = gc_roots::pin_root(pyre_object::w_instance_new(writer_class::type_object()));
+            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "dialect", gc_roots::shadow_stack_get(dialect_slot))?;
+            pyre_interpreter::baseobjspace::setattr_str(gc_roots::shadow_stack_get(slot), "_write", gc_roots::shadow_stack_get(dialect_slot + 1))?;
             Ok(gc_roots::shadow_stack_get(slot))
         }
 
