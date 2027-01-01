@@ -1,19 +1,11 @@
 //! Opaque Rust float predicates must lower to ll_math's arithmetic graphs.
-use majit_charon_reader::Llbc;
-use majit_translate::{
-    front::mir::lower_function,
-    model::{CallTarget, OpKind},
-};
+
+use crate::common::{interpreter_llbc, lower_named};
+use majit_translate::model::{CallTarget, OpKind};
 
 #[test]
-#[ignore = "requires extracted pyre-interpreter.ullbc"]
 fn float_power_lowers_infinity_predicates_to_arithmetic() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = Llbc::load(path).expect("extract interpreter before running this test");
-    let graph = lower_function(&llbc, "float_pow_inner").expect("lower float power");
+    let graph = lower_named(interpreter_llbc(), "float_pow_inner").expect("lower float power");
     let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
     assert!(!ops.iter().any(|op| matches!(&op.kind,
         OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
