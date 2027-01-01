@@ -324,10 +324,7 @@ fn build_semantic_program_via_active_frontend(
             let mut loaded_llbcs: Vec<majit_charon_reader::Llbc> = Vec::with_capacity(paths.len());
             let mut host_only_functions = HostOnlyFunctions::default();
             let mut published_impls: Vec<front::mir::PublishedTraitImpl> = Vec::new();
-            for p in &paths {
-                let mut llbc = majit_charon_reader::Llbc::load(p)
-                    .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
-                attach_own_layout_sidecar(&mut llbc, p);
+            let mut harvest_crate = |p: &str, llbc: majit_charon_reader::Llbc| {
                 llbc.register_rewritten_origportal_fns(rewritten_origportals.iter().cloned());
                 // Seed before any query. `DuplicateLeafFacts::discover`
                 // below reads `llbc_exception_class_hints`.
@@ -476,6 +473,44 @@ fn build_semantic_program_via_active_frontend(
                 loaded_llbcs.push(llbc);
                 trim_host_allocator();
                 prof.mark(&format!("    harvest {p}"));
+            };
+            if paths.len() <= 1 {
+                for p in &paths {
+                    let mut llbc = majit_charon_reader::Llbc::load(p)
+                        .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
+                    attach_own_layout_sidecar(&mut llbc, p);
+                    harvest_crate(p, llbc);
+                }
+            } else {
+                // Pipeline loading crate `i + 1` (and its layout sidecar) while
+                // the main thread harvests crate `i`. A rendezvous channel keeps
+                // at most one crate loaded ahead so RSS stays bounded.
+                let paths_slice = paths.as_slice();
+                std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                        &str,
+                        Result<majit_charon_reader::Llbc, String>,
+                    )>(0);
+                    let loader = scope.spawn(move || {
+                        for p in paths_slice {
+                            let loaded = majit_charon_reader::Llbc::load(p.as_str())
+                                .map(|mut llbc| {
+                                    attach_own_layout_sidecar(&mut llbc, p.as_str());
+                                    llbc
+                                })
+                                .map_err(|e| e.to_string());
+                            if tx.send((p.as_str(), loaded)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    for (p, loaded) in rx {
+                        let llbc =
+                            loaded.unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
+                        harvest_crate(p, llbc);
+                    }
+                    loader.join().expect("LLBC loader thread panicked");
+                });
             }
             for path in host_only_functions.finish() {
                 hints
