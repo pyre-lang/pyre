@@ -4484,10 +4484,45 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
             build_trace_too_long_single_frame_miframe(ctx, innermost_jitcode, resume_pc)
         }
     };
-    let Some(innermost) = innermost else {
+    let Some(mut innermost) = innermost else {
         s2dbg!("origin={origin} innermost build_single_frame_miframe declined");
         return None;
     };
+    // emit_abort_permanent has spilled the pre-opcode stack to this
+    // frame. Resume it through its own dispatch merge, where blackhole.py
+    // bhimpl_jit_merge_point calls the inner portal runner and returns the
+    // result to the suspended caller. A root marker still bails directly.
+    if !frames.frames.is_empty()
+        && decode_op_at(&innermost.miframe.jitcode.code, resume_pc)
+            .is_some_and(|op| op.opname == "abort_permanent")
+    {
+        let frame = &mut innermost.miframe;
+        let index = i32::try_from(frame.jitcode.try_index()?).ok()?;
+        let pjc = crate::state::pyjitcode_for_jitcode_index(index)?;
+        let markers = &pjc.metadata.abort_permanent_py_pc_by_jit_pc;
+        let marker = markers
+            .binary_search_by_key(&(resume_pc as u32), |&(pc, _)| pc)
+            .ok()?;
+        let py_pc = markers[marker].1 as usize;
+        let entry = pjc.merge_entry_for(py_pc)?;
+        let merge = pjc.loop_scan().merge_point_at_or_after(entry)?;
+        let greens = crate::trace::merge_point_int_green_regs(&frame.jitcode.code, merge)?;
+        let &[next, profiled] = greens.as_slice() else {
+            return None;
+        };
+        let (frame_reg, ec_reg) = crate::state::portal_red_regs_at(index);
+        let banks = &mut innermost.banks;
+        let red = banks.ref_word(frame_reg as usize)?;
+        if red == 0 || banks.ref_word(ec_reg as usize)? == 0 {
+            return None;
+        }
+        *banks.registers_i.get_mut(next as usize)? = Some(py_pc as i64);
+        *banks.registers_i.get_mut(profiled as usize)? = Some(i64::from(
+            crate::driver::frame_is_being_profiled(red as usize),
+        ));
+        frame.pc = merge;
+        frame.last_opcode_position = merge;
+    }
     frames.push(innermost.miframe);
     banks.push(innermost.banks);
     s2built!(
