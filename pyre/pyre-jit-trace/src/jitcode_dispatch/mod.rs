@@ -17404,6 +17404,11 @@ fn handle<Sym: WalkSym>(
                     // SAFETY: same contract as the raw_load arm — the walk
                     // executed the residuals that produced `addr`.
                     unsafe { raw_store_int(addr, ad.item_size(), v) };
+                    // pyjitpl.py execute_and_record performs the write once.
+                    // A native buffer may resize before a cut, so never save
+                    // its address for rollback. Resume the live frame stack.
+                    fbw_state::fbw_bump_executed_effect("raw_store");
+                    fbw_state::fbw_bump_heap_writing_effect("raw_store");
                 }
                 _ => {
                     return Err(DispatchError::UnsupportedOpname {
@@ -17449,6 +17454,11 @@ fn handle<Sym: WalkSym>(
                     // SAFETY: same contract as the raw_store_i arm — the walk
                     // executed the residuals that produced `addr`.
                     unsafe { raw_store_float(addr, ad.item_size(), v) };
+                    // pyjitpl.py execute_and_record performs the write once.
+                    // A native buffer may resize before a cut, so never save
+                    // its address for rollback. Resume the live frame stack.
+                    fbw_state::fbw_bump_executed_effect("raw_store");
+                    fbw_state::fbw_bump_heap_writing_effect("raw_store");
                 }
                 _ => {
                     return Err(DispatchError::UnsupportedOpname {
