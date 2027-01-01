@@ -1100,9 +1100,14 @@ unsafe fn hash_item_space(item: PyObjectRef) -> (crate::dictmultiobject::ObjectK
     let slot = crate::gc_roots::shadow_stack_len();
     let obj = crate::gc_roots::pin_root(item);
     let hash = crate::dict_callbacks::space_hash_w(obj);
-    if crate::interp_exceptions::rpyexc_occurred() {
+    // The failed call has no result on a c_last_exception edge.
+    // This infallible probe chooses the hash trampoline's error value.
+    let hash = if crate::interp_exceptions::rpyexc_occurred() {
         let _ = crate::interp_exceptions::rpyexc_fetch();
-    }
+        0
+    } else {
+        hash
+    };
     (
         crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(slot)),
         hash,

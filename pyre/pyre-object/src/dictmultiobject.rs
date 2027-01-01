@@ -436,9 +436,14 @@ pub unsafe fn object_key_for<V>(
     // observe it. Checked callers use `object_key_for_checked`. The test
     // follows the call (`exceptiontransform.py` `gen_exc_check`), so a
     // hash that returned leaves the exception state alone.
-    if crate::interp_exceptions::rpyexc_occurred() {
+    // The failed call has no result on a c_last_exception edge.
+    // This infallible probe chooses the hash trampoline's error value.
+    let hash = if crate::interp_exceptions::rpyexc_occurred() {
         let _ = crate::interp_exceptions::rpyexc_fetch();
-    }
+        0
+    } else {
+        hash
+    };
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     (ObjectKey(obj), hash)
 }

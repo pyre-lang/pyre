@@ -21,18 +21,18 @@
 //! Block A ends in a call and has one plain exit to B. B holds only the
 //! `rpyexc_occurred()` call and forwards to C, which switches on the result.
 //! A gets `LastException` exits: normal → the false arm, `Exception` → the
-//! true arm. The caught pair is not forwarded. The true arm reads the
-//! exception through its own residual, as the Rust source does.
+//! true arm. Bind an immediate rpyexc_fetch to the caught value via the
+//! link, retaining the conversion from the exception word to its W value.
 //!
-//! The call returned nothing on the exception link, so a true arm that takes
-//! the integer result receives the zero the callback leaves in the return
-//! register.
+//! A failed call defines no result on the exception edge. If the handler
+//! consumes a sentinel, its value must come from the source or from
+//! exceptiontransform.py error_value, never from the result's type.
 
 use std::collections::HashMap;
 
 use crate::flowspace::model::{ConstValue, Constant, Variable};
 use crate::model::{
-    ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, ValueType, exception_exitcase,
+    ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, exception_exitcase,
     last_exception_for_exitcase,
 };
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
@@ -51,6 +51,23 @@ fn is_rpyexc_occurred(kind: &OpKind) -> bool {
                 && segments[segments.len() - RPYEXC_OCCURRED.len()..]
                     .iter()
                     .eq(RPYEXC_OCCURRED.iter())
+        })
+}
+
+/// flatten.py insert_renamings copies the caught word into the handler's
+/// register. The exception state has already been cleared by the catch.
+fn binds_exception(graph: &FunctionGraph, raised: &Link) -> bool {
+    let block = graph.block(raised.target);
+    let Some(op) = block.operations.first() else {
+        return false;
+    };
+    let OpKind::Call { target, args, .. } = &op.kind else {
+        return false;
+    };
+    args.is_empty()
+        && target.path_segments().is_some_and(|path| {
+            path.into_iter()
+                .eq(["pyre_object", "interp_exceptions", "rpyexc_fetch"])
         })
 }
 
@@ -76,7 +93,7 @@ fn typed_const(value: ConstValue, concretetype: LowLevelType) -> LinkArg {
 fn find_site(graph: &FunctionGraph, call_block: usize) -> Option<CheckSite> {
     let a = &graph.blocks[call_block];
     let call = a.operations.last()?;
-    let OpKind::Call { result_ty, .. } = &call.kind else {
+    let OpKind::Call { .. } = &call.kind else {
         return None;
     };
     let ([to_check], None) = (a.exits.as_slice(), &a.exitswitch) else {
@@ -159,16 +176,25 @@ fn find_site(graph: &FunctionGraph, call_block: usize) -> Option<CheckSite> {
             .collect::<Vec<_>>()
     };
     let normal_args = arm(normal, false);
-    let mut raised_args = arm(raised, true);
-    if let Some(result) = &call.result {
-        for arg in &mut raised_args {
-            if matches!(arg, LinkArg::Value(var) if var == result) {
-                if *result_ty != ValueType::Int {
-                    return None;
-                }
-                *arg = typed_const(ConstValue::Int(0), LowLevelType::Signed);
-            }
-        }
+    let raised_args = arm(raised, true);
+    if let Some(result) = &call.result
+        && raised_args
+            .iter()
+            .any(|arg| arg.as_variable() == Some(result))
+    {
+        return None;
+    }
+    // Never change a shared handler's signature behind its other callers.
+    if binds_exception(graph, raised)
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.exits)
+            .filter(|exit| exit.target == raised.target)
+            .count()
+            != 1
+    {
+        return None;
     }
     Some(CheckSite {
         call_block,
@@ -180,6 +206,17 @@ fn find_site(graph: &FunctionGraph, call_block: usize) -> Option<CheckSite> {
 /// Rewrite every `rpyexc_occurred()` test that directly follows a call.
 /// Returns the number of rewritten calls.
 pub(crate) fn rewire_rpyexc_checks(graph: &mut FunctionGraph) -> usize {
+    if !graph
+        .blocks
+        .iter()
+        .any(|b| matches!(b.operations.as_slice(), [op] if is_rpyexc_occurred(&op.kind)))
+    {
+        return 0;
+    }
+    // MIR threads even a discarded call result through the branch. Remove
+    // dead link columns first (simplify.py transform_dead_op_vars), so only
+    // a real use of the failed result prevents the exception-edge rewrite.
+    crate::model::prune_dead_phis(graph);
     let sites: Vec<CheckSite> = (0..graph.blocks.len())
         .filter_map(|block| find_site(graph, block))
         .collect();
@@ -193,7 +230,23 @@ pub(crate) fn rewire_rpyexc_checks(graph: &mut FunctionGraph) -> usize {
         let last_exception =
             last_exception_for_exitcase(&exception_exitcase(), || graph.alloc_value_var());
         raised.last_exception = Some(last_exception);
-        raised.last_exc_value = Some(LinkArg::Value(graph.alloc_value_var()));
+        let caught = LinkArg::Value(graph.alloc_value_var());
+        raised.last_exc_value = Some(caught.clone());
+        if binds_exception(graph, &raised) {
+            let input = graph.alloc_value_var();
+            graph.push_inputarg_var(raised.target, input.clone());
+            raised.args.push(caught);
+            let op = &mut graph.block_mut(raised.target).operations[0];
+            let OpKind::Call { target, args, .. } = &mut op.kind else {
+                unreachable!()
+            };
+            *target = crate::model::CallTarget::function_path([
+                "pyre_object",
+                "interp_exceptions",
+                "rpyexc_value",
+            ]);
+            args.push(LinkArg::Value(input));
+        }
         let call_block = graph.blocks[call_block].id;
         graph.set_control_flow_metadata(
             call_block,
@@ -210,7 +263,7 @@ pub(crate) fn rewire_rpyexc_checks(graph: &mut FunctionGraph) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BlockId, CallTarget, call_args};
+    use crate::model::{BlockId, CallTarget, ValueType, call_args};
     use crate::parse::GraphSpecialization;
 
     fn call(path: &[&str], args: Vec<Variable>, result_ty: ValueType) -> OpKind {
@@ -262,7 +315,7 @@ mod tests {
         );
         for block in [raised, kept] {
             let ret = graph.returnblock;
-            graph.set_goto_mixed(block, ret, vec![LinkArg::from(ConstValue::None)]);
+            graph.set_goto(block, ret, graph.block(block).inputargs.clone());
         }
         (graph, a, raised, kept)
     }
@@ -270,6 +323,16 @@ mod tests {
     #[test]
     fn a_check_after_a_call_becomes_its_exception_exit() {
         let (mut graph, a, raised, kept) = checked_hash(ValueType::Int);
+        let c = graph
+            .blocks
+            .iter_mut()
+            .find(|b| b.exits.len() == 2)
+            .unwrap();
+        c.exits
+            .iter_mut()
+            .find(|e| e.target == raised)
+            .unwrap()
+            .args[0] = typed_const(ConstValue::Int(-7), LowLevelType::Signed);
         assert_eq!(rewire_rpyexc_checks(&mut graph), 1);
         let block = graph.block(a);
         assert_eq!(block.exitswitch, Some(ExitSwitch::LastException));
@@ -284,7 +347,7 @@ mod tests {
         assert_eq!(exc.target, raised);
         assert!(exc.catches_all_exceptions());
         assert!(
-            matches!(&exc.args[0], LinkArg::Const(zero) if zero.value == ConstValue::Int(0)),
+            matches!(&exc.args[0], LinkArg::Const(sentinel) if sentinel.value == ConstValue::Int(-7)),
             "the raised arm takes no call result: {:?}",
             exc.args
         );
@@ -297,6 +360,53 @@ mod tests {
             "the test is gone: {}",
             graph.dump()
         );
+    }
+
+    #[test]
+    fn handler_fetch_uses_the_caught_word() {
+        let (mut graph, a, raised, _) = checked_hash(ValueType::Int);
+        let c = graph
+            .blocks
+            .iter_mut()
+            .find(|b| b.exits.len() == 2)
+            .unwrap();
+        c.exits
+            .iter_mut()
+            .find(|e| e.target == raised)
+            .unwrap()
+            .args
+            .clear();
+        graph.block_mut(raised).inputargs.clear();
+        let value = graph
+            .push_op_var(
+                raised,
+                call(
+                    &["pyre_object", "interp_exceptions", "rpyexc_fetch"],
+                    vec![],
+                    ValueType::Ref(None),
+                ),
+                true,
+            )
+            .unwrap();
+        graph.set_goto(raised, graph.returnblock, vec![value]);
+        assert_eq!(rewire_rpyexc_checks(&mut graph), 1);
+        let edge = &graph.block(a).exits[1];
+        assert_eq!(edge.args.first(), edge.last_exc_value.as_ref());
+        let handler = graph.block(raised);
+        let OpKind::Call { target, args, .. } = &handler.operations[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            target.path_segments().unwrap().last().copied().unwrap(),
+            "rpyexc_value"
+        );
+        assert_eq!(args[0].as_variable(), handler.inputargs.first());
+    }
+
+    #[test]
+    fn an_integer_result_on_the_raised_arm_has_no_assumed_sentinel() {
+        let (mut graph, ..) = checked_hash(ValueType::Int);
+        assert_eq!(rewire_rpyexc_checks(&mut graph), 0);
     }
 
     #[test]

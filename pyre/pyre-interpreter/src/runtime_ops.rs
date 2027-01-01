@@ -374,6 +374,7 @@ pub fn register_jit_exc_raiser(raiser: JitExcRaiser) {
 }
 
 extern "C" fn object_exc_cell_w_value(value: PyObjectRef) -> PyObjectRef {
+    crate::baseobjspace::forget_fetched_callback(value);
     crate::error::exc_cell_w_value(value)
 }
 

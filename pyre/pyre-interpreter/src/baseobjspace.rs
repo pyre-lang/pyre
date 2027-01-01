@@ -206,6 +206,18 @@ pub fn note_dict_callback_raise(err: &PyError, from_hash: bool) {
     PENDING_CALLBACK_CARRIER.with(|cell| cell.set(err.as_raw() as i64));
 }
 
+/// A native rpyexc_fetch consumes the exception, including when an
+/// infallible probe discards it. A JIT catch instead takes the backend
+/// word directly, without going through the object-level converter.
+pub(crate) fn forget_fetched_callback(value: PyObjectRef) {
+    PENDING_CALLBACK_CARRIER.with(|cell| {
+        if cell.get() == value as i64 {
+            cell.set(0);
+            take_noted_callback_raise();
+        }
+    });
+}
+
 fn take_noted_callback_raise() -> DictCallbackRaise {
     PENDING_CALLBACK_RAISE.with(|cell| cell.replace(NO_DICT_CALLBACK_RAISE))
 }
@@ -28765,6 +28777,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dict_callback_discard_releases_the_carrier() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let err = PyError::value_error("discarded");
+        note_dict_callback_raise(&err, true);
+        crate::runtime_ops::jit_publish_residual_error(err);
+        assert!(!pyre_object::interp_exceptions::rpyexc_fetch().is_null());
+        assert_eq!(PENDING_CALLBACK_CARRIER.with(|cell| cell.get()), 0);
+        assert!(!take_noted_callback_raise().from_hash);
+    }
+
     /// A trace takes the raise off the exception state at the residual that
     /// raised it, so the handler finds the state empty and still gets the
     /// error with its container message.
@@ -28775,7 +28799,7 @@ mod tests {
         let err = PyError::type_error("unhashable type: 'x'");
         note_dict_callback_raise(&err, true);
         crate::runtime_ops::jit_publish_residual_error(err);
-        let _ = pyre_object::interp_exceptions::rpyexc_fetch();
+        let _ = crate::runtime_ops::rpyexc_fetch_exception();
         let fetched = take_pending_dict_key_error(w_int_new(1));
         assert_eq!(fetched.kind, PyErrorKind::TypeError);
         assert_eq!(
