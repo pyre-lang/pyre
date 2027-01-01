@@ -9912,6 +9912,79 @@ impl Bookkeeper {
         self.pbc_call(pbc, &args, emulated)
     }
 
+    /// The declared type of `attr` when the struct `owner` declares it as a
+    /// `fn` pointer. A dotted name is a leaf of a by-value nested struct
+    /// (`hash_builder.fnkeyeq`).
+    pub(crate) fn declared_fn_ptr_field_spelling(&self, owner: &str, attr: &str) -> Option<String> {
+        let fields = self.struct_fields.borrow();
+        let registry = fields.as_ref()?;
+        let mut ty = owner.to_string();
+        for name in attr.split('.') {
+            let rows = registry.intern_field_rows(&ty)?;
+            ty = rows.iter().find(|row| row.name == name)?.ty.clone();
+        }
+        is_fn_type_spelling(peel_option_fn_spelling(&ty)).then_some(ty)
+    }
+
+    /// Annotate the functions a store puts into a field declared as the `fn`
+    /// pointer `spelling`.
+    ///
+    /// The store is `llhelper(F, f)`: `LLHelperEntry.compute_result_annotation`
+    /// (`annlowlevel.py`) calls `f` with the arguments `F` declares, so `f`
+    /// gets a graph of that signature even when no annotated graph calls it.
+    /// The declared Rust types are more precise than `F.TO.ARGS`, which keeps
+    /// `OBJECTPTR` for every class pointer. A declared type without an
+    /// annotation leaves `f` to its callers.
+    pub(crate) fn annotate_fn_ptr_field_store(
+        self: &Rc<Self>,
+        spelling: &str,
+        s_callable: &SomeValue,
+    ) -> Result<(), AnnotatorError> {
+        let SomeValue::PBC(pbc) = s_callable else {
+            return Ok(());
+        };
+        let Some((args, after)) = split_fn_type_spelling(peel_option_fn_spelling(spelling)) else {
+            return Ok(());
+        };
+        let args_s: Vec<SomeValue> = args
+            .into_iter()
+            .map(|arg| self.project_struct_field_type(arg))
+            .collect();
+        if args_s.iter().any(|s| matches!(s, SomeValue::Impossible)) {
+            return Ok(());
+        }
+        let s_declared = after.strip_prefix("->").map(|result| {
+            let result = result.trim();
+            let payload = result_ok_of_exception_carrier(
+                result,
+                &|e| self.exception_carrier_type_spelling(e),
+                &|_| false,
+            );
+            self.project_struct_field_type(payload.unwrap_or(result))
+        });
+        for desc in pbc.descriptions.values() {
+            let Some(pyobj) = desc.as_function().and_then(|_| desc.pyobj()) else {
+                return Err(AnnotatorError::new(format!(
+                    "{desc:?} is stored in a field declared as {spelling}"
+                )));
+            };
+            let key = EmulatedPbcCallKey::LLHelper {
+                callable_id: pyobj.identity_id(),
+            };
+            let s_result = self.emulate_pbc_call(key, s_callable, &args_s, &[], None)?;
+            if let Some(s_declared) = &s_declared
+                && !matches!(s_declared, SomeValue::Impossible)
+                && !s_declared.contains(&s_result)
+            {
+                return Err(AnnotatorError::new(format!(
+                    "{} returns {s_result:?}, but the field is declared as {spelling}",
+                    pyobj.qualname()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn insert_immutable_cache(&self, key: ImmutableCacheKey, value: SomeValue) {
         if let Ok(mut journal) = self.immutable_cache_journal.try_borrow_mut()
             && let Some(journal) = journal.as_mut()
@@ -11941,32 +12014,14 @@ pub(crate) fn func_type_from_fn_spelling(
     is_exception_sum: &dyn Fn(&str) -> bool,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::FuncType> {
     use crate::translator::rtyper::lltypesystem::lltype::FuncType;
-    let t = spelling.trim();
-    let inner = if let Some(inner) = strip_generic_leaf(t, "Option") {
-        inner.trim()
-    } else {
-        t
-    };
+    let inner = peel_option_fn_spelling(spelling);
     if !is_fn_type_spelling(inner) {
         return None;
     }
-    let rest = inner.strip_prefix("unsafe ").unwrap_or(inner).trim();
-    let after_fn = rest.strip_prefix("fn")?.trim();
-    if after_fn.is_empty() {
-        return Some(empty_functype());
-    }
-    let Some((args_str, after_args)) = split_paren_group(after_fn) else {
+    let Some((args, after)) = split_fn_type_spelling(inner) else {
         return Some(empty_functype());
     };
-    let args = if args_str.trim().is_empty() {
-        Vec::new()
-    } else {
-        split_generic_args(args_str)
-            .into_iter()
-            .map(fn_ptr_arg_lltype)
-            .collect()
-    };
-    let after = after_args.trim();
+    let args = args.into_iter().map(fn_ptr_arg_lltype).collect();
     let result = if after.is_empty() {
         crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void
     } else {
@@ -11978,6 +12033,25 @@ pub(crate) fn func_type_from_fn_spelling(
         result,
         _id: Default::default(),
     })
+}
+
+/// `fn(…)` of `fn(…)` / `Option<fn(…)>`.
+fn peel_option_fn_spelling(spelling: &str) -> &str {
+    let t = spelling.trim();
+    strip_generic_leaf(t, "Option").map_or(t, str::trim)
+}
+
+/// Input spellings of a `fn(inputs) -> output` spelling, and the text after
+/// the inputs. `None` for a bare `fn`.
+fn split_fn_type_spelling(spelling: &str) -> Option<(Vec<&str>, &str)> {
+    let rest = spelling.strip_prefix("unsafe ").unwrap_or(spelling).trim();
+    let (args, after) = split_paren_group(rest.strip_prefix("fn")?.trim())?;
+    let args = if args.trim().is_empty() {
+        Vec::new()
+    } else {
+        split_generic_args(args)
+    };
+    Some((args, after.trim()))
 }
 
 /// First parenthesized group of a `fn(...)` spelling, with nested

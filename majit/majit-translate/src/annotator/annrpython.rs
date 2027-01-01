@@ -6368,6 +6368,124 @@ mod tests {
         );
     }
 
+    /// `annlowlevel.py` `LLHelperEntry`: a function stored in a field the
+    /// struct declares as a `fn` pointer is annotated with the declared
+    /// arguments, although no annotated graph calls it.
+    #[test]
+    fn fn_ptr_field_store_annotates_the_function() {
+        use super::super::super::flowspace::model::{
+            BlockRefExt, ConstValue, Constant, GraphFunc, HostObject, Link, SpaceOperation,
+        };
+        use super::super::description::{DescEntry, FunctionDesc};
+        use super::super::model::SomeInstance;
+        use crate::flowspace::argument::Signature;
+        use crate::flowspace::pygraph::PyGraph;
+        use crate::front::StructFieldRegistry;
+
+        // The field, whether the declaration gives every argument a type.
+        for (declared, typed) in [
+            ("unsafe fn(i64, bool) -> bool", true),
+            ("Option<fn(i64, bool) -> bool>", true),
+            ("fn(i64, m::Unknown) -> bool", false),
+            ("usize", false),
+        ] {
+            let translator = super::super::super::translator::translator::TranslationContext::new();
+            let ann = RPythonAnnotator::new(Some(translator), None, None, false);
+            let bk = ann.bookkeeper.clone();
+            let mut reg = StructFieldRegistry::default();
+            reg.fields.insert(
+                "m::Hasher".to_string(),
+                vec![("fnkeyeq".to_string(), declared.to_string())],
+            );
+            reg.fields.insert(
+                "m::Table".to_string(),
+                vec![("hash_builder".to_string(), "m::Hasher".to_string())],
+            );
+            bk.set_struct_fields(Rc::new(reg));
+
+            let [x, y] = ["x", "y"].map(Variable::named);
+            let start = Block::shared(vec![Hlvalue::Variable(x), Hlvalue::Variable(y.clone())]);
+            let graph = FunctionGraph::new("key_eq", start.clone());
+            start.closeblock(vec![
+                Link::new(
+                    vec![Hlvalue::Variable(y)],
+                    Some(graph.returnblock.clone()),
+                    None,
+                )
+                .into_ref(),
+            ]);
+            let func = GraphFunc::new(
+                "key_eq",
+                Constant::new(ConstValue::Dict(Default::default())),
+            );
+            let host = HostObject::new_user_function(func.clone());
+            let signature = Signature::new(vec!["x".into(), "y".into()], None, None);
+            let fd = Rc::new(RefCell::new(FunctionDesc::new(
+                bk.clone(),
+                Some(host.clone()),
+                "key_eq",
+                signature.clone(),
+                Some(Vec::new()),
+                None,
+            )));
+            fd.borrow().install_source_template(Rc::new(PyGraph {
+                graph: Rc::new(RefCell::new(graph)),
+                func,
+                signature: RefCell::new(signature),
+                defaults: RefCell::new(None),
+                access_directly: std::cell::Cell::new(false),
+            }));
+            bk.descs
+                .borrow_mut()
+                .insert(host.clone(), DescEntry::function(fd.clone()));
+
+            let table = Variable::named("table");
+            let start = Block::shared(vec![Hlvalue::Variable(table.clone())]);
+            let caller = Rc::new(RefCell::new(FunctionGraph::new("store", start.clone())));
+            let returnblock = caller.borrow().returnblock.clone();
+            let none = || Hlvalue::Constant(Constant::new(ConstValue::None));
+            start.borrow_mut().operations.push(SpaceOperation::new(
+                "setattr",
+                vec![
+                    Hlvalue::Variable(table),
+                    Hlvalue::Constant(Constant::new(ConstValue::byte_str("hash_builder.fnkeyeq"))),
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(host))),
+                ],
+                Hlvalue::Variable(Variable::named("ignored")),
+            ));
+            start.closeblock(vec![
+                Link::new(vec![none()], Some(returnblock), None).into_ref(),
+            ]);
+            let classdef = bk
+                .getuniqueclassdef_for_struct_root("m::Table")
+                .expect("Table has a class");
+            ann.build_graph_types(
+                &caller,
+                &[Some(SomeValue::Instance(SomeInstance::new(
+                    Some(classdef),
+                    false,
+                    Default::default(),
+                )))],
+                true,
+            )
+            .expect("annotate the store");
+
+            let graphs = fd.borrow().getgraphs();
+            assert_eq!(graphs.len(), usize::from(typed), "{declared}");
+            if let Some(graph) = graphs.first() {
+                let graph = graph.graph.borrow();
+                let args = graph.getargs();
+                let s = |v: &Hlvalue| ann.annotation(v).expect("annotated");
+                assert!(matches!(s(&args[0]), SomeValue::Integer(_)), "{declared}");
+                assert!(matches!(s(&args[1]), SomeValue::Bool(_)), "{declared}");
+                assert!(
+                    matches!(s(&graph.getreturnvar()), SomeValue::Bool(_)),
+                    "{declared}"
+                );
+            }
+        }
+    }
+
     /// A member of a pointer family returns a constant on its first return
     /// link and a wider value on a later one. The caller must see the wider
     /// result, or `flowin` follows one arm of the switch on it and
