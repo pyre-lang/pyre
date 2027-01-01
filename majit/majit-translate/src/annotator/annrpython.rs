@@ -3867,7 +3867,8 @@ pub(crate) fn exception_annotation(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::flowspace::model::{Block, ConstValue, FunctionGraph};
+    use super::super::super::flowspace::model::{Block, ConstValue, FunctionGraph, HostObject};
+    use super::super::description::FunctionDesc;
     use super::super::model::SomeInteger;
     use super::*;
     use indexmap::{IndexMap, IndexSet};
@@ -6368,18 +6369,61 @@ mod tests {
         );
     }
 
+    fn install_fn_ptr_store_function(
+        bk: &Rc<Bookkeeper>,
+        name: &str,
+    ) -> (HostObject, Rc<RefCell<FunctionDesc>>) {
+        use super::super::super::flowspace::model::{
+            BlockRefExt, ConstValue, Constant, GraphFunc, HostObject, Link,
+        };
+        use super::super::description::{DescEntry, FunctionDesc};
+        use crate::flowspace::argument::Signature;
+        use crate::flowspace::pygraph::PyGraph;
+
+        let [x, y] = ["x", "y"].map(Variable::named);
+        let start = Block::shared(vec![Hlvalue::Variable(x), Hlvalue::Variable(y.clone())]);
+        let graph = FunctionGraph::new(name, start.clone());
+        start.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(y)],
+                Some(graph.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        ]);
+        let func = GraphFunc::new(name, Constant::new(ConstValue::Dict(Default::default())));
+        let host = HostObject::new_user_function(func.clone());
+        let signature = Signature::new(vec!["x".into(), "y".into()], None, None);
+        let fd = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            Some(host.clone()),
+            name,
+            signature.clone(),
+            Some(Vec::new()),
+            None,
+        )));
+        fd.borrow().install_source_template(Rc::new(PyGraph {
+            graph: Rc::new(RefCell::new(graph)),
+            func,
+            signature: RefCell::new(signature),
+            defaults: RefCell::new(None),
+            access_directly: std::cell::Cell::new(false),
+        }));
+        bk.descs
+            .borrow_mut()
+            .insert(host.clone(), DescEntry::function(fd.clone()));
+        (host, fd)
+    }
+
     /// `annlowlevel.py` `LLHelperEntry`: a function stored in a field the
     /// struct declares as a `fn` pointer is annotated with the declared
     /// arguments, although no annotated graph calls it.
     #[test]
     fn fn_ptr_field_store_annotates_the_function() {
         use super::super::super::flowspace::model::{
-            BlockRefExt, ConstValue, Constant, GraphFunc, HostObject, Link, SpaceOperation,
+            BlockRefExt, ConstValue, Constant, Link, SpaceOperation,
         };
-        use super::super::description::{DescEntry, FunctionDesc};
         use super::super::model::SomeInstance;
-        use crate::flowspace::argument::Signature;
-        use crate::flowspace::pygraph::PyGraph;
         use crate::front::StructFieldRegistry;
 
         // The field, whether the declaration gives every argument a type.
@@ -6403,41 +6447,7 @@ mod tests {
             );
             bk.set_struct_fields(Rc::new(reg));
 
-            let [x, y] = ["x", "y"].map(Variable::named);
-            let start = Block::shared(vec![Hlvalue::Variable(x), Hlvalue::Variable(y.clone())]);
-            let graph = FunctionGraph::new("key_eq", start.clone());
-            start.closeblock(vec![
-                Link::new(
-                    vec![Hlvalue::Variable(y)],
-                    Some(graph.returnblock.clone()),
-                    None,
-                )
-                .into_ref(),
-            ]);
-            let func = GraphFunc::new(
-                "key_eq",
-                Constant::new(ConstValue::Dict(Default::default())),
-            );
-            let host = HostObject::new_user_function(func.clone());
-            let signature = Signature::new(vec!["x".into(), "y".into()], None, None);
-            let fd = Rc::new(RefCell::new(FunctionDesc::new(
-                bk.clone(),
-                Some(host.clone()),
-                "key_eq",
-                signature.clone(),
-                Some(Vec::new()),
-                None,
-            )));
-            fd.borrow().install_source_template(Rc::new(PyGraph {
-                graph: Rc::new(RefCell::new(graph)),
-                func,
-                signature: RefCell::new(signature),
-                defaults: RefCell::new(None),
-                access_directly: std::cell::Cell::new(false),
-            }));
-            bk.descs
-                .borrow_mut()
-                .insert(host.clone(), DescEntry::function(fd.clone()));
+            let (host, fd) = install_fn_ptr_store_function(&bk, "key_eq");
 
             let table = Variable::named("table");
             let start = Block::shared(vec![Hlvalue::Variable(table.clone())]);
@@ -6484,6 +6494,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `Bookkeeper.emulate_pbc_call` calls every function of the value, so a
+    /// store of a value with two functions makes one emulated call.
+    #[test]
+    fn fn_ptr_field_store_calls_a_family_once() {
+        use super::super::description::DescEntry;
+        use super::super::model::SomePBC;
+
+        let translator = super::super::super::translator::translator::TranslationContext::new();
+        let ann = RPythonAnnotator::new(Some(translator), None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let (_, fd1) = install_fn_ptr_store_function(&bk, "key_eq");
+        let (_, fd2) = install_fn_ptr_store_function(&bk, "key_eq2");
+        let value = SomeValue::PBC(SomePBC::new(
+            vec![
+                DescEntry::function(fd1.clone()),
+                DescEntry::function(fd2.clone()),
+            ],
+            false,
+        ));
+        bk.annotate_fn_ptr_field_store("fn(i64, bool) -> bool", &value)
+            .expect("annotate the family store");
+        assert_eq!(bk.emulated_pbc_calls.borrow().len(), 1);
+        assert_eq!(fd1.borrow().getgraphs().len(), 1);
+        assert_eq!(fd2.borrow().getgraphs().len(), 1);
     }
 
     /// A member of a pointer family returns a constant on its first return

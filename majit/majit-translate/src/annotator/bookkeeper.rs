@@ -847,6 +847,11 @@ pub(crate) enum EmulatedPbcCallKey {
     LLHelper {
         callable_id: usize,
     },
+    /// The functions one store puts into a `fn` pointer field, by identity,
+    /// in ascending order.
+    FnPtrFieldStore {
+        callable_ids: Vec<usize>,
+    },
 }
 
 /// RPython `Bookkeeper.pbc_call`'s `emulated` parameter
@@ -9962,25 +9967,30 @@ impl Bookkeeper {
             );
             self.project_struct_field_type(payload.unwrap_or(result))
         });
+        let mut callable_ids: Vec<usize> = Vec::new();
         for desc in pbc.descriptions.values() {
             let Some(pyobj) = desc.as_function().and_then(|_| desc.pyobj()) else {
                 return Err(AnnotatorError::new(format!(
                     "{desc:?} is stored in a field declared as {spelling}"
                 )));
             };
-            let key = EmulatedPbcCallKey::LLHelper {
-                callable_id: pyobj.identity_id(),
-            };
-            let s_result = self.emulate_pbc_call(key, s_callable, &args_s, &[], None)?;
-            if let Some(s_declared) = &s_declared
-                && !matches!(s_declared, SomeValue::Impossible)
-                && !s_declared.contains(&s_result)
-            {
-                return Err(AnnotatorError::new(format!(
-                    "{} returns {s_result:?}, but the field is declared as {spelling}",
-                    pyobj.qualname()
-                )));
-            }
+            callable_ids.push(pyobj.identity_id());
+        }
+        callable_ids.sort_unstable();
+        let s_result = self.emulate_pbc_call(
+            EmulatedPbcCallKey::FnPtrFieldStore { callable_ids },
+            s_callable,
+            &args_s,
+            &[],
+            None,
+        )?;
+        if let Some(s_declared) = &s_declared
+            && !matches!(s_declared, SomeValue::Impossible)
+            && !s_declared.contains(&s_result)
+        {
+            return Err(AnnotatorError::new(format!(
+                "a function returns {s_result:?}, but the field is declared as {spelling}"
+            )));
         }
         Ok(())
     }
