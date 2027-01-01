@@ -4933,7 +4933,7 @@ fn gcref_address_cast_store_keeps_gcref_pointer() {
 /// Count regular calls of an extracted `core::{option,result}::<Impl>` body.
 /// Carrier `Result<T, PyError>` unwrap/expect is rewritten by `result_exc`
 /// and does not survive as a call. Method sites with no owner fall through
-/// only for `option` (the cv9 Method-only spelling).
+/// only for `option` (the cv9 Method-only spelling). A specialized copy counts as its template.
 fn core_impl_call_count(graph: &crate::model::FunctionGraph, leaf: &str, owner_seg: &str) -> usize {
     use crate::model::{CallTarget, OpKind};
     graph
@@ -4951,7 +4951,7 @@ fn core_impl_call_count(graph: &crate::model::FunctionGraph, leaf: &str, owner_s
                     },
                 ..
             } => {
-                if name != leaf {
+                if crate::front::clause_spec::unspecialized_leaf(name) != leaf {
                     return false;
                 }
                 if let Some(path) = resolved_path {
@@ -4971,7 +4971,10 @@ fn core_impl_call_count(graph: &crate::model::FunctionGraph, leaf: &str, owner_s
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
             } => {
-                segments.last().map(String::as_str) == Some(leaf)
+                segments
+                    .last()
+                    .map(|s| crate::front::clause_spec::unspecialized_leaf(s))
+                    == Some(leaf)
                     && segments.iter().any(|s| s == owner_seg)
             }
             _ => false,
@@ -5358,36 +5361,28 @@ fn graph_has_live_assertion_branch(graph: &crate::model::FunctionGraph) -> bool 
 /// Niche `Option<&mut Random>` caller: keeps one regular call of the
 /// extracted core body. The rewrite's caller-side `null_mut` guard is
 /// gone; `remove_assertion_errors` prunes the body's None arm.
-#[test]
-fn random_rnd_keeps_regular_call_to_core_body() {
-    // `_random` lives in `pyre-module`, so its graphs are in that artefact.
-    let path = crate::runtime_names::artifacts::MODULE_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| fd.item_meta.name_path_str() == "pyre_module::module::_random::<Impl>::rnd")
-        .expect("W_Random::rnd");
-    crate::test_support::with_lowering(llbc, |context| {
-        let graph = super::lower_fun_decl(context, fd).expect("lower rnd");
-        assert_eq!(
-            core_option_impl_expect_call_count(&graph),
-            1,
-            "rnd keeps one regular call to the core expect body"
-        );
-        let leftover_divergent = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(call_leaf_is_diverging_panic);
-        assert!(
-            !leftover_divergent,
-            "rnd must not residualize the Never abort callee"
-        );
-        assert!(
-            !graph_has_live_assertion_branch(&graph),
-            "rnd must not keep a live AssertionError raise after simplify"
-        );
-    });
+pub(crate) fn check_random_rnd_keeps_regular_call_to_core_body(
+    graph: &crate::model::FunctionGraph,
+) {
+    assert_eq!(
+        core_option_impl_expect_call_count(graph),
+        1,
+        "rnd keeps one regular call to the core expect body; graph={}",
+        graph.dump()
+    );
+    let leftover_divergent = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(call_leaf_is_diverging_panic);
+    assert!(
+        !leftover_divergent,
+        "rnd must not residualize the Never abort callee"
+    );
+    assert!(
+        !graph_has_live_assertion_branch(graph),
+        "rnd must not keep a live AssertionError raise after simplify"
+    );
 }
 
 #[test]
@@ -10193,17 +10188,9 @@ fn cellfamily_set_ever_mutated_writes_the_cell_field() {
 /// one as `self.owner.set(w_none())`: the call that makes the argument ends
 /// the block that borrows the cell. Each store is `setfield` of `owner` on the
 /// socket, never of the word that `owner` holds.
-#[test]
-fn cell_set_of_a_call_result_writes_the_cell_field() {
-    let path = crate::runtime_names::artifacts::MODULE_ULLBC;
-    let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
-        return;
-    };
-    let graph = crate::test_support::lower_function(
-        llbc,
-        "pyre_module::module::_ssl::ssl_socket_methods::<Impl>::set_owner",
-    )
-    .expect("lower W_SSLSocket::set_owner");
+pub(crate) fn check_cell_set_of_a_call_result_writes_the_cell_field(
+    graph: &crate::model::FunctionGraph,
+) {
     let written: Vec<&str> = graph
         .blocks
         .iter()

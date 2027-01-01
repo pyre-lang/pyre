@@ -236,6 +236,9 @@ pub fn with_llbc_link_state_many<R>(llbcs: &[&'static Llbc], f: impl FnOnce() ->
     with_llbc_link_write(llbcs.iter().copied(), f)
 }
 
+/// Snapshot/restore shared artefacts under write. Fixtures run `f` as-is.
+/// `f` publishes the link tables it needs, so no [`LowerContext`] is built
+/// here.
 fn with_shared_link_write<'a, R>(
     llbcs: impl IntoIterator<Item = &'a Llbc>,
     f: impl FnOnce() -> R,
@@ -252,9 +255,6 @@ fn with_shared_link_write<'a, R>(
     if shared.is_empty() {
         f()
     } else {
-        for llbc in &shared {
-            ensure_link_baseline(llbc);
-        }
         with_llbc_link_write(shared, f)
     }
 }

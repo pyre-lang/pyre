@@ -26119,7 +26119,7 @@ fn threadlocalref_loop_invariant_flag(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::codewriter::type_state::ConcreteType;
     use crate::flowspace::model::Constant;
@@ -45625,13 +45625,11 @@ mod tests {
     /// (`ExtEnterLeaveMarker`). jtransform with a portal driver rewrites
     /// it to `loop_header` plus a false result, and the branch that
     /// read that result keeps only the false successor.
-    #[test]
-    fn eval_loop_jit_can_enter_jit_marker_lowers_to_loop_header_false() {
+    pub(crate) fn check_eval_loop_jit_can_enter_jit_marker_lowers_to_loop_header_false(
+        graph: &crate::model::FunctionGraph,
+    ) {
         use crate::model::ExitCase;
-        use crate::test_support::{load_ullbc, lower_function};
 
-        let llbc = load_ullbc(crate::runtime_names::artifacts::JIT_ULLBC);
-        let graph = lower_function(llbc, "eval_loop_jit").expect("lower eval_loop_jit");
         let roots = default_jitdriver_receiver_roots();
 
         let mut marker_block = None;
@@ -45703,7 +45701,7 @@ mod tests {
 
         let transformed = Transformer::new(&GraphTransformConfig::default())
             .with_portal_jd(Some(0))
-            .transform(&graph);
+            .transform(graph);
 
         assert!(
             transformed.graph.blocks.iter().any(|block| {
