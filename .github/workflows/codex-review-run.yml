@@ -181,7 +181,7 @@ jobs:
               description: 'Reviewing the diff against RPython/PyPy…',
             });
 
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         if: steps.pr.outputs.skip == 'false'
         with:
           # Full history so `git diff upstream/main` has a merge base.
