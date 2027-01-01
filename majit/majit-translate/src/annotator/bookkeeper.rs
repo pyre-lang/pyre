@@ -7625,8 +7625,9 @@ impl Bookkeeper {
                                             .binary_search(&spelled)
                                             .is_ok()
                                 });
+                            let candidate_enum_key = reg.enum_base_registry_key(candidate);
                             if in_variant_table
-                                || reg.enum_base_registry_key(candidate).is_some()
+                                || candidate_enum_key.is_some()
                                 || reg.is_enum_base(candidate)
                                 || reg.is_enum_base(&spelled)
                             {
@@ -7635,8 +7636,7 @@ impl Bookkeeper {
                                 // crate-stripped leaf. `Bookkeeper.getdesc`
                                 // keys identity on the class object, not a
                                 // name spelling.
-                                let parent_key = reg
-                                    .enum_base_registry_key(candidate)
+                                let parent_key = candidate_enum_key
                                     .or_else(|| reg.enum_base_registry_key(&spelled))
                                     .unwrap_or_else(|| spelled.clone());
                                 if let Some(inst_parent) = inst_parent
@@ -11195,6 +11195,42 @@ pub(crate) fn gcarray_wrapper_items_field(
         return None;
     }
     flexible_gcarray_wrapper_items_field(reg.intern_field_rows(root)?)
+}
+
+/// FUNC.RESULT spelling of one tuple element whose value type is
+/// `Ref(Some(root))` and whose root is a declared GcArray, not a
+/// classed GC pointer.
+///
+/// Object-item `{integer, [T; 0]}` (`FixedObjectArray`, `ItemsBlock`)
+/// becomes `*mut {root}` so `gcarray_wrapper_ptr_annotation` yields
+/// `SomeList` (`llannotation.py` `lltype_to_annotation`). A scalar
+/// flexible block's registered root is already `GcArray<ITEM>`
+/// (`registered_gc_ptr_class_root_with`); that spelling is `SomePtr`
+/// via `gcarray_identity_annotation`. A `[u8; 0]` / `[i8; 0]` tail
+/// stays `None` (the token remains `"ref"`): projecting it as a list
+/// made the residual `List(r_uint)`. A classed pointee (`PyObject`)
+/// misses `gcarray_wrapper_items_field` and stays `"ref"`.
+pub(crate) fn gcarray_wrapper_residual_ptr_token(
+    root: &str,
+    registry: Option<&crate::front::StructFieldRegistry>,
+) -> Option<String> {
+    let root = root.trim();
+    if root.starts_with("GcArray<") && gcarray_identity_annotation(root).is_some() {
+        return Some(root.to_string());
+    }
+    let peeled = crate::front::typestr::peel_pointer_prefix(root)
+        .unwrap_or(root)
+        .trim()
+        .trim_start_matches("mut ")
+        .trim();
+    let (_, items_ty) = gcarray_wrapper_items_field(peeled, registry)?;
+    if flexible_gcarray_erased_byte_tail(&items_ty) {
+        return None;
+    }
+    if root.starts_with("*mut ") || root.starts_with("*const ") {
+        return Some(root.to_string());
+    }
+    Some(format!("*mut {peeled}"))
 }
 
 /// The `SomePtr(Ptr(GcArray(ITEM)))` arm of the declared-wrapper intern in
@@ -18915,6 +18951,62 @@ pub(crate) mod tests {
         assert!(
             matches!(array.listdef.s_value(), SomeValue::Float(_)),
             "FloatArray block item must be Float, not the storage word"
+        );
+    }
+
+    #[test]
+    fn gcarray_wrapper_residual_ptr_token_keeps_the_wrapper_spelling() {
+        use crate::front::StructFieldRegistry;
+
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "pyre_object::object_array::FixedObjectArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                (
+                    "_items".to_string(),
+                    "[pyre_object::PyObjectRef; 0]".to_string(),
+                ),
+            ],
+        );
+        note_declared_gc(&mut reg, &["pyre_object::object_array::FixedObjectArray"]);
+        assert_eq!(
+            gcarray_wrapper_residual_ptr_token(
+                "pyre_object::object_array::FixedObjectArray",
+                Some(&reg),
+            )
+            .as_deref(),
+            Some("*mut pyre_object::object_array::FixedObjectArray")
+        );
+        assert_eq!(
+            gcarray_wrapper_residual_ptr_token(
+                "*mut pyre_object::object_array::FixedObjectArray",
+                Some(&reg),
+            )
+            .as_deref(),
+            Some("*mut pyre_object::object_array::FixedObjectArray")
+        );
+        assert!(
+            gcarray_wrapper_residual_ptr_token("pyobject::PyObject", Some(&reg)).is_none(),
+            "a classed pointee is not a GcArray wrapper"
+        );
+        assert_eq!(
+            gcarray_wrapper_residual_ptr_token("GcArray<i64>", None).as_deref(),
+            Some("GcArray<i64>")
+        );
+
+        let mut bytes = StructFieldRegistry::default();
+        bytes.fields.insert(
+            "fixture::ByteTail".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                ("_items".to_string(), "[u8; 0]".to_string()),
+            ],
+        );
+        note_declared_gc(&mut bytes, &["fixture::ByteTail"]);
+        assert!(
+            gcarray_wrapper_residual_ptr_token("fixture::ByteTail", Some(&bytes)).is_none(),
+            "[u8; 0] tail stays ref"
         );
     }
 

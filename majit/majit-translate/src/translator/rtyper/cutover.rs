@@ -4181,7 +4181,8 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // pointing at that canonical key — the registry's `entries` map
     // gets exactly one row per distinct callable, with `aliases`
     // carrying the indirection.
-    let mut by_canonical_path: HashMap<Vec<String>, FunctionPathKey> = HashMap::new();
+    let mut by_canonical_path: rustc_hash::FxHashMap<Vec<String>, FunctionPathKey> =
+        rustc_hash::FxHashMap::default();
     let declared = function_graphs.iter_declared();
     for (path, graph) in &declared {
         let canonical_strip = canonical_dedup_key(path, &foreign_callables);
@@ -4328,12 +4329,13 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // `leaf__inst_*` keys stay off this pass (`annlowlevel.specialize` /
     // `getfunctionptr`); aliasing them onto the template unique graph
     // would `mergeinputargs` List ∪ RustVec.
+    let display_owners = fun_decl_display_owners(fun_decl_identity_aliases);
     alias_opaque_stub_keys_onto_graphstore(function_graphs, registry, unsafe_fn_stubs);
-    register_unsafe_fn_stubs(
+    register_unsafe_fn_stubs_with_owners(
         registry,
         unsafe_fn_stubs,
         Some(function_graphs),
-        fun_decl_identity_aliases,
+        &display_owners,
     );
     // `__deref_write(ptr, value)` is the MIR front end's opaque store
     // marker.  Give the annotator the same declared-external carrier as the
@@ -4349,7 +4351,11 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // `register_external` / `@jit.dont_look_inside` analog.  Same
     // non-overwriting, between-passes seeding contract as the unsafe-fn
     // stubs above.
-    register_foreign_stdlib_externals(registry, fun_decl_identity_aliases);
+    register_foreign_stdlib_externals_with_owners(
+        registry,
+        fun_decl_identity_aliases,
+        &display_owners,
+    );
     // Zero-arg Void no-effect externals (`icf_identity_token` /
     // `icf_identity_token_of`). Same
     // between-passes seeding as the stdlib table; jtransform drops the
@@ -4380,10 +4386,11 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // Host-name tables that describe a FunDecl already recorded that
     // identity on the entry (`extfunc.py register_external`
     // `_about_ = function`). Bind identity onto that occupant.
-    alias_fun_decl_identities_onto_registered_display(
+    alias_fun_decl_identities_onto_registered_display_with_owners(
         function_graphs,
         registry,
         fun_decl_identity_aliases,
+        &display_owners,
     );
     // `getdesc` is the bookkeeper's for the whole annotation
     // (`bookkeeper.py Bookkeeper.getdesc`); installing it before Pass 2 lets
@@ -4715,7 +4722,7 @@ fn record_fun_decl_identity_for_graphstore_path(
 fn occupant_records_this_fun_decl(
     entry: &FunctionEntry,
     ident_key: &FunctionPathKey,
-    identities: &HashSet<FunctionPathKey>,
+    identities: &rustc_hash::FxHashSet<FunctionPathKey>,
 ) -> bool {
     let keys = &entry.function_desc.borrow().funcobj_keys;
     if keys.is_empty() {
@@ -4817,18 +4824,46 @@ fn unique_display_entry<'a>(
 /// Uniqueness of display spellings over every local FunDecl
 /// (`collect_fun_decl_identity_aliases`). Shared by the stub pass and
 /// the later FunDecl-alias pass (`Bookkeeper.getdesc`).
+enum DisplayOwner {
+    Unique(FunctionPathKey),
+    Ambiguous,
+}
+
+fn record_display_owner(
+    owners: &mut rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+    display: FunctionPathKey,
+    ident_key: &FunctionPathKey,
+) {
+    match owners.entry(display) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(DisplayOwner::Unique(ident_key.clone()));
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            if matches!(slot.get(), DisplayOwner::Unique(prev) if prev != ident_key) {
+                slot.insert(DisplayOwner::Ambiguous);
+            }
+        }
+    }
+}
+
+fn display_is_unique_owner(
+    owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+    display: &FunctionPathKey,
+    ident: &FunctionPathKey,
+) -> bool {
+    matches!(owners.get(display), Some(DisplayOwner::Unique(owner)) if owner == ident)
+}
+
 fn fun_decl_display_owners(
     aliases: &[FunDeclIdentityAlias],
-) -> HashMap<FunctionPathKey, HashSet<FunctionPathKey>> {
-    let mut owners: HashMap<FunctionPathKey, HashSet<FunctionPathKey>> = HashMap::new();
+) -> rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner> {
+    let mut owners: rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner> =
+        rustc_hash::FxHashMap::default();
     for (identity, _harvest, displays, result_ty) in aliases {
         let ident_key = FunctionPathKey::from(identity);
-        owners
-            .entry(ident_key.clone())
-            .or_default()
-            .insert(ident_key.clone());
+        record_display_owner(&mut owners, ident_key.clone(), &ident_key);
         for display in claimed_display_keys(identity, displays, result_ty.as_ref()) {
-            owners.entry(display).or_default().insert(ident_key.clone());
+            record_display_owner(&mut owners, display, &ident_key);
         }
     }
     owners
@@ -4851,7 +4886,19 @@ fn alias_fun_decl_identities_onto_registered_display(
     aliases: &[FunDeclIdentityAlias],
 ) {
     let owners = fun_decl_display_owners(aliases);
-    let mut identities: HashSet<FunctionPathKey> = HashSet::new();
+    alias_fun_decl_identities_onto_registered_display_with_owners(
+        store, registry, aliases, &owners,
+    );
+}
+
+fn alias_fun_decl_identities_onto_registered_display_with_owners(
+    store: &crate::codewriter::call::GraphStore,
+    registry: &CallRegistry,
+    aliases: &[FunDeclIdentityAlias],
+    owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+) {
+    let mut identities: rustc_hash::FxHashSet<FunctionPathKey> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(aliases.len(), Default::default());
     for (identity, _harvest, _displays, _result_ty) in aliases {
         identities.insert(FunctionPathKey::from(identity));
     }
@@ -4864,9 +4911,7 @@ fn alias_fun_decl_identities_onto_registered_display(
             claimed_display_keys(identity, displays, result_ty.as_ref())
                 .into_iter()
                 .filter(|display| {
-                    owners
-                        .get(display)
-                        .is_some_and(|set| set.len() == 1 && set.contains(&ident_key))
+                    display_is_unique_owner(owners, display, &ident_key)
                         && registration_decline(display.segments()).is_none()
                         && !store_graph_disagrees(store, identity, std::slice::from_ref(display))
                         && registered_occupant_is_identity(store, registry, identity, display)
@@ -5769,8 +5814,9 @@ fn residual_return_annotation(
     }
     // A function-return tuple is `model.py SomeTuple` (`rtuple.py`).
     // Each item is the residual token `dont_look_inside_return_token`
-    // stamps for that element (`Tuple<ref,ref>`). This helper has no
-    // bookkeeper, so a `ref` item is the classdef-less `SomeInstance`.
+    // stamps for that element. A `"ref"` item is the classdef-less
+    // `SomeInstance`. A GcArray-wrapper pointer item uses this
+    // bookkeeper (`gcarray_wrapper_ptr_annotation`).
     if let Some(inner) = token
         .and_then(|t| t.strip_prefix("Tuple<"))
         .and_then(|s| s.strip_suffix(">"))
@@ -5798,6 +5844,39 @@ fn residual_return_annotation(
             crate::annotator::bookkeeper::getbookkeeper().as_deref(),
         )
         .or_else(|| crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in("fn", None));
+    }
+    // Tuple element stamped by `gcarray_wrapper_residual_ptr_token`.
+    // `gcarray_wrapper_ptr_annotation` is the field-row wrapper
+    // (`SomeList` or scalar `SomePtr`, `llannotation.py`
+    // `lltype_to_annotation`). `project_struct_field_type` also covers a
+    // `GcArray<ITEM>` array id (`gcarray_identity_annotation`). Only
+    // List and Ptr are that projection. Anything else, including the
+    // no-bookkeeper admission shell, is the classdef-less instance
+    // `"ref"` already returns: a `None` shell makes `install_source_graph`
+    // look inside the residual.
+    if let Some(spelling) = token.and_then(|t| {
+        let t = t.trim();
+        (t.starts_with("*mut ") || t.starts_with("*const ") || t.starts_with("GcArray<"))
+            .then_some(t)
+    }) {
+        if let Some(bk) = bookkeeper {
+            let projected = bk
+                .gcarray_wrapper_ptr_annotation(spelling)
+                .unwrap_or_else(|| bk.project_struct_field_type(spelling));
+            if matches!(
+                projected,
+                crate::annotator::model::SomeValue::List(_)
+                    | crate::annotator::model::SomeValue::Ptr(_)
+            ) {
+                return Some(projected);
+            }
+        }
+        return Some(
+            crate::codewriter::annotation_state::valuetype_to_someshell(
+                &crate::model::ValueType::Ref(None),
+            )
+            .expect("Ref(None) shells to a definite SomeInstance"),
+        );
     }
     // `return_token_to_lltype(None)` is Void for a function-pointer RESULT;
     // a missing FUNC.RESULT token here is unknown, not unit.
@@ -6226,7 +6305,10 @@ fn raw_ptr_token_annotation(
                 any_raw = true;
                 raw
             } else {
-                residual_return_shell(Some(item))?
+                // Same shell as the whole token. The bookkeeper projects a
+                // GcArray wrapper element (`llannotation.py`
+                // `lltype_to_annotation`).
+                residual_return_annotation(Some(item), Some(registry.bookkeeper()))?
             };
             items.push(resolved);
         }
@@ -6497,13 +6579,20 @@ pub(crate) fn register_unsafe_fn_stubs(
     function_graphs: Option<&crate::codewriter::call::GraphStore>,
     fun_decl_identity_aliases: &[FunDeclIdentityAlias],
 ) {
+    let display_owners = fun_decl_display_owners(fun_decl_identity_aliases);
+    register_unsafe_fn_stubs_with_owners(registry, specs, function_graphs, &display_owners);
+}
+
+fn register_unsafe_fn_stubs_with_owners(
+    registry: &CallRegistry,
+    specs: &[ResidualStubSpec],
+    function_graphs: Option<&crate::codewriter::call::GraphStore>,
+    display_owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+) {
     use crate::decline::gate::CALL_REGISTRY as REGISTRY_GATE;
     let foreign_callables = registry_foreign_callables(registry);
-    let display_owners = fun_decl_display_owners(fun_decl_identity_aliases);
     let stub_display_unique = |display: &FunctionPathKey, ident: &FunctionPathKey| {
-        display_owners
-            .get(display)
-            .is_some_and(|set| set.len() == 1 && set.contains(ident))
+        display_is_unique_owner(display_owners, display, ident)
     };
     for (
         segments,
@@ -8083,15 +8172,21 @@ pub(crate) fn register_foreign_stdlib_externals(
     fun_decl_identity_aliases: &[FunDeclIdentityAlias],
 ) {
     let owners = fun_decl_display_owners(fun_decl_identity_aliases);
+    register_foreign_stdlib_externals_with_owners(registry, fun_decl_identity_aliases, &owners);
+}
+
+fn register_foreign_stdlib_externals_with_owners(
+    registry: &CallRegistry,
+    fun_decl_identity_aliases: &[FunDeclIdentityAlias],
+    owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+) {
     for (identity, _harvest, displays, result_ty) in fun_decl_identity_aliases {
         if registration_decline(&identity.segments).is_some() {
             continue;
         }
         let ident_key = FunctionPathKey::from(identity);
         for display in claimed_display_keys(identity, displays, result_ty.as_ref()) {
-            let unique = owners
-                .get(&display)
-                .is_some_and(|set| set.len() == 1 && set.contains(&ident_key));
+            let unique = display_is_unique_owner(owners, &display, &ident_key);
             // Charon `<Impl>` is shared across integer widths, so
             // i32/i64/isize all claim `core::num::<Impl>::int::saturating_*`.
             // Uniqueness fails; the knowntype stub still stands in for
@@ -29252,6 +29347,131 @@ mod tests {
             );
             union(item, &s_input).expect("tuple item must union with a PyObject Input");
         }
+    }
+
+    #[test]
+    fn gcarray_wrapper_pair_residual_is_list_tuple() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::{SomeValue, union};
+        use crate::front::StructFieldRegistry;
+
+        // Today's object-pointer pair stays the classdef-less shell.
+        let object_pair = "Tuple<ref,ref>";
+        let object_shell = residual_return_annotation(Some(object_pair), None)
+            .expect("Tuple<ref,ref> still admits");
+        let SomeValue::Tuple(object_tuple) = &object_shell else {
+            panic!("expected SomeTuple, got {object_shell:?}");
+        };
+        assert!(
+            object_tuple.items.iter().all(|item| {
+                matches!(item, SomeValue::Instance(inst) if inst.classdef.is_none())
+            })
+        );
+
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "pyre_object::object_array::FixedObjectArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                (
+                    "_items".to_string(),
+                    "[pyre_object::PyObjectRef; 0]".to_string(),
+                ),
+            ],
+        );
+        reg.note_declared_gc_name("pyre_object::object_array::FixedObjectArray");
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(reg));
+
+        let token = concat!(
+            "Tuple<*mut pyre_object::object_array::FixedObjectArray,",
+            "*mut pyre_object::object_array::FixedObjectArray>"
+        );
+        // Admission (`collect_fn_stubs_from_llbc_if`) has no bookkeeper.
+        // The placeholder is the classdef-less `"ref"` shell, not `None`.
+        let admitted = residual_return_shell(Some(token)).expect("wrapper-pair token must admit");
+        let SomeValue::Tuple(admitted_tuple) = &admitted else {
+            panic!("admission shell is SomeTuple, got {admitted:?}");
+        };
+        assert!(
+            admitted_tuple.items.iter().all(|item| {
+                matches!(item, SomeValue::Instance(inst) if inst.classdef.is_none())
+            })
+        );
+        let shell = residual_return_annotation(Some(token), Some(&bk))
+            .expect("wrapper pair decodes with the bookkeeper");
+        let SomeValue::Tuple(tuple) = &shell else {
+            panic!("expected SomeTuple, got {shell:?}");
+        };
+        assert_eq!(tuple.items.len(), 2);
+        let intern = bk
+            .gcarray_wrapper_ptr_annotation("*mut pyre_object::object_array::FixedObjectArray")
+            .expect("FixedObjectArray projects");
+        for item in &tuple.items {
+            let SomeValue::List(list) = item else {
+                panic!("wrapper item must be SomeList, got {item:?}");
+            };
+            let SomeValue::List(intern_list) = &intern else {
+                panic!("intern must be SomeList");
+            };
+            assert!(
+                list.listdef.same_as(&intern_list.listdef),
+                "residual item shares the intern ListDef"
+            );
+        }
+        let merged = union(&shell, &shell).expect("list tuple unions with itself");
+        assert!(matches!(merged, SomeValue::Tuple(_)), "got {merged:?}");
+        // The bug: classdef-less Tuple<ref,ref> does not union with the list tuple.
+        assert!(union(&object_shell, &shell).is_err());
+    }
+
+    #[test]
+    fn mixed_raw_and_gcarray_wrapper_tuple_decodes_the_list_item() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::SomeValue;
+        use crate::front::StructFieldRegistry;
+
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "pyre_object::object_array::FixedObjectArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                (
+                    "_items".to_string(),
+                    "[pyre_object::PyObjectRef; 0]".to_string(),
+                ),
+            ],
+        );
+        reg.note_declared_gc_name("pyre_object::object_array::FixedObjectArray");
+        let registry = CallRegistry::new(Rc::new(Bookkeeper::new()));
+        registry.set_struct_fields(Rc::new(reg));
+
+        let token = concat!(
+            "Tuple<raw:CCHARP,",
+            "*mut pyre_object::object_array::FixedObjectArray>"
+        );
+        let shell = raw_ptr_token_annotation(&registry, Some(token))
+            .expect("a mixed raw tuple keeps the wrapper item");
+        let SomeValue::Tuple(tuple) = shell else {
+            panic!("expected SomeTuple, got {shell:?}");
+        };
+        assert_eq!(tuple.items.len(), 2);
+        assert!(
+            matches!(tuple.items[0], SomeValue::Ptr(_)),
+            "raw:CCHARP stays SomePtr, got {:?}",
+            tuple.items[0]
+        );
+        let SomeValue::List(list) = &tuple.items[1] else {
+            panic!("wrapper item must be SomeList, got {:?}", tuple.items[1]);
+        };
+        let intern = registry
+            .bookkeeper()
+            .gcarray_wrapper_ptr_annotation("*mut pyre_object::object_array::FixedObjectArray")
+            .expect("FixedObjectArray projects");
+        let SomeValue::List(intern_list) = intern else {
+            panic!("intern must be SomeList");
+        };
+        assert!(list.listdef.same_as(&intern_list.listdef));
     }
 
     #[test]

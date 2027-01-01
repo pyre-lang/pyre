@@ -527,7 +527,10 @@ impl ArrayCachedItem {
                 let Some(PtrInfo::Array(a2)) = opt2 else {
                     return false;
                 };
-                a1.lenbound.known_ne(&a2.lenbound)
+                match (&a1.lenbound, &a2.lenbound) {
+                    (Some(lb1), Some(lb2)) => lb1.borrow().known_ne(&lb2.borrow()),
+                    _ => false,
+                }
             })
         })
     }
@@ -3021,16 +3024,10 @@ impl OptHeapState {
             if pure && const_index >= 0 {
                 // `optimize_GETARRAYITEM_GC_PURE_I` tightens the length
                 // before the constant-index cache lookup.
-                ctx.with_ensured_ptr_info_arg0(op, |mut arrayinfo| {
-                    if let Some(mut bound) = arrayinfo.getlenbound(None) {
-                        let _ = bound.make_gt_const(const_index);
-                        if let Some(mut handle) = arrayinfo.as_mut()
-                            && let crate::optimizeopt::info::PtrInfo::Array(a) = &mut *handle
-                        {
-                            a.lenbound = bound;
-                        }
-                    }
-                });
+                let mut arrayinfo = ctx.ensure_ptr_info_arg0(op);
+                if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena) {
+                    let _ = bound.borrow_mut().make_gt_const(const_index);
+                }
             }
             // heap.py getfield_from_cache — 3-way aliasing check.
             // PyPy's shared AbstractCachedEntry method on ArrayCachedItem
@@ -3189,16 +3186,10 @@ impl OptHeapState {
             if pure {
                 // `optimize_GETARRAYITEM_GC_PURE_I` has no postprocess.
                 if const_index >= 0 {
-                    ctx.with_ensured_ptr_info_arg0(op, |mut arrayinfo| {
-                        if let Some(mut bound) = arrayinfo.getlenbound(None) {
-                            let _ = bound.make_gt_const(const_index);
-                            if let Some(mut handle) = arrayinfo.as_mut()
-                                && let crate::optimizeopt::info::PtrInfo::Array(a) = &mut *handle
-                            {
-                                a.lenbound = bound;
-                            }
-                        }
-                    });
+                    let mut arrayinfo = ctx.ensure_ptr_info_arg0(op);
+                    if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena) {
+                        let _ = bound.borrow_mut().make_gt_const(const_index);
+                    }
                 }
                 make_nonnull_box(ctx, op.arg_ref(0));
                 return OptimizationResult::PassOn;
@@ -3220,16 +3211,10 @@ impl OptHeapState {
             //      `const_infos[gcref]` and regular arg0 through
             //      `ensure_ptr_info_arg0(op).as_mut().setitem(...)`.
             if const_index >= 0 {
-                ctx.with_ensured_ptr_info_arg0(op, |mut arrayinfo| {
-                    if let Some(mut bound) = arrayinfo.getlenbound(None) {
-                        let _ = bound.make_gt_const(const_index);
-                        if let Some(mut handle) = arrayinfo.as_mut()
-                            && let crate::optimizeopt::info::PtrInfo::Array(a) = &mut *handle
-                        {
-                            a.lenbound = bound;
-                        }
-                    }
-                });
+                let mut arrayinfo = ctx.ensure_ptr_info_arg0(op);
+                if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena) {
+                    let _ = bound.borrow_mut().make_gt_const(const_index);
+                }
             }
             // heap.py:703 `make_nonnull(op.getarg(0))` runs in the
             // fallthrough default of `optimize_GETARRAYITEM_GC_I`. PyPy's
@@ -4299,13 +4284,7 @@ impl OptHeapState {
                 .with_ptr_info(|opt| opt.is_some_and(|info| info.is_abstract_virtual_ptr_info()));
             let needs_install = resolved.const_value().is_none() && !resolved_has_info;
             if needs_install {
-                ctx.set_ptr_info(
-                    &resolved,
-                    PtrInfo::array(
-                        descr.clone(),
-                        crate::optimizeopt::intutils::IntBound::nonnegative(),
-                    ),
-                );
+                ctx.set_ptr_info(&resolved, PtrInfo::array(descr.clone(), None));
             }
             // heap.py deserialize_optheap:
             //     cf = self.arrayitem_cache(descr, index)
@@ -9641,7 +9620,10 @@ mod tests {
             &op1_box,
             PtrInfo::Array(ArrayPtrInfo {
                 descr: arr_descr.clone(),
-                lenbound: IntBound::from_constant(2),
+                lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &ctx.arena,
+                    IntBound::from_constant(2),
+                )),
                 items: vec![
                     FieldEntry::Value(item_10.clone()),
                     FieldEntry::Value(item_20),
@@ -9653,7 +9635,10 @@ mod tests {
             &op2_box,
             PtrInfo::Array(ArrayPtrInfo {
                 descr: arr_descr,
-                lenbound: IntBound::from_constant(2),
+                lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &ctx.arena,
+                    IntBound::from_constant(2),
+                )),
                 items: vec![FieldEntry::Value(item_10), FieldEntry::Value(item_30)],
                 last_guard_pos: -1,
             }),

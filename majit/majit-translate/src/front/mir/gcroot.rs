@@ -2548,10 +2548,13 @@ impl RootBracketPlan {
 /// root-bracket op in the jitcode, which is the shape that shipped before
 /// [`RootBracketPlan`] existed.
 pub(in crate::front::mir) fn root_bracket_erase_enabled() -> bool {
-    !matches!(
-        std::env::var("MAJIT_ROOT_BRACKET_ERASE").as_deref(),
-        Ok("0") | Ok("false")
-    )
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("MAJIT_ROOT_BRACKET_ERASE").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
 }
 
 /// `graphanalyze.py BoolGraphAnalyzer` over the shadow stack.  The top result
@@ -7634,8 +7637,7 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
     }
     // (1) Candidate guards: the destination of a bracket opener.
     let mut candidates = bit_set::BitSet::new();
-    let mut opener_block: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::new();
+    let mut opener_block: rustc_hash::FxHashMap<usize, usize> = rustc_hash::FxHashMap::default();
     let forward_blocks = forward_reachable_mask(llbc, body);
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
@@ -7682,6 +7684,9 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             continue;
         }
         for stmt in &bb.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(place, Rvalue::Ref { place: src, .. })) = stmt.stmt_kind_ref()
             else {
                 continue;
@@ -7710,6 +7715,9 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             continue;
         }
         for stmt in &bb.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
                 && let PlaceKind::Local(dest) = place.kind
             {
@@ -7719,7 +7727,7 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
     }
     // The innermost candidate bracket open at a block: the one whose region
     // holds the block and whose opener every other such region holds.
-    let regions: std::collections::HashMap<usize, bit_set::BitSet> = candidates
+    let regions: rustc_hash::FxHashMap<usize, bit_set::BitSet> = candidates
         .iter()
         .map(|scope| {
             (

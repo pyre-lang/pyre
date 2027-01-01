@@ -782,6 +782,49 @@ pub(crate) fn substituted_unstructured(
     Some(u)
 }
 
+/// Terminator-only counterpart to [`substituted_unstructured`]: substitutes
+/// local [`TyRef`]s and forward-reachable `Call` terminators without parsing
+/// or rewriting basic-block statements.
+pub(crate) fn substituted_locals_and_terms(
+    fd: &FunDecl,
+    llbc: &Llbc,
+    trait_refs: &[Value],
+    types: &[Value],
+    const_generics: &[Value],
+) -> Option<(
+    majit_charon_reader::ullbc::UnstructuredLocalsAndTerms,
+    Vec<bool>,
+)> {
+    let mut u = fd.unstructured_locals_and_terms()?;
+    for local in &mut u.locals.locals {
+        local.ty = subst_tyref_with_clauses(&local.ty, llbc, trait_refs, types, const_generics);
+    }
+    let forward_blocks = if u.body.is_empty() {
+        Vec::new()
+    } else {
+        crate::front::mir::forward_reachable_mask_terms(llbc, &u.body)
+    };
+    for (bb_idx, block) in u.body.iter_mut().enumerate() {
+        if !forward_blocks.get(bb_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if majit_charon_reader::ullbc::raw_variant_name(block.terminator.kind.get()) != Some("Call")
+        {
+            continue;
+        }
+        if let Some(kind) = subst_kind_value(
+            block.terminator.kind.get(),
+            llbc,
+            trait_refs,
+            types,
+            const_generics,
+        ) {
+            block.set_terminator_kind(kind);
+        }
+    }
+    Some((u, forward_blocks))
+}
+
 /// Type variables first. `subst_vars` replaces a wrapper with a plain copy
 /// of its body; doing that after the clause pass would restore the shared
 /// dedup body and put the `Clause` back.

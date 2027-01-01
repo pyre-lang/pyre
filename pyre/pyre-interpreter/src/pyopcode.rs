@@ -2209,11 +2209,12 @@ pub fn label_arg_to_usize(
     delta.get(op_arg).as_usize()
 }
 
-/// Decode a forward jump target as one residual scalar call. The
+/// pyopcode.py dispatch_bytecode and POP_JUMP_IF_FALSE consume a green
+/// target. The cache span depends only on the immutable instruction stream. The
 /// `CodeUnits::deref` slice stays inside the helper body and never
 /// crosses the two-phase residual ABI.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn jump_target_forward_decoded(
     code: &CodeObject,
     next_instr: usize,
@@ -2248,9 +2249,10 @@ pub fn jump_target_backward_decoded(
     jump_target_backward(&code.instructions, next_instr, delta.get(op_arg).as_usize())
 }
 
-/// Decode `BINARY_OP`'s enum oparg behind a first-party residual helper.
+/// pyopcode.py dispatch_bytecode decodes the operand from green co_code.
+/// Keep the enum conversion pure, like load_fast_var_num_to_index.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn binary_op_arg(
     op: crate::bytecode::Arg<crate::bytecode::oparg::BinaryOperator>,
     op_arg: OpArg,
@@ -2258,9 +2260,9 @@ pub fn binary_op_arg(
     op.get(op_arg)
 }
 
-/// Decode `COMPARE_OP`'s enum oparg behind a first-party residual helper.
+/// pyopcode.py COMPARE_OP branches on the same green operand.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn comparison_op_arg(
     opname: crate::bytecode::Arg<crate::bytecode::oparg::ComparisonOperator>,
     op_arg: OpArg,

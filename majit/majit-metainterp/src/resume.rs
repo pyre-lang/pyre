@@ -5497,6 +5497,7 @@ mod tests {
         let (bh, virtualizable_ptr) = blackhole_from_resumedata(
             &mut builder,
             std::slice::from_ref(&runtime),
+            Default::default(),
             &[],
             &all_liveness,
             None,
@@ -5593,6 +5594,7 @@ mod tests {
         let (bh, virtualizable_ptr) = blackhole_from_resumedata(
             &mut builder,
             &jitcodes,
+            crate::blackhole::StateFieldLayout::new(1, 0, 0, 0),
             &[],
             &all_liveness,
             None,
@@ -5609,6 +5611,9 @@ mod tests {
         assert_eq!(virtualizable_ptr, 0);
         assert!(std::sync::Arc::ptr_eq(&bh.jitcode, &helper_jc));
         assert_eq!(bh.position, add_pc);
+        assert_eq!(bh.state_field_layout.num_scalars, 0);
+        let parent = bh.nextblackholeinterp.as_ref().unwrap();
+        assert_eq!(parent.state_field_layout.num_scalars, 1);
         assert_eq!(bh.registers_i[0], 40);
         assert_eq!(bh.registers_i[1], 2);
 
@@ -5716,6 +5721,7 @@ mod tests {
             let (bh, _) = blackhole_from_resumedata(
                 &mut builder,
                 std::slice::from_ref(&body),
+                Default::default(),
                 &[],
                 &all_liveness,
                 None,
@@ -5829,6 +5835,7 @@ mod tests {
             blackhole_from_resumedata(
                 &mut builder,
                 std::slice::from_ref(&runtime),
+                Default::default(),
                 &[],
                 &all_liveness,
                 None,
@@ -5898,6 +5905,7 @@ mod tests {
         let (bh, virtualizable_ptr) = blackhole_from_resumedata(
             &mut builder,
             std::slice::from_ref(&runtime),
+            Default::default(),
             &[],
             &all_liveness,
             None,
@@ -6249,25 +6257,18 @@ pub struct ResumeDataDirectReader<'a> {
     pub consts: &'a [majit_ir::Const],
 
     // ResumeDataDirectReader fields (resume.py)
-    /// resume.py `ResumeDataDirectReader.deadframe` — the jitframe GCREF
-    /// `cpu.get_int_value(self.deadframe, num)` / `get_ref_value` load.
-    /// Zero means the test-only dense-slice arm (`FailArgSource::Slice`).
-    /// A `FailArgSource::JitFrame` arm also holds `deadframe_owner`; TAGBOX
-    /// loads reread that slot (`live_deadframe`).
-    pub deadframe: i64,
-    /// `FailArgSource::from_held_root`: the `DeadFrame` owner slot
-    /// `compile.py` `ResumeGuardDescr.handle_fail` keeps for
-    /// `resume.py` `blackhole_from_resumedata`. None on Slice / Libc.
+    /// `resume.py ResumeDataDirectReader.deadframe` is traced. Read the
+    /// owning slot on each access so a collection can move the frame.
     deadframe_owner: Option<&'a ShadowRoot>,
+    /// Only a non-moving LibcJitFrame has a stable address to keep here.
+    /// Zero with no owner selects the dense slice.
+    libc_deadframe: i64,
     /// `llmodel.py _decode_pos`: `descr.rd_locs` already fetched off the
     /// failing guard. Empty on the Slice arm (identity index).
     deadframe_rd_locs: &'a [u16],
     /// Dense fail-arg list used only when `deadframe` is 0.
     deadframe_slice: &'a [i64],
-    /// GC jitframe. When `deadframe_owner` is set, that owner slot is
-    /// the only root for the jitframe; bind does not push a copy.
-    deadframe_on_heap: bool,
-    deadframe_roots: Option<majit_gc::shadow_stack::ResumeRefRootsDepthGuard>,
+    numbering_root: Option<majit_gc::shadow_stack::ResumeRefRootsDepthGuard>,
     // resume.py:1358 resume_after_guard_not_forced
     //   0: not a GUARD_NOT_FORCED
     //   1: in handle_async_forcing
@@ -6311,12 +6312,8 @@ pub struct ResumeDataDirectReader<'a> {
     decode_calls: Vec<ResumeDecodeCall>,
 }
 
-/// Holds `&mut ResumeDataDirectReader` while `Reader.code` (and, on the
-/// Slice/Libc path, `self.deadframe`) are resume GCREF roots. `resume.py`
-/// `ResumeDataDirectReader.__init__` traces those fields; the borrow
-/// keeps the reader from moving while the collector can rewrite them
-/// in place. A `FailArgSource::JitFrame` jitframe is the `DeadFrame`
-/// owner slot, not a resume-ref copy.
+/// Keep the reader in place while the collector can rewrite `Reader.code`.
+/// The GC jitframe already has its own slot in the owning `DeadFrame`.
 #[must_use]
 pub struct DeadframeRootGuard<'r, 'a> {
     reader: &'r mut ResumeDataDirectReader<'a>,
@@ -6324,7 +6321,7 @@ pub struct DeadframeRootGuard<'r, 'a> {
 
 impl Drop for DeadframeRootGuard<'_, '_> {
     fn drop(&mut self) {
-        self.reader.deadframe_roots.take();
+        self.reader.numbering_root.take();
     }
 }
 
@@ -7489,19 +7486,12 @@ impl<'a> ResumeDataDirectReader<'a> {
         // FailArgSource once here so each slot does not match Slice /
         // JitFrame / LibcJitFrame. The JitFrame arm keeps the owner
         // `ShadowRoot` so every later load rereads `root.get()`.
-        let (
-            deadframe_gcref,
-            deadframe_rd_locs,
-            deadframe_slice,
-            deadframe_on_heap,
-            deadframe_owner,
-        ) = match deadframe {
-            FailArgSource::Slice(s) => (0, &[][..], s, false, None),
-            FailArgSource::JitFrame { root, rd_locs, .. } => {
-                (root.get().0 as i64, rd_locs, &[][..], true, Some(root))
-            }
+        let (deadframe_owner, libc_deadframe, deadframe_rd_locs, deadframe_slice) = match deadframe
+        {
+            FailArgSource::Slice(s) => (None, 0, &[][..], s),
+            FailArgSource::JitFrame { root, rd_locs, .. } => (Some(root), 0, rd_locs, &[][..]),
             FailArgSource::LibcJitFrame { ptr, rd_locs, .. } => {
-                (ptr as i64, rd_locs, &[][..], false, None)
+                (None, ptr as i64, rd_locs, &[][..])
             }
         };
 
@@ -7510,12 +7500,11 @@ impl<'a> ResumeDataDirectReader<'a> {
             items_resume_section,
             count,
             consts: rd_consts,
-            deadframe: deadframe_gcref,
+            libc_deadframe,
             deadframe_owner,
             deadframe_rd_locs,
             deadframe_slice,
-            deadframe_on_heap,
-            deadframe_roots: None,
+            numbering_root: None,
             resume_after_guard_not_forced,
             rd_virtuals: None,
             virtuals_cache,
@@ -7539,27 +7528,16 @@ impl<'a> ResumeDataDirectReader<'a> {
     /// again. Off-heap and Slice arms skip the deadframe push; a MiniMark
     /// numbering is still pushed. Host blocks are not GCREFs.
     #[must_use]
+    #[inline(always)]
     pub fn bind_deadframe_root(&mut self) -> DeadframeRootGuard<'_, 'a> {
-        if self.deadframe_roots.is_none() {
-            let root_deadframe =
-                self.deadframe_owner.is_none() && self.deadframe_on_heap && self.deadframe != 0;
-            let root_numbering = self.resumecodereader.has_gc_code();
-            if root_deadframe || root_numbering {
-                // SAFETY: the reader is a stack value; the guard drops before
-                // this thread's TLS destructors (`ResumeRefRootsDepthGuard::enter`).
-                let g = unsafe { majit_gc::shadow_stack::ResumeRefRootsDepthGuard::enter() };
-                if root_deadframe {
-                    unsafe {
-                        g.push_roots(std::slice::from_mut(&mut self.deadframe));
-                    }
-                }
-                if let Some(code) = self.resumecodereader.gc_code_mut() {
-                    unsafe {
-                        g.push_root(code);
-                    }
-                }
-                self.deadframe_roots = Some(g);
-            }
+        if self.numbering_root.is_none()
+            && let Some(code) = self.resumecodereader.gc_code_mut()
+        {
+            // SAFETY: the guard borrows the stack reader until the slot is
+            // unregistered, before this thread's TLS destructors run.
+            let g = unsafe { majit_gc::shadow_stack::ResumeRefRootsDepthGuard::enter() };
+            unsafe { g.push_root(code) };
+            self.numbering_root = Some(g);
         }
         DeadframeRootGuard { reader: self }
     }
@@ -7570,7 +7548,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     fn live_deadframe(&self) -> i64 {
         self.deadframe_owner
             .map(|root| root.get().0 as i64)
-            .unwrap_or(self.deadframe)
+            .unwrap_or(self.libc_deadframe)
     }
 
     /// `llmodel.py get_int_value` / `get_ref_value`: `_decode_pos` then
@@ -9020,7 +8998,7 @@ impl Drop for ResumeDataDirectReader<'_> {
         if let Some(depth) = self.virtualizable_root_base_depth {
             majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
         }
-        self.deadframe_roots.take();
+        self.numbering_root.take();
     }
 }
 
@@ -9580,6 +9558,33 @@ mod deadframe_owner_tests {
         n
     }
 
+    #[test]
+    fn off_heap_deadframe_reads_mapped_slots_without_registering_a_gc_root() {
+        let _test_gil = crate::test_gil();
+        let frame = alloc_off_gc_jitframe(JitFrame::alloc_size(4));
+        assert!(!frame.is_null());
+        // SAFETY: the allocation has four slots and outlives the reader.
+        unsafe {
+            JitFrame::init(frame, std::ptr::null(), 4);
+            majit_backend::llmodel::set_int_value(frame, 2, 123);
+        }
+        let depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        {
+            let source = FailArgSource::LibcJitFrame {
+                ptr: frame,
+                rd_locs: &[2],
+                n: 1,
+            };
+            let mut reader =
+                ResumeDataDirectReader::new(&[0, 2], &[], &[], None, source, None, &NoAlloc);
+            let mut bound = reader.bind_deadframe_root();
+            assert_eq!(majit_gc::shadow_stack::resume_ref_roots_depth(), depth);
+            assert_eq!(bound.decode_int(tag(0, TAGBOX).unwrap()), 123);
+        }
+        // SAFETY: the reader and its borrow have expired.
+        unsafe { free_off_gc_jitframe(frame) };
+    }
+
     /// `FailArgSource::from_held_root` reuses the `DeadFrame` word-stack slot.
     /// `bind_deadframe_root` must not register a second jitframe GCREF;
     /// TAGBOX `decode_int` / `cpu_get_value` reread `ShadowRoot::get`
@@ -10081,6 +10086,7 @@ fn setposition_from_jitcodes<'a>(
 pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
     builder: &mut P,
     jitcodes: &[std::sync::Arc<crate::jitcode::JitCode>],
+    layout: crate::blackhole::StateFieldLayout,
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
     callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
@@ -10097,6 +10103,7 @@ pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
     blackhole_from_resumedata_with(
         builder,
         |jitcode_pos, pc| setposition_from_jitcodes(jitcodes, jitcode_pos, pc),
+        layout,
         rd_consts,
         all_liveness,
         callinfocollection,
@@ -10119,6 +10126,7 @@ pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
 pub fn blackhole_from_resumedata_with<'a, 'jc, P, F>(
     builder: &mut P,
     resolve_jitcode: F,
+    layout: crate::blackhole::StateFieldLayout,
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
     callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
@@ -10208,6 +10216,7 @@ where
         &mut *resumereader,
         builder,
         &resolve_jitcode,
+        layout,
         vinfo,
         numb_root,
     )
@@ -10218,6 +10227,7 @@ fn rebuild_bh_frames<'a, 'jc, P, F>(
     reader: &mut ResumeDataDirectReader<'a>,
     builder: &mut P,
     resolve_jitcode: &F,
+    layout: crate::blackhole::StateFieldLayout,
     vinfo: Option<&dyn VirtualizableInfo>,
     numb_root: &'a majit_ir::NumberingRef,
 ) -> (Box<BlackholeInterpreter>, i64)
@@ -10229,15 +10239,12 @@ where
     let mut curbh: Option<Box<BlackholeInterpreter>> = None;
 
     while !reader.done_reading() {
-        let mut nextbh = if curbh.is_none() {
-            builder.with_builder(|builder| {
-                let mut nextbh = builder.acquire_interp();
-                nextbh.state_field_layout = builder.state_field_layout.clone();
-                nextbh
-            })
-        } else {
-            builder.acquire_interp()
-        };
+        // `resume.py blackhole_from_resumedata` acquires the outermost
+        // frame first. Only that frame runs the portal's state-field ops.
+        let mut nextbh = builder.acquire_interp();
+        if curbh.is_none() {
+            nextbh.state_field_layout = layout.clone();
+        }
         nextbh.nextblackholeinterp = curbh;
 
         let (jitcode_pos, pc) = reader.read_jitcode_pos_pc();

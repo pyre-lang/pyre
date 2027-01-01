@@ -2130,7 +2130,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
 ///
 /// `load_method_fast_path` proved the property once, at record time; this is
 /// what re-proves it on every execution.  One variant per layout whose
-/// non-allocating dictionary peek that predicate covers.
+/// non-allocating dictionary peek that predicate covers, plus
+/// [`ShadowGuard::NoInstanceDict`] where the class pin already proves it.
+#[derive(Clone, Copy)]
 enum ShadowGuard {
     /// A receiver whose map holds its dictionary: pin the map, so adding
     /// `obj.<name>` grows the map chain and side-exits.
@@ -2140,6 +2142,9 @@ enum ShadowGuard {
     /// because each `ExcKind` has its own descr group; the `_getusercls`
     /// bit is read from the concrete typeptr at the emit.
     ExceptionDictIsNull(pyre_object::interp_exceptions::ExcKind),
+    /// The class pin already proves it: this type never grows an instance
+    /// dictionary (`W_Root.getdictvalue`).
+    NoInstanceDict,
 }
 
 /// Which [`ShadowGuard`] proves that no instance attribute shadows a type
@@ -2170,6 +2175,8 @@ unsafe fn walker_classify_shadow_guard(
             Some(ShadowGuard::ExceptionDictIsNull(
                 pyre_object::w_exception_get_kind(concrete_obj),
             ))
+        } else if pyre_interpreter::baseobjspace::receiver_has_no_instance_dict(concrete_obj) {
+            Some(ShadowGuard::NoInstanceDict)
         } else {
             None
         }
@@ -2244,7 +2251,9 @@ where
 /// Re-prove the shadowing precondition: growing an instance attribute named
 /// like the method must side-exit before the constant descriptor is reused.
 /// mapdict.py LOAD_ATTR caching does this by pinning the map; an exception
-/// has no map, and pins the still-unallocated `w_dict` slot instead.
+/// has no map, and pins the still-unallocated `w_dict` slot instead.  A
+/// receiver whose class never grows a dictionary needs no extra pin —
+/// GuardClass is the whole proof.
 fn walker_emit_shadow_guard<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -2260,6 +2269,7 @@ fn walker_emit_shadow_guard<Sym: WalkSym>(
         ShadowGuard::InstanceMap(map) => {
             return walker_promote_instance_map(ctx, op_pc, obj, concrete_obj, map);
         }
+        ShadowGuard::NoInstanceDict => return Ok(()),
         // Pinning `w_dict` at null is a nullity test, and `pyjitpl.py
         // _establish_nullity` proves one with GUARD_ISNULL.  As a GUARD_VALUE
         // the guard's jitcounter keys on the *failing* value
@@ -2328,7 +2338,15 @@ pub(crate) fn try_walker_specialize_load_method_attr<Sym: WalkSym>(
         let cell = unsafe { pyre_interpreter::load_method_cell_fast_path(concrete_obj, &name) };
         return walker_fold_load_method_cell(ctx, op_pc, obj, concrete_obj, cell, dst, dst_bank);
     };
-    if unsafe { resolve_inlinable_callee(w_descr) }.is_none() {
+    // A non-inlinable descriptor still writes `w_descr` as a constant.
+    // Decline only under the inline-subwalk restriction
+    // [`try_walker_specialize_load_bound_method_attr`] documents: a fold
+    // guard under the single-frame collapse resumes at the caller's CALL
+    // and would re-run the callee.
+    if unsafe { resolve_inlinable_callee(w_descr) }.is_none()
+        && ctx.fbw_mode.inline_subwalk
+        && !walker_inline_guard_resumes_in_callee(ctx)
+    {
         return Ok(None);
     }
     // `space.type` reaches an exception's class through the kind registry when
@@ -2361,7 +2379,7 @@ pub(crate) fn try_walker_specialize_load_method_attr<Sym: WalkSym>(
     let method_const = ctx.trace_ctx.const_ref(w_descr as i64);
     let shadow_map_const = match shadow {
         ShadowGuard::InstanceMap(map) => Some(ctx.trace_ctx.const_ref(map as i64)),
-        ShadowGuard::ExceptionDictIsNull(_) => None,
+        ShadowGuard::ExceptionDictIsNull(_) | ShadowGuard::NoInstanceDict => None,
     };
     let Some(_) = walker_pin_stamped_instance_class(ctx, op_pc, obj, concrete_obj, w_type)? else {
         return Ok(None);
@@ -2413,7 +2431,7 @@ fn walker_fold_load_method_cell<Sym: WalkSym>(
     let cell_const = ctx.trace_ctx.const_ref(cell as i64);
     let shadow_map_const = match shadow {
         ShadowGuard::InstanceMap(map) => Some(ctx.trace_ctx.const_ref(map as i64)),
-        ShadowGuard::ExceptionDictIsNull(_) => None,
+        ShadowGuard::ExceptionDictIsNull(_) | ShadowGuard::NoInstanceDict => None,
     };
     let Some(_) = walker_pin_stamped_instance_class(ctx, op_pc, obj, concrete_obj, w_type)? else {
         return Ok(None);
@@ -2849,12 +2867,10 @@ pub(crate) fn try_walker_specialize_load_type_attr<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-/// Fold the `getattr` residual for a receiver whose name resolves to a
-/// function or method descriptor on its type — the `lst.append`
-/// shape [`try_walker_specialize_load_method_attr`] declines because upstream
-/// restricts its `[w_descr, w_obj]` push to `flag_method_descriptor` types,
-/// and the bare `g = o.m` read, which has no `load_method_self` after it to
-/// reach that push at all.
+/// Fold the `getattr` residual for the bare read `g = o.m`, which has no
+/// `load_method_self` after it to take `callmethod.py`'s `[w_descr, w_obj]`
+/// push. The fused method-call form is
+/// [`try_walker_specialize_load_method_attr`].
 ///
 /// Both engines materialise a `Method` here (`space.getattr`), but PyPy traces
 /// *through* that `getattr` — it is ordinary RPython — so the type lookup folds
@@ -3148,8 +3164,8 @@ pub(crate) fn try_walker_fold_load_method_self<Sym: WalkSym>(
     };
     // `compute_load_method_bound` answers PY_NULL for an already-bound method
     // without inspecting anything else, so pinning the attribute's class is
-    // the whole precondition.  Left as a residual this is a second per-iteration
-    // call on top of the `getattr` one (`lst.append(x)` pays both).
+    // the whole precondition.  Left as a residual this is a second
+    // per-iteration call on top of the `getattr` that built the `Method`.
     if unsafe { pyre_object::is_method(concrete_attr) } {
         let method_type_addr = &pyre_object::function::METHOD_TYPE as *const _ as i64;
         let class_pinned = attr.is_constant() || ctx.trace_ctx.heap_cache().is_class_known(attr);
@@ -6897,23 +6913,72 @@ pub(crate) fn helper_reached_funccall_body(
     }
 }
 
-/// Tag for a declined helper walk that is `binary_value_from_tag` or a
-/// named `add`/`sub`/`int_add` body.  Used so a bridge that cannot
-/// stamp the helper resume word still emits `int_add` instead of
-/// `CallMayForce` (`binary_value_from_tag`).
-pub(crate) fn binary_op_tag_for_helper_index(
+/// `_make_binop_impl` (`descroperation.py`): the graphs of `space.add` and its
+/// siblings, which look the special method of their operands up. The
+/// arithmetic below them (`int_add`) and the methods (`descr_add`) do not, so
+/// a call to one of those is never an operator.
+pub(crate) const SPACE_BINOPS: &[(&str, pyre_interpreter::bytecode::BinaryOperator)] = {
+    use pyre_interpreter::bytecode::BinaryOperator as B;
+    &[
+        ("pyre_interpreter::objspace::descroperation::add", B::Add),
+        (
+            "pyre_interpreter::objspace::descroperation::add_impl",
+            B::Add,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::sub",
+            B::Subtract,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::sub_impl",
+            B::Subtract,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::mul",
+            B::Multiply,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::floordiv",
+            B::FloorDivide,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::mod_",
+            B::Remainder,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::truediv",
+            B::TrueDivide,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::lshift",
+            B::Lshift,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::rshift",
+            B::Rshift,
+        ),
+        ("pyre_interpreter::objspace::descroperation::and_", B::And),
+        ("pyre_interpreter::objspace::descroperation::or_", B::Or),
+        ("pyre_interpreter::objspace::descroperation::xor", B::Xor),
+    ]
+};
+
+/// The operator whose [`SPACE_BINOPS`] graph `sub_body` is
+/// (`jtransform.py handle_regular_call` names the callee graph itself).
+pub(crate) fn space_binop_tag(
     pool: super::RawDescrPool<'_>,
     sub_index: usize,
-    int_concretes: &[ConcreteValue],
+    sub_body: &super::SubJitCodeBody,
 ) -> Option<i64> {
-    let name = pool.inline_callee_name(sub_index)?;
-    if jitcode_name_is_binary_value_from_tag(name) {
-        return match int_concretes.first() {
-            Some(ConcreteValue::Int(tag)) => Some(*tag),
-            _ => None,
-        };
-    }
-    binary_op_tag_for_helper_name(name)
+    static CACHES: [std::sync::OnceLock<Option<(usize, usize)>>; SPACE_BINOPS.len()] =
+        [const { std::sync::OnceLock::new() }; SPACE_BINOPS.len()];
+    SPACE_BINOPS
+        .iter()
+        .zip(&CACHES)
+        .find(|((path, _), cache)| {
+            jitcode_matches_pathed_descent_cached(pool, sub_index, sub_body, cache, *path)
+        })
+        .and_then(|((_, op), _)| pyre_interpreter::runtime_ops::binary_op_tag(*op))
 }
 
 /// Exact builtin `int` `UNARY_INVERT`: walk `_int_invert`.  Bool stays
@@ -6974,41 +7039,6 @@ pub(crate) fn try_walker_orthodox_unary_pos<Sym: WalkSym>(
         return Ok(None);
     }
     Ok(None)
-}
-
-fn binary_op_tag_for_helper_name(name: &str) -> Option<i64> {
-    use pyre_interpreter::bytecode::BinaryOperator as B;
-    let leaf = name.rsplit([':', '.']).next().unwrap_or(name);
-    let leaf = leaf.strip_suffix("_impl").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("shortcut_").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("descr_").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("int_").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("long_").unwrap_or(leaf);
-    let op = match leaf {
-        "add" => B::Add,
-        "getitem" => B::Subscr,
-        "sub" => B::Subtract,
-        "mul" => B::Multiply,
-        "floordiv" => B::FloorDivide,
-        "mod" | "mod_" => B::Remainder,
-        "truediv" => B::TrueDivide,
-        "lshift" => B::Lshift,
-        "rshift" => B::Rshift,
-        "and" | "and_" => B::And,
-        "or" | "or_" => B::Or,
-        "xor" => B::Xor,
-        "inplace_add" | "iadd" => B::InplaceAdd,
-        "inplace_sub" | "isub" => B::InplaceSubtract,
-        "inplace_mul" | "imul" => B::InplaceMultiply,
-        "inplace_floordiv" | "ifloordiv" => B::InplaceFloorDivide,
-        "inplace_mod" | "imod" => B::InplaceRemainder,
-        "inplace_truediv" | "itruediv" => B::InplaceTrueDivide,
-        "inplace_and" | "iand" => B::InplaceAnd,
-        "inplace_or" | "ior" => B::InplaceOr,
-        "inplace_xor" | "ixor" => B::InplaceXor,
-        _ => return None,
-    };
-    pyre_interpreter::runtime_ops::binary_op_tag(op)
 }
 
 const COMPARE_OP_DESCENT: HelperDescent = HelperDescent {

@@ -216,4 +216,13 @@ for i in range(2000):
     total += len({"a", "b"} ^ {"b", "c"})
 assert total == 2000 * 6
 
+# 10. Pass-2 reentrant clear over wrapped Int ^ Object retains all elements
+# from the captured backing table (`w_iterator = w_other.iter()`).
+p2_a, p2_b = ClearHash("a"), ClearHash("b")
+p2_left = {1}
+p2_right = {p2_a, p2_b}
+ClearHash.target = p2_right
+p2_res = p2_left ^ p2_right
+assert len(p2_res) == 3 and 1 in p2_res and p2_a in p2_res and p2_b in p2_res
+
 print("OK")

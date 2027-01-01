@@ -7,8 +7,9 @@
 //! from `majit-metainterp` live as extension traits in
 //! `metainterp::optimizeopt::info`.
 
+use crate::compile_arena::CompileArena;
 use crate::field_entry::{FieldEntry, FieldEntryKind, PreambleOp};
-use crate::intbound::IntBound;
+use crate::intbound::{IntBound, IntBoundRc};
 use crate::operand::Operand;
 use crate::rawbuffer::{InvalidRawOperation, RawBuffer};
 use crate::{DescrRef, GcRef, Op, OpCode, OpRef, RdVirtualInfo, Type};
@@ -119,8 +120,13 @@ impl AbstractVirtualPtrInfo {
 /// vstring.py: StrPtrInfo
 #[derive(Clone, Debug)]
 pub struct StrPtrInfo {
-    /// vstring.py: self.lenbound — IntBound for string length.
-    pub lenbound: Option<IntBound>,
+    /// vstring.py: self.lenbound — shared IntBound for string length.
+    ///
+    /// Matches RPython object identity: `StrPtrInfo.getlenbound` returns the
+    /// same `IntBound` object attached to the `STRLEN`/`UNICODELEN` result
+    /// box via `lengthop.set_forwarded(self.getlenbound(mode))`, so later
+    /// refinements on the length op mutate `self.lenbound` in place.
+    pub lenbound: Option<IntBoundRc>,
     /// vstring.py self.lgtop — cached length OpRef (set by getstrlen).
     /// After force_box, this preserves the computed length so subsequent
     /// STRLEN queries reuse it instead of emitting a new STRLEN op.
@@ -153,6 +159,23 @@ impl StrPtrInfo {
     /// the inherited `_is_virtual` flag, not the variant tag.
     pub fn is_virtual(&self) -> bool {
         self._is_virtual
+    }
+
+    /// vstring.py `StrPtrInfo.getlenbound(mode)` — lazily initialize and
+    /// return the shared `IntBoundRc` so `STRLEN`/`UNICODELEN` results and
+    /// `StrPtrInfo.make_guards` observe the same mutable bound.
+    pub fn getlenbound_rc(&mut self, arena: &CompileArena) -> IntBoundRc {
+        if let Some(ref rc) = self.lenbound {
+            return rc.clone();
+        }
+        let bound = if self.length == -1 {
+            IntBound::nonnegative()
+        } else {
+            IntBound::from_constant(self.length as i64)
+        };
+        let rc = IntBoundRc::new_in(arena, bound);
+        self.lenbound = Some(rc.clone());
+        rc
     }
 }
 
@@ -303,12 +326,29 @@ pub struct ArrayPtrInfo {
     /// Exact array descriptor.
     pub descr: DescrRef,
     /// Known bounds on the array length.
-    pub lenbound: IntBound,
+    ///
+    /// Matches RPython object identity (`info.py` `ArrayPtrInfo.lenbound`):
+    /// `ARRAYLEN_GC` results share the same `IntBoundRc` cell so subsequent
+    /// guards refining the length op mutate `self.lenbound` in place.
+    pub lenbound: Option<IntBoundRc>,
     /// info.py getitem _items — cached item values for constant indices.
     /// RPython stores both normal Boxes and PreambleOp sentinels.
     pub items: Vec<FieldEntry>,
     /// info.py:91-92
     pub last_guard_pos: i32,
+}
+
+impl ArrayPtrInfo {
+    /// info.py `ArrayPtrInfo.getlenbound` — lazily initialize and return the
+    /// shared `IntBoundRc` cell.
+    pub fn getlenbound_rc(&mut self, arena: &CompileArena) -> IntBoundRc {
+        if let Some(ref rc) = self.lenbound {
+            return rc.clone();
+        }
+        let rc = IntBoundRc::new_in(arena, IntBound::nonnegative());
+        self.lenbound = Some(rc.clone());
+        rc
+    }
 }
 
 /// A virtual struct (no vtable).
@@ -794,7 +834,7 @@ impl PtrInfo {
     }
 
     /// Create a non-virtual ArrayPtrInfo.
-    pub fn array(descr: DescrRef, lenbound: IntBound) -> Self {
+    pub fn array(descr: DescrRef, lenbound: Option<IntBoundRc>) -> Self {
         PtrInfo::Array(ArrayPtrInfo {
             descr,
             lenbound,
@@ -1237,41 +1277,41 @@ impl PtrInfo {
     }
 
     /// `getlenbound(mode)` polymorphic dispatch matching the PyPy class
-    /// hierarchy. ConstPtrInfo's `getstrlen1(mode)` path is handled by
-    /// `EnsuredPtrInfo` (which carries the runtime string-length resolver).
-    pub fn getlenbound(&mut self, mode: Option<u8>) -> Option<IntBound> {
+    /// hierarchy (`info.py` `ArrayPtrInfo.getlenbound`, `vstring.py`
+    /// `StrPtrInfo.getlenbound`). Returns the live shared `IntBoundRc` cell
+    /// (initializing `self.lenbound` lazily when absent).
+    /// ConstPtrInfo's `getstrlen1(mode)` path is handled by `EnsuredPtrInfo`
+    /// (which carries the runtime string-length resolver and CPU).
+    pub fn getlenbound(&mut self, mode: Option<u8>, arena: &CompileArena) -> Option<IntBoundRc> {
         match self {
             PtrInfo::Array(v) => {
                 debug_assert!(
                     mode.is_none(),
                     "ArrayPtrInfo.getlenbound: mode must be None"
                 );
-                Some(v.lenbound.clone())
+                Some(v.getlenbound_rc(arena))
             }
             PtrInfo::VirtualArray(v) => {
                 debug_assert!(
                     mode.is_none(),
                     "VirtualArrayInfo.getlenbound: mode must be None"
                 );
-                Some(IntBound::from_constant(v.items.len() as i64))
+                Some(IntBoundRc::new_in(
+                    arena,
+                    IntBound::from_constant(v.items.len() as i64),
+                ))
             }
             PtrInfo::VirtualArrayStruct(v) => {
                 debug_assert!(
                     mode.is_none(),
                     "ArrayStructInfo.getlenbound: mode must be None"
                 );
-                Some(IntBound::from_constant(v.element_fields.len() as i64))
+                Some(IntBoundRc::new_in(
+                    arena,
+                    IntBound::from_constant(v.element_fields.len() as i64),
+                ))
             }
-            PtrInfo::Str(sinfo) => {
-                if sinfo.lenbound.is_none() {
-                    sinfo.lenbound = Some(if sinfo.length == -1 {
-                        IntBound::nonnegative()
-                    } else {
-                        IntBound::from_constant(sinfo.length as i64)
-                    });
-                }
-                sinfo.lenbound.clone()
-            }
+            PtrInfo::Str(sinfo) => Some(sinfo.getlenbound_rc(arena)),
             _ => None,
         }
     }

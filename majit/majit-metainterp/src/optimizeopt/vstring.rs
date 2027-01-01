@@ -618,11 +618,18 @@ impl OptString {
             && raw != 0
             && let Some(idx) = indexbox.const_int()
             && idx >= 0
-            && let Some(ch_val) = ctx
-                .string_content_resolver
-                .as_deref()
-                .and_then(|resolver| resolver(majit_ir::GcRef(raw as usize), mode))
-                .and_then(|chars| chars.get(idx as usize).copied())
+            && let Some(ch_val) = {
+                let gcref = majit_ir::GcRef(raw as usize);
+                ctx.string_content_resolver
+                    .as_deref()
+                    .and_then(|resolver| resolver(gcref, mode))
+                    .and_then(|chars| chars.get(idx as usize).copied())
+                    .or_else(|| match mode {
+                        mode_string => ctx.cpu.bh_strgetitem(gcref, idx),
+                        mode_unicode => ctx.cpu.bh_unicodegetitem(gcref, idx),
+                        _ => None,
+                    })
+            }
         {
             let resnewbox = Operand::const_in(Const::Int(ch_val), &ctx.arena);
             if let Some((_, op_rc)) = resbox {
@@ -818,23 +825,17 @@ impl OptString {
         let arg0 = op.arg(0).get_box_replacement(false);
         if let Some(opinfo) = ctx.getptrinfo(&arg0)
             && let Some(hash) = opinfo.getstrhash(mode, |gcref, mode| {
-                ctx.string_content_resolver
-                    .as_deref()
-                    .and_then(|resolver| resolver(gcref, mode))
-                    .map(|chars| crate::optimizeopt::info::compute_const_str_hash(&chars))
-                    .or_else(|| match mode {
-                        mode_string => ctx
-                            .cpu
-                            .protect_speculative_string(gcref)
-                            .ok()
-                            .and_then(|()| ctx.cpu.bh_strhash(gcref)),
-                        mode_unicode => ctx
-                            .cpu
-                            .protect_speculative_unicode(gcref)
-                            .ok()
-                            .and_then(|()| ctx.cpu.bh_unicodehash(gcref)),
-                        _ => None,
-                    })
+                let cpu_hash = match mode {
+                    mode_string => ctx.cpu.bh_strhash(gcref),
+                    mode_unicode => ctx.cpu.bh_unicodehash(gcref),
+                    _ => None,
+                };
+                cpu_hash.or_else(|| {
+                    ctx.string_content_resolver
+                        .as_deref()
+                        .and_then(|resolver| resolver(gcref, mode))
+                        .map(|chars| crate::optimizeopt::info::compute_const_str_hash(&chars))
+                })
             })
         {
             let lgtop = Operand::const_in(Const::Int(hash), &ctx.arena);
@@ -3953,8 +3954,8 @@ mod tests {
     }
 
     #[test]
-    fn test_strhash_folds_via_cpu_bh_strhash_fallback() {
-        use crate::cpu::{Cpu, DefaultCpu, SpeculativeError};
+    fn test_strhash_prefers_cpu_over_resolver_without_speculative_gate() {
+        use crate::cpu::{Cpu, DefaultCpu};
 
         struct FixedStrhashCpu;
         impl Cpu for FixedStrhashCpu {
@@ -3974,45 +3975,417 @@ mod tests {
             fn bh_getfield_gc_f(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> f64 {
                 DefaultCpu.bh_getfield_gc_f(base, descr)
             }
-            fn protect_speculative_string(
-                &self,
-                gcptr: majit_ir::GcRef,
-            ) -> Result<(), SpeculativeError> {
-                if gcptr.is_null() {
-                    Err(SpeculativeError)
-                } else {
-                    Ok(())
-                }
-            }
+            // Deliberately do NOT override str_descr/unicode_descr or
+            // protect_speculative_string/unicode: optimize_strhash calls
+            // bh_strhash/bh_unicodehash directly.
             fn bh_strhash(&self, _string: majit_ir::GcRef) -> Option<i64> {
                 Some(0x1234_5678)
             }
+            fn bh_unicodehash(&self, _unicode: majit_ir::GcRef) -> Option<i64> {
+                Some(0x2345_6789)
+            }
         }
 
-        let mut opt = Optimizer::new();
-        opt.cpu = std::sync::Arc::new(FixedStrhashCpu);
-        opt.add_pass(Box::new(OptString::new()));
-        let c_str = Operand::const_in(Const::from_gcref(majit_ir::GcRef(0x6666_0000)), &opt.arena);
-        let h = OpRc::new(Op::new(OpCode::Strhash, &[c_str]));
-        h.pos().set(OpRef::int_op(10));
-        let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&h)]));
-        finish.pos().set(OpRef::void_op(11));
+        let resolver: crate::optimizeopt::info::StringContentResolver =
+            std::sync::Arc::new(|_gcref, _mode| Some(vec![b'a' as i64, b'b' as i64]));
 
+        for (opcode, expected) in [
+            (OpCode::Strhash, 0x1234_5678),
+            (OpCode::Unicodehash, 0x2345_6789),
+        ] {
+            let mut opt = Optimizer::new();
+            opt.cpu = std::sync::Arc::new(FixedStrhashCpu);
+            opt.string_content_resolver = Some(resolver.clone());
+            opt.add_pass(Box::new(OptString::new()));
+            let c_str =
+                Operand::const_in(Const::from_gcref(majit_ir::GcRef(0x6666_0000)), &opt.arena);
+            let h = OpRc::new(Op::new(opcode, &[c_str]));
+            h.pos().set(OpRef::int_op(10));
+            let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&h)]));
+            finish.pos().set(OpRef::void_op(11));
+
+            let mut consts = majit_ir::ConstMap::default();
+            let out = opt
+                .optimize_with_constants_and_inputs_oprc(&[h, finish], &mut consts, 0)
+                .expect("optimize must succeed");
+            assert!(
+                !out.iter().any(|op| op.opcode == opcode),
+                "{opcode:?} must fold via Cpu hash method"
+            );
+            assert_eq!(
+                out.iter()
+                    .find(|op| op.opcode == OpCode::Finish)
+                    .unwrap()
+                    .arg(0)
+                    .const_int(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn test_str_lenbound_shared_with_strlen_result_and_cloned_on_unroll() {
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+        opt.add_pass(Box::new(crate::optimizeopt::rewrite::OptRewrite::new()));
+        opt.add_pass(Box::new(OptString::new()));
+
+        let p0_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+        let p0 = Operand::InputArg(&p0_ia);
+        let c1 = Operand::const_in(Const::Int(1), &opt.arena);
+
+        let len_op = OpRc::new(Op::new(OpCode::Strlen, std::slice::from_ref(&p0)));
+        len_op.pos().set(OpRef::int_op(10));
+        let len_b = Operand::from_bound_op(&len_op);
+
+        let cmp_op = OpRc::new(Op::new(OpCode::IntGe, &[len_b.clone(), c1]));
+        cmp_op.pos().set(OpRef::int_op(11));
+        let cmp_b = Operand::from_bound_op(&cmp_op);
+
+        let guard_op = OpRc::new(Op::new(OpCode::GuardTrue, &[cmp_b]));
+        guard_op.pos().set(OpRef::void_op(12));
+
+        let finish_op = OpRc::new(Op::new(OpCode::Finish, &[len_b.clone()]));
+        finish_op.pos().set(OpRef::void_op(13));
+
+        let ops = [len_op, cmp_op, guard_op, finish_op];
+        seed_guard_snapshots(&mut opt, &ops);
         let mut consts = majit_ir::ConstMap::default();
-        let out = opt
-            .optimize_with_constants_and_inputs_oprc(&[h, finish], &mut consts, 0)
+        let _out = opt
+            .optimize_with_constants_and_inputs_oprc(&ops, &mut consts, 1)
             .expect("optimize must succeed");
+
+        let preamble_info = p0
+            .ptr_info_handle()
+            .expect("p0 must carry StrPtrInfo after Strlen");
+        let lower = match &*preamble_info.borrow() {
+            PtrInfo::Str(sinfo) => {
+                let rc = sinfo
+                    .lenbound
+                    .as_ref()
+                    .expect("StrPtrInfo.lenbound must be populated");
+                assert!(
+                    majit_ir::intbound::IntBoundRc::ptr_eq(
+                        rc,
+                        &len_b
+                            .int_bound_handle()
+                            .expect("len_b must share IntBoundRc"),
+                    ),
+                    "STRLEN result must share the exact StrPtrInfo.lenbound cell"
+                );
+                rc.borrow().lower
+            }
+            other => panic!("expected PtrInfo::Str, got {other:?}"),
+        };
         assert!(
-            !out.iter().any(|op| op.opcode == OpCode::Strhash),
-            "Strhash must fold via Cpu::bh_strhash fallback"
+            lower >= 1,
+            "GUARD_TRUE(INT_GE(len, 1)) must tighten StrPtrInfo.lenbound.lower, got {lower}"
+        );
+
+        // StrPtrInfo::make_guards must observe the tightened bound and emit STRLEN.
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 50);
+        let mut short = Vec::new();
+        assert!(
+            preamble_info
+                .borrow()
+                .make_guards(&p0, &mut short, &mut ctx)
+        );
+        assert!(
+            short.iter().any(|op| op.opcode == OpCode::Strlen),
+            "make_guards must emit STRLEN when shared lenbound.lower >= 1"
+        );
+
+        // setinfo_from_preamble must deep-clone lenbound into an independent cell.
+        let peeled_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+        let peeled_p0 = Operand::InputArg(&peeled_ia);
+        ctx.setinfo_from_preamble(&peeled_p0, &preamble_info, None);
+        let peeled_info = peeled_p0
+            .ptr_info_handle()
+            .expect("peeled_p0 must carry imported StrPtrInfo");
+        let peeled_rc = match &*peeled_info.borrow() {
+            PtrInfo::Str(sinfo) => sinfo
+                .lenbound
+                .clone()
+                .expect("imported StrPtrInfo must carry lenbound"),
+            other => panic!("expected imported PtrInfo::Str, got {other:?}"),
+        };
+        {
+            let pre_borrow = preamble_info.borrow();
+            let pre_rc = match &*pre_borrow {
+                PtrInfo::Str(sinfo) => sinfo.lenbound.as_ref().unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                !majit_ir::intbound::IntBoundRc::ptr_eq(pre_rc, &peeled_rc),
+                "setinfo_from_preamble must clone StrPtrInfo.lenbound into a fresh IntBoundRc"
+            );
+        }
+        let _ = peeled_rc.borrow_mut().make_ge_const(5);
+        let pre_lower = match &*preamble_info.borrow() {
+            PtrInfo::Str(sinfo) => sinfo.lenbound.as_ref().unwrap().borrow().lower,
+            _ => unreachable!(),
+        };
+        assert_eq!(pre_lower, lower, "preamble lenbound must stay untouched");
+
+        // emit_strlen_for_box_with followed by postprocess_strlen must not
+        // double-borrow the shared RefCell<IntBound>.
+        let mut opt2 = Optimizer::new();
+        opt2.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+        opt2.add_pass(Box::new(OptString::new()));
+        let mut ctx2 = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 50);
+        let s_box = rop(0);
+        ctx2.set_ptr_info(
+            &s_box,
+            PtrInfo::Str(StrPtrInfo {
+                lenbound: None,
+                lgtop: None,
+                mode: mode_string,
+                length: -1,
+                _is_virtual: false,
+                variant: VStringVariant::Ptr,
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+        let mut opt_ref = Some(&mut opt2);
+        let emitted_len = ctx2.emit_strlen_for_box_with(&mut opt_ref, &s_box, &s_box, mode_string);
+        let s_rc = match &*s_box.ptr_info_handle().unwrap().borrow() {
+            PtrInfo::Str(sinfo) => sinfo.lenbound.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(majit_ir::intbound::IntBoundRc::ptr_eq(
+            &s_rc,
+            &emitted_len.int_bound_handle().unwrap(),
+        ));
+    }
+
+    #[test]
+    fn test_concat_getstrlen_caches_child_lgtop() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(4, 0, 0, 50);
+        let left = rop(0);
+        let right = rop(1);
+        let concat = rop(2);
+        let ca = Operand::const_in(Const::Int(b'a' as i64), &ctx.arena);
+        let cb = Operand::const_in(Const::Int(b'b' as i64), &ctx.arena);
+        let cc = Operand::const_in(Const::Int(b'c' as i64), &ctx.arena);
+
+        set_vstring_plain(&mut ctx, &left, vec![Some(ca.clone()), Some(cb.clone())]);
+        set_vstring_plain(&mut ctx, &right, vec![Some(ca), Some(cb), Some(cc)]);
+        set_vstring_concat(&mut ctx, &concat, left.clone(), right.clone());
+
+        let total = ctx
+            .getstrlen_with(&mut None, &concat, mode_string)
+            .expect("concat getstrlen must return Some");
+        assert_eq!(total.const_int(), Some(5));
+
+        let left_lgtop = match ctx.getptrinfo(&left) {
+            Some(PtrInfo::Str(sinfo)) => sinfo.lgtop.and_then(|o| o.const_int()),
+            other => panic!("expected left Plain StrPtrInfo, got {other:?}"),
+        };
+        let right_lgtop = match ctx.getptrinfo(&right) {
+            Some(PtrInfo::Str(sinfo)) => sinfo.lgtop.and_then(|o| o.const_int()),
+            other => panic!("expected right Plain StrPtrInfo, got {other:?}"),
+        };
+        assert_eq!(left_lgtop, Some(2));
+        assert_eq!(right_lgtop, Some(3));
+    }
+
+    #[test]
+    fn test_strgetitem_and_constant_string_spec_cpu_fallback() {
+        use crate::cpu::{Cpu, DefaultCpu};
+
+        struct StubStringCpu;
+        impl Cpu for StubStringCpu {
+            fn bh_classof(&self, gcref: majit_ir::GcRef) -> i64 {
+                DefaultCpu.bh_classof(gcref)
+            }
+            fn bh_getfield_gc_i(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> i64 {
+                DefaultCpu.bh_getfield_gc_i(base, descr)
+            }
+            fn bh_getfield_gc_r(
+                &self,
+                base: usize,
+                descr: &dyn majit_ir::FieldDescr,
+            ) -> majit_ir::GcRef {
+                DefaultCpu.bh_getfield_gc_r(base, descr)
+            }
+            fn bh_getfield_gc_f(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> f64 {
+                DefaultCpu.bh_getfield_gc_f(base, descr)
+            }
+            // Deliberately do NOT override str_descr/unicode_descr or
+            // protect_speculative_string/unicode: typed constant-string reads
+            // call bh_* directly.
+            fn bh_strlen(&self, _string: majit_ir::GcRef) -> Option<i64> {
+                Some(3)
+            }
+            fn bh_strgetitem(&self, _string: majit_ir::GcRef, index: i64) -> Option<i64> {
+                [b'x' as i64, b'y' as i64, b'z' as i64]
+                    .get(usize::try_from(index).ok()?)
+                    .copied()
+            }
+            fn bh_unicodelen(&self, _unicode: majit_ir::GcRef) -> Option<i64> {
+                Some(2)
+            }
+            fn bh_unicodegetitem(&self, _unicode: majit_ir::GcRef, index: i64) -> Option<i64> {
+                [0x03b1_i64, 0x03b2_i64]
+                    .get(usize::try_from(index).ok()?)
+                    .copied()
+            }
+        }
+
+        let gcref = majit_ir::GcRef(0x7777_0000);
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 50);
+        ctx.cpu = std::sync::Arc::new(StubStringCpu);
+        assert!(ctx.string_content_resolver.is_none());
+
+        let c_info = PtrInfo::Constant(gcref);
+        assert_eq!(
+            c_info.get_constant_string_spec(&ctx, mode_string),
+            Some(vec![b'x' as i64, b'y' as i64, b'z' as i64])
         );
         assert_eq!(
-            out.iter()
-                .find(|op| op.opcode == OpCode::Finish)
-                .unwrap()
-                .arg(0)
-                .const_int(),
-            Some(0x1234_5678)
+            c_info.get_constant_string_spec(&ctx, mode_unicode),
+            Some(vec![0x03b1_i64, 0x03b2_i64])
         );
+
+        for (opcode, idx, expected) in [
+            (OpCode::Strgetitem, 1, b'y' as i64),
+            (OpCode::Unicodegetitem, 1, 0x03b2_i64),
+        ] {
+            let mut opt = Optimizer::new();
+            opt.cpu = std::sync::Arc::new(StubStringCpu);
+            opt.add_pass(Box::new(OptString::new()));
+            let c_str = Operand::const_in(Const::from_gcref(gcref), &opt.arena);
+            let c_idx = Operand::const_in(Const::Int(idx), &opt.arena);
+            let get = OpRc::new(Op::new(opcode, &[c_str, c_idx]));
+            get.pos().set(OpRef::int_op(10));
+            let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&get)]));
+            finish.pos().set(OpRef::void_op(11));
+
+            let mut consts = majit_ir::ConstMap::default();
+            let out = opt
+                .optimize_with_constants_and_inputs_oprc(&[get, finish], &mut consts, 0)
+                .expect("optimize must succeed");
+            assert!(
+                !out.iter().any(|op| op.opcode == opcode),
+                "{opcode:?} must fold via Cpu fallback"
+            );
+            assert_eq!(
+                out.iter()
+                    .find(|op| op.opcode == OpCode::Finish)
+                    .unwrap()
+                    .arg(0)
+                    .const_int(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn test_strgetitem_and_unicodegetitem_refine_lenbound_and_preamble_preserves_length() {
+        for (opcode, mode) in [
+            (OpCode::Strgetitem, mode_string),
+            (OpCode::Unicodegetitem, mode_unicode),
+        ] {
+            let mut opt = Optimizer::new();
+            opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+            opt.add_pass(Box::new(OptString::new()));
+
+            let p0_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+            let p0 = Operand::InputArg(&p0_ia);
+            let mut ctx = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 10);
+            ctx.set_ptr_info(
+                &p0,
+                PtrInfo::Str(StrPtrInfo {
+                    lenbound: None,
+                    lgtop: None,
+                    mode,
+                    length: -1,
+                    _is_virtual: false,
+                    variant: VStringVariant::Ptr,
+                    last_guard_pos: -1,
+                    avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+                }),
+            );
+            let c5 = Operand::const_in(Const::Int(5), &ctx.arena);
+            let get = OpRc::new(Op::new(opcode, &[p0.clone(), c5]));
+            get.pos().set(OpRef::int_op(10));
+            let res = Operand::from_bound_op(&get);
+
+            let intbounds = crate::optimizeopt::intbounds::OptIntBounds::new();
+            intbounds.propagate_postprocess(&get, &get, &mut ctx);
+            let lower = match &*p0.ptr_info_handle().unwrap().borrow() {
+                PtrInfo::Str(sinfo) => {
+                    sinfo
+                        .lenbound
+                        .as_ref()
+                        .expect("strgetitem/unicodegetitem postprocess must initialize lenbound")
+                        .borrow()
+                        .lower
+                }
+                other => panic!("expected PtrInfo::Str, got {other:?}"),
+            };
+            assert!(
+                lower >= 6,
+                "{opcode:?}(p0, 5) must tighten lenbound.lower >= 6, got {lower}"
+            );
+            let res_bound = ctx.getintbound_handle(&res).borrow().clone();
+            if mode == mode_string {
+                assert_eq!((res_bound.lower, res_bound.upper), (0, 255));
+            } else {
+                assert_eq!(res_bound.lower, 0);
+            }
+        }
+
+        // PtrInfo::getlenbound must lazily store StrPtrInfo.lenbound, and
+        // setinfo_from_preamble must preserve sinfo.length when lenbound is None.
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 20);
+        let pre_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+        let pre_p0 = Operand::InputArg(&pre_ia);
+        ctx.set_ptr_info(
+            &pre_p0,
+            PtrInfo::Str(StrPtrInfo {
+                lenbound: None,
+                lgtop: None,
+                mode: mode_string,
+                length: 4,
+                _is_virtual: false,
+                variant: VStringVariant::Ptr,
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+        let pre_handle = pre_p0.ptr_info_handle().unwrap();
+        let peeled_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+        let peeled_p0 = Operand::InputArg(&peeled_ia);
+        ctx.setinfo_from_preamble(&peeled_p0, &pre_handle, None);
+        match &*peeled_p0.ptr_info_handle().unwrap().borrow() {
+            PtrInfo::Str(sinfo) => {
+                let b = sinfo.lenbound.as_ref().unwrap().borrow().clone();
+                assert_eq!(
+                    (b.lower, b.upper),
+                    (4, 4),
+                    "setinfo_from_preamble must preserve known sinfo.length"
+                );
+            }
+            other => panic!("expected PtrInfo::Str, got {other:?}"),
+        }
+
+        // Calling PtrInfo::getlenbound directly must lazily populate lenbound.
+        let rc = pre_handle
+            .borrow_mut()
+            .getlenbound(Some(mode_string), &ctx.arena)
+            .expect("StrPtrInfo.getlenbound must return Some");
+        match &*pre_handle.borrow() {
+            PtrInfo::Str(sinfo) => {
+                let stored = sinfo
+                    .lenbound
+                    .as_ref()
+                    .expect("PtrInfo::getlenbound must lazily initialize StrPtrInfo.lenbound");
+                assert!(majit_ir::intbound::IntBoundRc::ptr_eq(stored, &rc));
+                assert_eq!((stored.borrow().lower, stored.borrow().upper), (4, 4));
+            }
+            other => panic!("expected PtrInfo::Str, got {other:?}"),
+        }
     }
 }

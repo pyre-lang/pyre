@@ -2761,7 +2761,7 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
                         // harvest layout. A layout-bearing Opaque residual
                         // intern's the record class root; an Opaque without
                         // that layout stays classdef-less.
-                        let target = std::env::var("TARGET").unwrap_or_default();
+                        let target = super::consteval::layout_target();
                         let record_root = if harvest_layout_for_target(td, llbc, &target).is_some()
                         {
                             let inputs = value_type_inputs(llbc);
@@ -2793,7 +2793,7 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
                         && harvest_layout_for_target(
                             td,
                             llbc,
-                            &std::env::var("TARGET").unwrap_or_default(),
+                            super::consteval::layout_target(),
                         )
                         .is_some() =>
                 {
@@ -4042,7 +4042,7 @@ pub(in crate::front::mir) fn tyref_adt_has_target_layout(ty: &TyRef, llbc: &Llbc
     let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
     let def_id = adt_node_def_id(node)?;
     let td = llbc.type_by_id(def_id)?;
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     Some(td.has_layout_entry_for(&target) || harvest_layout_for_target(td, llbc, &target).is_some())
 }
 
@@ -5584,7 +5584,7 @@ pub(in crate::front::mir) fn pointee_is_raw_word(
         if declared_adt_struct_id(node, llbc).is_some() {
             return node_declared_raw(node, llbc, gc_struct_ids);
         }
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = super::consteval::layout_target();
         if harvest_layout_for_target(td, llbc, &target).is_some_and(|layout| layout.size == Some(0))
         {
             return true;
@@ -6770,6 +6770,12 @@ pub(in crate::front::mir) struct LlbcDerived {
     raw_ptr_pointee_is_string: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
     /// `FunDecl::def_id`s matching `core::slice::<Impl>::reverse` in this artefact.
     pub(in crate::front::mir) core_slice_reverse_fn_ids: std::sync::OnceLock<Vec<u64>>,
+    /// Struct leaves (excluding `published_struct_copy`) declared at least twice in this artefact.
+    dup_struct_cast_leaves: std::sync::OnceLock<rustc_hash::FxHashSet<String>>,
+    /// `FunDecl::def_id`s referenced as `TraitDecl.methods[].default_id` in this artefact.
+    trait_default_method_ids: std::sync::OnceLock<rustc_hash::FxHashSet<u64>>,
+    /// Single-pass index supporting `string_return_class_of` formal-actual propagation.
+    string_return_crate_index: std::sync::OnceLock<StringReturnCrateIndex>,
     /// Local generic struct `def_id`s with two or more distinct concrete
     /// suffixes. `struct_instantiation_suffix` splits those declarations
     /// (`bookkeeper.py` `getuniqueclassdef`); a single observed suffix
@@ -7706,7 +7712,7 @@ pub(in crate::front::mir) fn tyref_is_zero_sized(ty: &TyRef, llbc: &Llbc) -> boo
     {
         return true;
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     tyref_adt_def_id_of(ty, llbc)
         .and_then(|def_id| llbc.type_by_id(def_id))
         .and_then(|td| harvest_layout_for_target(td, llbc, &target))
@@ -8087,7 +8093,7 @@ pub(in crate::front::mir) fn tyref_option_fieldless_niche(
             return None;
         }
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     let storage_ty = harvest_layout_for_target(td, llbc, &target)?.discriminant_int_type()?;
     let none_tag = fieldless_option_none_tag(variants.len(), storage_ty)?;
     Some(FieldlessOptionNiche {
@@ -8399,7 +8405,7 @@ pub(in crate::front::mir) fn fieldless_enum_field_layout_spelling(
 ) -> Option<String> {
     let decl = tyref_fieldless_enum_def(ty, llbc)
         .or_else(|| tyref_borrowed_fieldless_enum_def(ty, llbc))?;
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     harvest_layout_for_target(decl, llbc, &target)
         .and_then(|layout| layout.discriminant_int_type())
         .map(str::to_string)
@@ -8414,7 +8420,7 @@ pub(in crate::front::mir) fn fieldless_enum_tag_is_unsigned(ty: &TyRef, llbc: &L
     else {
         return false;
     };
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     harvest_layout_for_target(decl, llbc, &target)
         .is_some_and(|layout| layout.discriminant_tag_is_unsigned())
 }
@@ -8446,7 +8452,7 @@ pub(crate) fn type_decl_is_fieldless_enum(td: &TypeDecl, llbc: &Llbc) -> bool {
                     .all(|v| v.fields.iter().all(|f| tyref_is_zero_sized(&f.ty, llbc)))
         }
         TypeDeclKind::Opaque => {
-            let target = std::env::var("TARGET").unwrap_or_default();
+            let target = super::consteval::layout_target();
             harvest_layout_for_target(td, llbc, &target)
                 .and_then(|layout| layout.fieldless_enum_tags())
                 .is_some()
@@ -8464,7 +8470,7 @@ pub(in crate::front::mir) fn opaque_fieldless_enum_tags(
     td: &TypeDecl,
 ) -> Result<Option<Vec<i64>>, LowerError> {
     Ok(td
-        .layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default())?
+        .layout_for_target(llbc, super::consteval::layout_target())?
         .and_then(|layout| layout.fieldless_enum_tags()))
 }
 
@@ -8538,8 +8544,7 @@ pub(in crate::front::mir) fn fieldless_enum_raw_store_descr(
     let Some(td) = tyref_fieldless_enum_pointee(ty, llbc) else {
         return Ok(None);
     };
-    let Some(layout) = td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default())?
-    else {
+    let Some(layout) = td.layout_for_target(llbc, super::consteval::layout_target())? else {
         return Ok(None);
     };
     if let Some(int_ty) = layout.discriminant_int_type() {
@@ -8807,17 +8812,36 @@ pub(in crate::front::mir) fn tuple_residual_return_token(
     let mut items = Vec::new();
     let mut idx = 0usize;
     while let Some(elem) = tyref_tuple_element(&stripped, idx, llbc) {
-        items.push(
-            dont_look_inside_return_token(
+        let mut token = dont_look_inside_return_token(
+            &elem,
+            llbc,
+            spec,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            struct_fields,
+        )
+        .unwrap_or_else(|| "()".to_string());
+        // `Ref(Some(root))` collapses to `"ref"`. A tuple has one class
+        // root for the ADT (`declared_return_annotation` reads it only
+        // when the token is `"ref"`). Keep the GcArray spelling on the
+        // element (`lltype.py` `GcArray`, `llannotation.py`
+        // `lltype_to_annotation`).
+        if token == "ref"
+            && let Some(root) = registered_gc_ptr_class_root_with(
                 &elem,
                 llbc,
-                spec,
+                no_tombstoned_leaves(),
                 gc_struct_ids,
                 raw_alloc_flavor_structs,
+            )
+            && let Some(spelled) = crate::annotator::bookkeeper::gcarray_wrapper_residual_ptr_token(
+                &root,
                 struct_fields,
             )
-            .unwrap_or_else(|| "()".to_string()),
-        );
+        {
+            token = spelled;
+        }
+        items.push(token);
         idx += 1;
     }
     (!items.is_empty()).then(|| format!("Tuple<{}>", items.join(",")))
@@ -11940,7 +11964,7 @@ pub(in crate::front::mir) fn exception_class_raw_owned_attr(
     let class_root =
         flavor_raw_pointer_class_root(&pointer, llbc, _tombstoned, raw_alloc_flavor_structs)
             .unwrap_or_else(|| panic!("raw-owned attr {type_path} has no class root"));
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     let layout = match td.layout_for_target(llbc, &target) {
         Ok(Some(layout)) => layout,
         Ok(None) => panic!("raw-owned attr {type_path} has no layout"),
@@ -12009,7 +12033,7 @@ pub(in crate::front::mir) fn exception_class_attr_is_one_word(
     if crate::front::llbc_hints::alloc_flavor_raw_contains(raw_alloc_flavor_structs, &path) {
         return true;
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     let size = harvest_layout_for_target(td, llbc, &target).and_then(|layout| layout.size);
     let word = crate::layout::target_word_size() as u64;
     matches!(size, Some(size) if size <= word)
@@ -12118,7 +12142,7 @@ pub(in crate::front::mir) fn type_decl_struct_field_offset(
     llbc: &Llbc,
     field_idx: usize,
 ) -> Option<u64> {
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     harvest_layout_for_target(td, llbc, &target)
         .and_then(|layout| layout.struct_field_offset(field_idx))
 }
@@ -12175,7 +12199,7 @@ fn inline_leaf_size_align(
 }
 
 fn type_decl_size_align(td: &TypeDecl, llbc: &Llbc) -> Option<(u64, u64)> {
-    let layout = harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())?;
+    let layout = harvest_layout_for_target(td, llbc, super::consteval::layout_target())?;
     Some((layout.size?, layout.align?))
 }
 
@@ -14059,7 +14083,7 @@ fn type_node_is_rustc_pointer_niche(node: &serde_json::Value, llbc: &Llbc) -> bo
         }
         if let Some(def_id) = adt_node_def_id(stripped)
             && llbc.type_by_id(def_id).is_some_and(|td| {
-                let target = std::env::var("TARGET").unwrap_or_default();
+                let target = super::consteval::layout_target();
                 match harvest_layout_for_target(td, llbc, &target).and_then(|l| l.size) {
                     Some(_) => true,
                     None => type_decl_is_sized_pointee(td, llbc, 0),
@@ -14437,7 +14461,7 @@ pub(in crate::front::mir) fn opaque_pointer_handle(decl: &TypeDecl, llbc: &Llbc)
     let Some(width) = llbc.target_pointer_size() else {
         return false;
     };
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     harvest_layout_for_target(decl, llbc, &target).and_then(|layout| layout.size)
         == Some(u64::from(width))
 }
@@ -17715,7 +17739,7 @@ pub(in crate::front::mir) fn tyref_enum_layout_is_pointer_niche(ty: &TyRef, llbc
     if variants.len() != 2 {
         return false;
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     let Some(layout) = harvest_layout_for_target(td, llbc, &target) else {
         return false;
     };
@@ -17994,7 +18018,7 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
         }
         if let Some(def_id) = adt_node_def_id(stripped)
             && llbc.type_by_id(def_id).is_some_and(|td| {
-                let target = std::env::var("TARGET").unwrap_or_default();
+                let target = super::consteval::layout_target();
                 match harvest_layout_for_target(td, llbc, &target).and_then(|l| l.size) {
                     Some(_) => true,
                     None => type_decl_is_sized_pointee(td, llbc, 0),
@@ -18046,7 +18070,7 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
             // is still the nullable pointer, not a two-word shell.
             // Reading `__discriminant` off that pointer loads the
             // pointee header and the match falls into `unreachable`.
-            let target = std::env::var("TARGET").unwrap_or_default();
+            let target = super::consteval::layout_target();
             match harvest_layout_for_target(td, llbc, &target).and_then(|layout| layout.size) {
                 Some(_) => true,
                 None => td.layout.is_none() || type_decl_is_sized_pointee(td, llbc, 0),
@@ -19248,9 +19272,7 @@ pub(in crate::front::mir) fn type_node_is_thin_box(node: &serde_json::Value, llb
     }
     if adt_node_def_id(peeled)
         .and_then(|def_id| llbc.type_by_id(def_id))
-        .and_then(|td| {
-            harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())
-        })
+        .and_then(|td| harvest_layout_for_target(td, llbc, super::consteval::layout_target()))
         .and_then(|layout| layout.size)
         .is_some()
     {
@@ -20061,7 +20083,7 @@ pub(in crate::front::mir) fn json_ty_packed_copy_struct_byte_size(
     if !packed_copy_struct_fields_are_leaves(td, llbc, 0) {
         return None;
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     let size = harvest_layout_for_target(td, llbc, &target)
         .and_then(|layout| layout.size)
         .or_else(|| harvest_size_align_for_target(td, llbc, &target).and_then(|(size, _)| size))?
@@ -21799,7 +21821,7 @@ fn json_ty_adt_byte_size(node: &serde_json::Value, llbc: &Llbc) -> Option<i64> {
         return Some(size);
     }
     let adt = inline_adt_def_id(node)?;
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     let decl = llbc.type_by_id(adt)?;
     // Enumeration treats AbsentOnTarget as no layout. A resolved target
     // size still wins; `layout_for_target` drops the whole layout when a
@@ -22526,7 +22548,7 @@ pub(crate) fn option_raw_adt_ptr_return_is_one_word(
         return false;
     };
     llbc.type_by_id(def_id).is_some_and(|td| {
-        match harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default()) {
+        match harvest_layout_for_target(td, llbc, super::consteval::layout_target()) {
             Some(layout) => layout.size.is_some(),
             None => td.layout.is_none(),
         }
@@ -22950,7 +22972,7 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
 }
 
 fn transparent_scalar_decl_size(decl: &TypeDecl, llbc: &Llbc) -> u64 {
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     harvest_size_align_for_target(decl, llbc, &target)
         .and_then(|(size, _)| size)
         .or_else(|| external_transparent_scalar_size(&decl.item_meta.name_path()))
@@ -24412,6 +24434,165 @@ fn cached_string_return_class(
 /// (`string_formals_are_external`): some caller outside the Regular-call
 /// family may pass a native String. The loop is `addpendingblock` /
 /// `reflowpendingblock` until the join is stable.
+struct StringReturnCrateIndex {
+    address_taken: rustc_hash::FxHashSet<u64>,
+    regular_callers_of: rustc_hash::FxHashMap<u64, Vec<u64>>,
+    /// `def_id -> formal local indices (1..=arg_count)` whose local type is rust-heap `String`.
+    string_formal_indices: rustc_hash::FxHashMap<u64, Vec<usize>>,
+    /// `callee_def_id -> Vec<(caller_def_id, Vec<(formal_index, StrReturnClass)>)>`
+    /// for forward-reachable non-cleanup regular calls targeting a callee with String formals.
+    string_formal_call_sites: rustc_hash::FxHashMap<u64, Vec<(u64, Vec<(usize, StrReturnClass)>)>>,
+}
+
+fn trait_default_method_ids(llbc: &Llbc) -> &rustc_hash::FxHashSet<u64> {
+    llbc_derived(llbc).trait_default_method_ids.get_or_init(|| {
+        let mut out = rustc_hash::FxHashSet::default();
+        for td in llbc.iter_trait_decls() {
+            for method in &td.methods {
+                if let Some(id) = method.default_id {
+                    out.insert(id);
+                }
+            }
+        }
+        out
+    })
+}
+
+fn string_return_crate_index(llbc: &Llbc) -> &StringReturnCrateIndex {
+    llbc_derived(llbc)
+        .string_return_crate_index
+        .get_or_init(|| build_string_return_crate_index(llbc))
+}
+
+fn build_string_return_crate_index(llbc: &Llbc) -> StringReturnCrateIndex {
+    let mut address_taken = rustc_hash::FxHashSet::default();
+    let mut regular_callers_of: rustc_hash::FxHashMap<u64, Vec<u64>> =
+        rustc_hash::FxHashMap::default();
+    let mut string_formal_indices: rustc_hash::FxHashMap<u64, Vec<usize>> =
+        rustc_hash::FxHashMap::default();
+    let mut raw_sites: rustc_hash::FxHashMap<u64, Vec<(u64, Vec<StrReturnClass>)>> =
+        rustc_hash::FxHashMap::default();
+    let mut maybe_string_formal: rustc_hash::FxHashMap<u64, bool> =
+        rustc_hash::FxHashMap::default();
+    let mut is_maybe_string_formal = |callee_id: u64| -> bool {
+        *maybe_string_formal.entry(callee_id).or_insert_with(|| {
+            llbc.fn_by_id(callee_id).is_some_and(|f| {
+                f.has_unstructured_body()
+                    && (f.signature.inputs.is_empty()
+                        || f.signature.inputs.iter().any(|ty| {
+                            tyref_is_rust_heap_string(ty, llbc)
+                                || super::tyref_mentions_typevar(ty, llbc)
+                        }))
+            })
+        })
+    };
+
+    for fd in llbc.iter_fun_decls() {
+        let Some(body) = fd.unstructured_transient() else {
+            continue;
+        };
+        let arg_count = body.locals.arg_count as usize;
+        let mut indices = Vec::new();
+        for idx in 1..=arg_count {
+            if body
+                .locals
+                .locals
+                .get(idx)
+                .is_some_and(|local| tyref_is_rust_heap_string(&local.ty, llbc))
+            {
+                indices.push(idx);
+            }
+        }
+        if !indices.is_empty() {
+            string_formal_indices.insert(fd.def_id, indices);
+        }
+        let forward = forward_reachable_mask(llbc, &body);
+        let mut caller_seen_callees = rustc_hash::FxHashSet::default();
+        for (bb_idx, block) in body.body().iter().enumerate() {
+            for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
+                if let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() {
+                    visit_rvalue_fn_defs(llbc, rvalue, &mut address_taken);
+                }
+            }
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+                continue;
+            };
+            match &call.func {
+                CallFunc::Regular(reg) => {
+                    if let CallKind::Ptr(v) = &reg.kind
+                        && let Some(id) =
+                            majit_charon_reader::ullbc::const_fn_def_regular_id(llbc, v)
+                    {
+                        address_taken.insert(id);
+                    }
+                    if forward.get(bb_idx).copied().unwrap_or(false)
+                        && !block.is_cleanup
+                        && let Some(callee) = regular_call_fun_decl_id(&reg.kind)
+                    {
+                        if caller_seen_callees.insert(callee) {
+                            regular_callers_of
+                                .entry(callee)
+                                .or_default()
+                                .push(fd.def_id);
+                        }
+                        if is_maybe_string_formal(callee) {
+                            let arg_classes = call
+                                .args
+                                .iter()
+                                .map(|arg| operand_ty_str_class(llbc, arg))
+                                .collect();
+                            raw_sites
+                                .entry(callee)
+                                .or_default()
+                                .push((fd.def_id, arg_classes));
+                        }
+                    }
+                }
+                CallFunc::Dynamic(op, _) => visit_operand_fn_def(llbc, op, &mut address_taken),
+                CallFunc::Unknown => {}
+            }
+            for arg in &call.args {
+                visit_operand_fn_def(llbc, arg, &mut address_taken);
+            }
+        }
+    }
+
+    let mut string_formal_call_sites: rustc_hash::FxHashMap<
+        u64,
+        Vec<(u64, Vec<(usize, StrReturnClass)>)>,
+    > = rustc_hash::FxHashMap::default();
+    for (callee, sites) in raw_sites {
+        let Some(indices) = string_formal_indices.get(&callee) else {
+            continue;
+        };
+        let mut projected = Vec::with_capacity(sites.len());
+        for (caller_id, args) in sites {
+            let mut pairs = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                if let Some(&class) = args.get(idx - 1) {
+                    pairs.push((idx, class));
+                }
+            }
+            if !pairs.is_empty() {
+                projected.push((caller_id, pairs));
+            }
+        }
+        if !projected.is_empty() {
+            string_formal_call_sites.insert(callee, projected);
+        }
+    }
+
+    StringReturnCrateIndex {
+        address_taken,
+        regular_callers_of,
+        string_formal_indices,
+        string_formal_call_sites,
+    }
+}
+
 fn string_return_class_of(
     llbc: &Llbc,
     start_id: u64,
@@ -24427,61 +24608,84 @@ fn string_return_class_of(
     // identity, and a trait-dispatch / public / address-taken method,
     // needs no whole-program scan.
     let needs_formal_union = worklist_has_private_string_formal(llbc, &worklist);
-    let address_taken = if needs_formal_union {
-        expand_string_return_callers(llbc, &mut worklist, spec);
-        collect_address_taken_funs(llbc)
+    let empty_address_taken = rustc_hash::FxHashSet::default();
+    let crate_index = needs_formal_union.then(|| string_return_crate_index(llbc));
+    let address_taken = if let Some(index) = crate_index {
+        expand_string_return_callers(llbc, &mut worklist, spec, index);
+        &index.address_taken
     } else {
-        std::collections::HashSet::new()
+        &empty_address_taken
     };
-    let workset: std::collections::HashSet<u64> = worklist.iter().copied().collect();
-    let call_sites = if needs_formal_union {
-        collect_regular_call_sites(llbc, &workset)
-    } else {
-        Vec::new()
-    };
-    let mut classes: std::collections::HashMap<u64, StrReturnClass> = worklist
+    let workset: rustc_hash::FxHashSet<u64> = worklist.iter().copied().collect();
+    let work_bodies: Vec<(u64, Option<std::sync::Arc<Unstructured>>)> = worklist
+        .iter()
+        .map(|&id| {
+            let body = llbc.fn_by_id(id).and_then(FunDecl::unstructured_transient);
+            (id, body)
+        })
+        .collect();
+    let mut classes: rustc_hash::FxHashMap<u64, StrReturnClass> = worklist
         .iter()
         .copied()
         .map(|id| (id, StrReturnClass::Uninit))
         .collect();
-    let mut formal_seeds: std::collections::HashMap<(u64, usize), StrReturnClass> =
-        std::collections::HashMap::new();
-    for &id in &worklist {
-        seed_string_formals(llbc, id, &address_taken, &mut formal_seeds);
+    let mut formal_seeds: rustc_hash::FxHashMap<(u64, usize), StrReturnClass> =
+        rustc_hash::FxHashMap::default();
+    for (id, body) in &work_bodies {
+        if let Some(body) = body {
+            seed_string_formals(llbc, *id, body, address_taken, &mut formal_seeds);
+        }
+    }
+    // External regular call actuals are invariant across fixpoint iterations,
+    // and lattice join is monotone/associative/idempotent, so fold them once
+    // before the loop.
+    if let Some(index) = crate_index {
+        for &callee in &worklist {
+            let Some(sites) = index.string_formal_call_sites.get(&callee) else {
+                continue;
+            };
+            for (caller_id, pairs) in sites {
+                if workset.contains(caller_id) {
+                    continue;
+                }
+                for &(arg_idx, class) in pairs {
+                    join_string_formal_seed(callee, arg_idx, class, &mut formal_seeds);
+                }
+            }
+        }
     }
     loop {
         let mut changed = false;
-        for &id in &worklist {
-            let Some(fd) = llbc.fn_by_id(id) else {
+        for (id, body) in &work_bodies {
+            let Some(fd) = llbc.fn_by_id(*id) else {
                 continue;
             };
-            let (body_class, call_actuals) =
-                string_return_class_in_body(llbc, fd, &classes, &formal_seeds);
+            let (body_class, call_actuals) = match body {
+                Some(body) => string_return_class_in_body(llbc, fd, body, &classes, &formal_seeds),
+                None => (StrReturnClass::Uninit, Vec::new()),
+            };
             let next = if fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside) {
                 StrReturnClass::Str
             } else {
                 body_class
             };
-            if classes.get(&id).copied() != Some(next) {
-                classes.insert(id, next);
+            if classes.get(id).copied() != Some(next) {
+                classes.insert(*id, next);
                 changed = true;
             }
-            if needs_formal_union {
-                for (callee, index, class) in call_actuals {
+            if let Some(index) = crate_index {
+                for (callee, arg_idx, class) in call_actuals {
                     if !workset.contains(&callee) {
                         continue;
                     }
-                    if union_string_formal_actual(llbc, callee, index, class, &mut formal_seeds) {
+                    if index
+                        .string_formal_indices
+                        .get(&callee)
+                        .is_some_and(|indices| indices.contains(&arg_idx))
+                        && join_string_formal_seed(callee, arg_idx, class, &mut formal_seeds)
+                    {
                         changed = true;
                     }
-                }
-            }
-        }
-        for site in &call_sites {
-            for (i, arg) in site.args.iter().enumerate() {
-                let class = operand_ty_str_class(llbc, arg);
-                if union_string_formal_actual(llbc, site.callee, i + 1, class, &mut formal_seeds) {
-                    changed = true;
                 }
             }
         }
@@ -24502,20 +24706,16 @@ fn string_return_class_of(
 fn string_formals_are_external(
     llbc: &Llbc,
     fd: &FunDecl,
-    address_taken: &std::collections::HashSet<u64>,
+    address_taken: &rustc_hash::FxHashSet<u64>,
 ) -> bool {
     fd.item_meta.attr_info.public
         || address_taken.contains(&fd.def_id)
         || fd.item_meta.trait_impl_id().is_some()
-        || llbc.iter_trait_decls().any(|td| {
-            td.methods
-                .iter()
-                .any(|method| method.default_id == Some(fd.def_id))
-        })
+        || trait_default_method_ids(llbc).contains(&fd.def_id)
 }
 
 fn worklist_has_private_string_formal(llbc: &Llbc, worklist: &[u64]) -> bool {
-    let no_address_taken = std::collections::HashSet::new();
+    let no_address_taken = rustc_hash::FxHashSet::default();
     for &id in worklist {
         let Some(fd) = llbc.fn_by_id(id) else {
             continue;
@@ -24523,12 +24723,12 @@ fn worklist_has_private_string_formal(llbc: &Llbc, worklist: &[u64]) -> bool {
         if string_formals_are_external(llbc, fd, &no_address_taken) {
             continue;
         }
-        let Some(body) = fd.unstructured_transient() else {
+        let Some(lt) = fd.unstructured_locals_and_terms() else {
             continue;
         };
-        let arg_count = body.locals.arg_count as usize;
+        let arg_count = lt.locals.arg_count as usize;
         for index in 1..=arg_count {
-            let Some(local) = body.locals.locals.get(index) else {
+            let Some(local) = lt.locals.locals.get(index) else {
                 continue;
             };
             if tyref_is_rust_heap_string(&local.ty, llbc) {
@@ -24543,77 +24743,36 @@ fn expand_string_return_callers(
     llbc: &Llbc,
     worklist: &mut Vec<u64>,
     spec: crate::ErrorCarrierSpec<'_>,
+    index: &StringReturnCrateIndex,
 ) {
-    let mut seen: std::collections::HashSet<u64> = worklist.iter().copied().collect();
-    loop {
-        let mut added = false;
-        for fd in llbc.iter_fun_decls() {
-            if seen.contains(&fd.def_id) {
-                continue;
-            }
-            if !output_returns_rust_heap_string(&fd.signature.output, llbc, spec) {
-                continue;
-            }
-            if !fd.has_unstructured_body() {
-                continue;
-            }
-            let Some(body) = fd.unstructured_transient() else {
-                continue;
-            };
-            let mut calls_worklist = false;
-            for_each_regular_fun_call(llbc, &body, |callee| {
-                if seen.contains(&callee) {
-                    calls_worklist = true;
-                }
-            });
-            if calls_worklist {
-                worklist.push(fd.def_id);
-                seen.insert(fd.def_id);
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-}
-
-fn collect_address_taken_funs(llbc: &Llbc) -> std::collections::HashSet<u64> {
-    let mut out = std::collections::HashSet::new();
-    for fd in llbc.iter_fun_decls() {
-        let Some(body) = fd.unstructured_transient() else {
+    let mut seen: rustc_hash::FxHashSet<u64> = worklist.iter().copied().collect();
+    let mut cursor = 0;
+    while cursor < worklist.len() {
+        let callee = worklist[cursor];
+        cursor += 1;
+        let Some(callers) = index.regular_callers_of.get(&callee) else {
             continue;
         };
-        for block in body.body() {
-            for stmt in &block.statements {
-                if let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() {
-                    visit_rvalue_fn_defs(llbc, rvalue, &mut out);
-                }
+        for &caller_id in callers {
+            if seen.contains(&caller_id) {
+                continue;
             }
-            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            let Some(fd) = llbc.fn_by_id(caller_id) else {
                 continue;
             };
-            match &call.func {
-                CallFunc::Regular(reg) => {
-                    if let CallKind::Ptr(v) = &reg.kind
-                        && let Some(id) =
-                            majit_charon_reader::ullbc::const_fn_def_regular_id(llbc, v)
-                    {
-                        out.insert(id);
-                    }
-                }
-                CallFunc::Dynamic(op, _) => visit_operand_fn_def(llbc, op, &mut out),
-                CallFunc::Unknown => {}
+            if !output_returns_rust_heap_string(&fd.signature.output, llbc, spec)
+                || !fd.has_unstructured_body()
+            {
+                continue;
             }
-            for arg in &call.args {
-                visit_operand_fn_def(llbc, arg, &mut out);
+            if seen.insert(caller_id) {
+                worklist.push(caller_id);
             }
         }
     }
-    out
 }
 
-fn visit_rvalue_fn_defs(llbc: &Llbc, rvalue: &Rvalue, out: &mut std::collections::HashSet<u64>) {
+fn visit_rvalue_fn_defs(llbc: &Llbc, rvalue: &Rvalue, out: &mut rustc_hash::FxHashSet<u64>) {
     match rvalue {
         Rvalue::Use(op, _)
         | Rvalue::UnaryOp(_, op)
@@ -24633,65 +24792,20 @@ fn visit_rvalue_fn_defs(llbc: &Llbc, rvalue: &Rvalue, out: &mut std::collections
     }
 }
 
-fn visit_operand_fn_def(llbc: &Llbc, op: &Operand, out: &mut std::collections::HashSet<u64>) {
+fn visit_operand_fn_def(llbc: &Llbc, op: &Operand, out: &mut rustc_hash::FxHashSet<u64>) {
     if let Some(id) = operand_fundef(llbc, op) {
         out.insert(id);
     }
 }
 
-struct RegularCallSite {
-    callee: u64,
-    args: Vec<Operand>,
-}
-
-fn collect_regular_call_sites(
-    llbc: &Llbc,
-    workset: &std::collections::HashSet<u64>,
-) -> Vec<RegularCallSite> {
-    let mut out = Vec::new();
-    for fd in llbc.iter_fun_decls() {
-        if workset.contains(&fd.def_id) {
-            continue;
-        }
-        let Some(body) = fd.unstructured_transient() else {
-            continue;
-        };
-        let forward = forward_reachable_mask(llbc, &body);
-        for (bb_idx, block) in body.body().iter().enumerate() {
-            if !forward.get(bb_idx).copied().unwrap_or(false) || block.is_cleanup {
-                continue;
-            }
-            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
-                continue;
-            };
-            let CallFunc::Regular(reg) = &call.func else {
-                continue;
-            };
-            let Some(callee) = regular_call_fun_decl_id(&reg.kind) else {
-                continue;
-            };
-            if !workset.contains(&callee) {
-                continue;
-            }
-            out.push(RegularCallSite {
-                callee,
-                args: call.args.clone(),
-            });
-        }
-    }
-    out
-}
-
 fn seed_string_formals(
     llbc: &Llbc,
     id: u64,
-    address_taken: &std::collections::HashSet<u64>,
-    formal_seeds: &mut std::collections::HashMap<(u64, usize), StrReturnClass>,
+    body: &Unstructured,
+    address_taken: &rustc_hash::FxHashSet<u64>,
+    formal_seeds: &mut rustc_hash::FxHashMap<(u64, usize), StrReturnClass>,
 ) {
     let Some(fd) = llbc.fn_by_id(id) else {
-        return;
-    };
-    let Some(body) = fd.unstructured_transient() else {
         return;
     };
     let arg_count = body.locals.arg_count as usize;
@@ -24715,25 +24829,12 @@ fn seed_string_formals(
     }
 }
 
-fn union_string_formal_actual(
-    llbc: &Llbc,
+fn join_string_formal_seed(
     callee: u64,
     index: usize,
     class: StrReturnClass,
-    formal_seeds: &mut std::collections::HashMap<(u64, usize), StrReturnClass>,
+    formal_seeds: &mut rustc_hash::FxHashMap<(u64, usize), StrReturnClass>,
 ) -> bool {
-    let Some(fd) = llbc.fn_by_id(callee) else {
-        return false;
-    };
-    let Some(body) = fd.unstructured_transient() else {
-        return false;
-    };
-    let Some(local) = body.locals.locals.get(index) else {
-        return false;
-    };
-    if !tyref_is_rust_heap_string(&local.ty, llbc) {
-        return false;
-    }
     let key = (callee, index);
     let prev = formal_seeds
         .get(&key)
@@ -24763,7 +24864,7 @@ fn string_return_closure(
     spec: crate::ErrorCarrierSpec<'_>,
 ) -> Vec<u64> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut stack = vec![start_id];
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
@@ -24779,14 +24880,29 @@ fn string_return_closure(
             continue;
         }
         out.push(id);
-        let Some(body) = fd.unstructured_transient() else {
+        let Some(lt) = fd.unstructured_locals_and_terms() else {
             continue;
         };
-        for_each_regular_fun_call(llbc, &body, |callee| stack.push(callee));
+        let forward = super::forward_reachable_mask_terms(llbc, &lt.body);
+        for (bb_idx, block) in lt.body.iter().enumerate() {
+            if !forward.get(bb_idx).copied().unwrap_or(false) || block.is_cleanup {
+                continue;
+            }
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+                continue;
+            };
+            let CallFunc::Regular(reg) = &call.func else {
+                continue;
+            };
+            if let Some(callee) = regular_call_fun_decl_id(&reg.kind) {
+                stack.push(callee);
+            }
+        }
     }
     out
 }
 
+#[cfg(test)]
 fn for_each_regular_fun_call(llbc: &Llbc, body: &Unstructured, mut visit: impl FnMut(u64)) {
     let forward = forward_reachable_mask(llbc, body);
     for (bb_idx, block) in body.body().iter().enumerate() {
@@ -24808,12 +24924,10 @@ fn for_each_regular_fun_call(llbc: &Llbc, body: &Unstructured, mut visit: impl F
 fn string_return_class_in_body(
     llbc: &Llbc,
     fd: &FunDecl,
-    classes: &std::collections::HashMap<u64, StrReturnClass>,
-    formal_seeds: &std::collections::HashMap<(u64, usize), StrReturnClass>,
+    body: &Unstructured,
+    classes: &rustc_hash::FxHashMap<u64, StrReturnClass>,
+    formal_seeds: &rustc_hash::FxHashMap<(u64, usize), StrReturnClass>,
 ) -> (StrReturnClass, Vec<(u64, usize, StrReturnClass)>) {
-    let Some(body) = fd.unstructured_transient() else {
-        return (StrReturnClass::Uninit, Vec::new());
-    };
     let n_locals = body.locals.locals.len();
     if n_locals == 0 {
         return (StrReturnClass::Uninit, Vec::new());
@@ -24860,6 +24974,12 @@ fn string_return_class_in_body(
         }
         let mut state = entry[bb].clone();
         for stmt in &body.body()[bb].statements {
+            if !matches!(
+                majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()),
+                Some("Assign" | "StorageLive" | "StorageDead")
+            ) {
+                continue;
+            }
             let Ok(kind) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -25043,7 +25163,7 @@ fn assign_str_class(place: &Place, class: StrReturnClass, state: &mut [StrReturn
 fn call_str_class(
     llbc: &Llbc,
     call: &CallPayload,
-    classes: &std::collections::HashMap<u64, StrReturnClass>,
+    classes: &rustc_hash::FxHashMap<u64, StrReturnClass>,
     state: &[StrReturnClass],
 ) -> StrReturnClass {
     // Opaque `ToString::to_string` of already-STR is a STR source even
@@ -25532,7 +25652,7 @@ pub(in crate::front::mir) fn fieldless_enum_payload_int_ty(
     if !type_decl_is_fieldless_enum(td, llbc) {
         return None;
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = super::consteval::layout_target();
     let layout = harvest_layout_for_target(td, llbc, &target)?;
     layout
         .discriminant_int_type()
@@ -27016,14 +27136,24 @@ pub(in crate::front::mir) fn charon_type_value_to_enum_arg(
 /// published fewer than two structs (`layout::Layout` Opaque beside
 /// `typeobject::Layout`) still uses [`class_identity_spelling`].
 fn intern_suffix_keeps_cast_leaf(llbc: &Llbc, leaf: &str) -> bool {
-    llbc.iter_type_decls()
-        .filter(|td| {
-            matches!(td.kind, TypeDeclKind::Struct(_))
-                && !td.published_struct_copy
-                && td.item_meta.name_path_str().rsplit("::").next() == Some(leaf)
+    llbc_derived(llbc)
+        .dup_struct_cast_leaves
+        .get_or_init(|| {
+            let mut counts: rustc_hash::FxHashMap<&str, usize> = rustc_hash::FxHashMap::default();
+            for td in llbc.iter_type_decls() {
+                if !matches!(td.kind, TypeDeclKind::Struct(_)) || td.published_struct_copy {
+                    continue;
+                }
+                if let Some(l) = td.item_meta.name_path_str().rsplit("::").next() {
+                    *counts.entry(l).or_default() += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .filter_map(|(l, n)| (n >= 2).then(|| l.to_string()))
+                .collect()
         })
-        .count()
-        >= 2
+        .contains(leaf)
 }
 
 /// Option/Result intern-suffix head when the TypeDecl is rpath `s_Str0`
@@ -27042,8 +27172,8 @@ fn crate_stripped_os_path_or_oparg_head(name_path: &str) -> Option<String> {
 /// the same key as its minted class, or a bare leaf collides with another
 /// declaration.
 fn marked_exception_ast_name(llbc: &Llbc, name_path: &str) -> Option<String> {
-    let canon = strip_crate_prefix(name_path);
-    let hint = exception_class_hint_for_paths(llbc_exception_class_hints(llbc), name_path, &canon)?;
+    let canon = strip_crate_prefix_str(name_path);
+    let hint = exception_class_hint_for_paths(llbc_exception_class_hints(llbc), name_path, canon)?;
     Some(crate::front::llbc_hints::exception_class_key(
         &hint.enum_path,
         None,
@@ -28792,13 +28922,12 @@ pub(in crate::front::mir) fn trait_ref_decl_id(
 /// so `register_function_graph_alias` (lib.rs) can walk
 /// `{bare, crate::*, pyre_interpreter::*, pyre_object::*, jit_artifact::*}`
 /// aliases off the same `func.name`.
+pub(crate) fn strip_crate_prefix_str(path: &str) -> &str {
+    path.split_once("::").map_or(path, |(_, rest)| rest)
+}
+
 pub(crate) fn strip_crate_prefix(path: &str) -> String {
-    match path.split_once("::") {
-        Some((_crate, rest)) => rest.to_string(),
-        // single-segment name (rare — top-level item without crate
-        // prefix in some Charon outputs): leave as-is.
-        None => path.to_string(),
-    }
+    strip_crate_prefix_str(path).to_string()
 }
 
 /// Production exception carrier (`error.rs PyError`). `OperationError`

@@ -83,9 +83,9 @@ struct Host {
     /// executed this run. Per-store (not a global static): the increment sites
     /// already hold the `Caller<Host>`, and the runner is single-threaded.
     jit_compile_count: u64,
-    /// `PYRE_WASM_JIT_STATS` diagnostic: total wall time spent inside
-    /// `Module::new` (wasmtime Cranelift-compiling guest-emitted trace
-    /// modules), in nanoseconds. Isolates host-compile latency — the warmup
+    trace_compiler: majit_backend_wasm_host::TraceCompiler,
+    /// `PYRE_WASM_JIT_STATS` diagnostic: total wall time compiling trace
+    /// modules, including template lookup, in nanoseconds. Isolates host-compile latency — the warmup
     /// tax — from steady-state execution.
     jit_compile_time_ns: u128,
     /// Bytes of trace-module wasm handed to `Module::new`. With
@@ -1996,7 +1996,12 @@ fn jit_compile_trace(
     let engine = caller.engine().clone();
     caller.data_mut().jit_compile_bytes += bytes.len() as u64;
     let compile_start = std::time::Instant::now();
-    let module_result = Module::new(&engine, &bytes);
+    // The profiler maps each module back to a unique trace slot.
+    let module_result = if caller.data().guest_profiler.is_some() {
+        Module::new(&engine, &bytes).map(|module| (module, vec![]))
+    } else {
+        caller.data_mut().trace_compiler.compile(&engine, &bytes)
+    };
     let compile_elapsed = compile_start.elapsed();
     caller.data_mut().jit_compile_time_ns += compile_elapsed.as_nanos();
     // Diagnostic: PYRE_WASM_COMPILE_CENSUS=1 reports each cranelift compile
@@ -2011,7 +2016,7 @@ fn jit_compile_trace(
             compile_elapsed.as_secs_f64() * 1e3
         );
     }
-    let module = match module_result {
+    let (module, constants) = match module_result {
         Ok(m) => m,
         Err(e) => {
             if std::env::var_os("PYRE_WASM_DUMP_BAD_TRACE").is_some() {
@@ -2027,10 +2032,12 @@ fn jit_compile_trace(
         }
     };
 
-    let (trace, trace_wide, instance) =
-        majit_backend_wasm_host::instantiate(caller, &module, |caller, frame, offset| {
-            jit_call_trampoline(caller, frame, offset, "trace")
-        })?;
+    let (trace, trace_wide, instance) = majit_backend_wasm_host::instantiate_with_constants(
+        caller,
+        &module,
+        constants,
+        |caller, frame, offset| jit_call_trampoline(caller, frame, offset, "trace"),
+    )?;
     if std::env::var_os("PYRE_WASM_DUMP_ALL_TRACES").is_some() {
         let trace_id = instance
             .get_global(&mut *caller, "trace_entry_census_id")

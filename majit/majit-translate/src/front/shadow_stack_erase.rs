@@ -419,6 +419,9 @@ fn close_use_copies(body: &Unstructured, llbc: &Llbc, seeds: &mut HashSet<usize>
                 continue;
             }
             for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
                 let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
                 };
@@ -489,6 +492,9 @@ fn body_ctor_raw_field(body: &Unstructured, llbc: &Llbc) -> Option<(u64, u64, us
             continue;
         }
         for stmt in &block.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -561,6 +567,9 @@ fn body_drop_raw_field(body: &Unstructured, llbc: &Llbc) -> Option<(u64, u64)> {
             continue;
         }
         for stmt in &block.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -594,6 +603,9 @@ fn body_drop_raw_field(body: &Unstructured, llbc: &Llbc) -> Option<(u64, u64)> {
                 continue;
             }
             for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
                 let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
                 };
@@ -822,6 +834,9 @@ fn wrap_src_local(body: &Unstructured, llbc: &Llbc, dest: usize) -> Option<usize
     let mut found = None;
     for block in body.body() {
         for stmt in &block.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -1403,6 +1418,9 @@ fn raw_value_erase(body: &Unstructured, llbc: &Llbc) -> RawValueErase {
                 continue;
             }
             for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
                 let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
                 };
@@ -6774,6 +6792,9 @@ fn analyze_in(
             continue;
         }
         for stmt in &block.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
                 && let Some(dest) = place_local(place)
             {
@@ -7226,6 +7247,18 @@ fn analyze_in(
 
 fn leaf_unmodeled_for_erase(leaf: Leaf) -> bool {
     matches!(leaf, Leaf::Unmodeled)
+}
+
+fn ty_is_root_scope_or_rooted_items(ty: &TyRef, llbc: &Llbc) -> bool {
+    super::output_adt_def_id_free(ty, llbc)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|t| {
+            let path = t.item_meta.name_path_str();
+            super::gc_root_scope_type_path(path)
+                || super::gc_rooted_items_type_path(path)
+                || (path.rsplit("::").next() == Some("RootedItems")
+                    && path.split("::").any(|s| s == super::ROOT_SCOPE_MODULE))
+        })
 }
 
 fn is_rooted_items_local(body: &Unstructured, llbc: &Llbc, local: usize) -> bool {
@@ -7775,6 +7808,9 @@ fn incoming_slice_root(
                 continue;
             }
             for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
                 let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
                 };
@@ -7966,6 +8002,9 @@ fn leftover_dummy_k_index(
         let mut found: Option<&Rvalue> = None;
         for block in body.body() {
             for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
                 let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
                 };
@@ -8057,6 +8096,9 @@ fn unique_use_origins(
             continue;
         }
         for stmt in &block.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -9724,6 +9766,9 @@ fn drop_receiver_index_copies(body: &Unstructured) -> (HashSet<usize>, HashSet<u
         changed = false;
         for block in body.body() {
             for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
                 let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
                 };
@@ -9791,6 +9836,9 @@ fn owned_scope_receiver_locals(
                 continue;
             }
             for stmt in &block.statements {
+                if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                    continue;
+                }
                 let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
                 };
@@ -9897,12 +9945,12 @@ fn body_is_depth_neutral(
 
 fn clear_tracked(
     dest: usize,
-    params: &mut HashMap<usize, u8>,
-    param_pairs: &mut HashMap<usize, u8>,
-    indices: &mut HashMap<usize, Depth>,
-    pairs: &mut HashMap<usize, Depth>,
-    field_indices: &mut HashMap<(usize, u64), Depth>,
-    field_params: &mut HashMap<(usize, u64), u8>,
+    params: &mut rustc_hash::FxHashMap<usize, u8>,
+    param_pairs: &mut rustc_hash::FxHashMap<usize, u8>,
+    indices: &mut rustc_hash::FxHashMap<usize, Depth>,
+    pairs: &mut rustc_hash::FxHashMap<usize, Depth>,
+    field_indices: &mut rustc_hash::FxHashMap<(usize, u64), Depth>,
+    field_params: &mut rustc_hash::FxHashMap<(usize, u64), u8>,
 ) {
     params.remove(&dest);
     param_pairs.remove(&dest);
@@ -9915,8 +9963,8 @@ fn clear_tracked(
 fn copy_field_maps(
     src: usize,
     dest: usize,
-    field_indices: &mut HashMap<(usize, u64), Depth>,
-    field_params: &mut HashMap<(usize, u64), u8>,
+    field_indices: &mut rustc_hash::FxHashMap<(usize, u64), Depth>,
+    field_params: &mut rustc_hash::FxHashMap<(usize, u64), u8>,
 ) {
     let idx: Vec<(u64, Depth)> = field_indices
         .iter()
@@ -9941,9 +9989,9 @@ fn copy_field_maps(
 /// treats `reload_import(k)` as Get of an own index (`shadowstack.py`
 /// `push_roots`), not ParamSlots of the relative addend.
 fn harvest_own_index_specials(
-    indices: &HashMap<usize, Depth>,
-    pairs: &HashMap<usize, Depth>,
-    slice_bases: &HashSet<usize>,
+    indices: &rustc_hash::FxHashMap<usize, Depth>,
+    pairs: &rustc_hash::FxHashMap<usize, Depth>,
+    slice_bases: &rustc_hash::FxHashSet<usize>,
 ) -> HashMap<usize, Special> {
     let mut specials = HashMap::new();
     for (&local, &d) in indices {
@@ -10015,6 +10063,9 @@ fn stack_walk_with_getters(
             continue;
         }
         for stmt in &block.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
                 && let Some(dest) = place_local(place)
             {
@@ -10034,15 +10085,17 @@ fn stack_walk_with_getters(
     // path into each block, innermost last; the per-path counterpart of
     // `analyze`'s `open`.
     let mut open_in: Vec<Option<Vec<usize>>> = vec![None; n_blocks];
-    let mut guards: HashMap<usize, Depth> = HashMap::new();
-    let mut aliases: HashMap<usize, usize> = HashMap::new();
-    let mut indices: HashMap<usize, Depth> = HashMap::new();
-    let mut pairs: HashMap<usize, Depth> = HashMap::new();
-    let mut params: HashMap<usize, u8> = HashMap::new();
-    let mut param_pairs: HashMap<usize, u8> = HashMap::new();
-    let mut field_indices: HashMap<(usize, u64), Depth> = HashMap::new();
-    let mut field_params: HashMap<(usize, u64), u8> = HashMap::new();
-    let mut slice_bases: HashSet<usize> = HashSet::new();
+    let mut guards: rustc_hash::FxHashMap<usize, Depth> = rustc_hash::FxHashMap::default();
+    let mut aliases: rustc_hash::FxHashMap<usize, usize> = rustc_hash::FxHashMap::default();
+    let mut indices: rustc_hash::FxHashMap<usize, Depth> = rustc_hash::FxHashMap::default();
+    let mut pairs: rustc_hash::FxHashMap<usize, Depth> = rustc_hash::FxHashMap::default();
+    let mut params: rustc_hash::FxHashMap<usize, u8> = rustc_hash::FxHashMap::default();
+    let mut param_pairs: rustc_hash::FxHashMap<usize, u8> = rustc_hash::FxHashMap::default();
+    let mut field_indices: rustc_hash::FxHashMap<(usize, u64), Depth> =
+        rustc_hash::FxHashMap::default();
+    let mut field_params: rustc_hash::FxHashMap<(usize, u64), u8> =
+        rustc_hash::FxHashMap::default();
+    let mut slice_bases: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
     let arg_count = body.locals.arg_count as usize;
     for i in 1..=arg_count {
         if let Ok(p) = u8::try_from(i - 1) {
@@ -10085,6 +10138,9 @@ fn stack_walk_with_getters(
         let mut open: Vec<usize> = open_in[bb].clone().unwrap_or_default();
         let block = &body.body()[bb];
         for stmt in &block.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -10760,8 +10816,8 @@ fn add_unsigned_index(k: Depth, other: &Operand, llbc: &Llbc) -> Depth {
 
 fn accept_index(
     local: usize,
-    indices: &HashMap<usize, Depth>,
-    params: &HashMap<usize, u8>,
+    indices: &rustc_hash::FxHashMap<usize, Depth>,
+    params: &rustc_hash::FxHashMap<usize, u8>,
     param_slots: &mut Vec<u8>,
 ) -> bool {
     if let Some(d) = indices.get(&local) {
@@ -10897,7 +10953,7 @@ fn discover_stack_effects(
         .iter()
         .map(|fd| super::scope_owner_identity(llbc, fd))
         .collect();
-    let mut intern: HashMap<&str, u32> = HashMap::new();
+    let mut intern: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
     let mut intern_of: Vec<u32> = Vec::with_capacity(fds.len());
     for identity in &identities {
         let id = if let Some(&id) = intern.get(identity.as_str()) {
@@ -10911,42 +10967,117 @@ fn discover_stack_effects(
     }
     let nclass = intern.len();
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); nclass];
+    let mut local_callees: Vec<Vec<u32>> = vec![Vec::new(); fds.len()];
+    let mut inert_seed = vec![false; fds.len()];
+    let mut class_members_remaining = vec![0usize; nclass];
+    for &cid in &intern_of {
+        class_members_remaining[cid as usize] += 1;
+    }
     // Concrete assignment, including resolved None. Missing is only the
     // pre-init state; lookup must not revive `bottom` (`returns_index`)
     // for a body already joined to None.
     let mut class: Vec<CalleeEffect> = vec![CalleeEffect::bottom(); nclass];
     let mut last_walk: Vec<Option<(Vec<(u32, CalleeEffect)>, CalleeEffect, bool)>> =
         vec![None; fds.len()];
-    let mut fd_intern: HashMap<u64, u32> = HashMap::with_capacity(fds.len());
+    let mut fd_intern: rustc_hash::FxHashMap<u64, u32> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(fds.len(), Default::default());
     for (i, fd) in fds.iter().enumerate() {
         fd_intern.insert(fd.def_id, intern_of[i]);
     }
+    // Pre-scan terminators and local types only so bodies that cannot touch
+    // shadow-stack primitives (and sit outside any cycle) never deserialize
+    // their statement arrays.
     for (i, fd) in fds.iter().enumerate() {
-        let Some(body) = fd.unstructured_shared() else {
+        if is_origportal_alias_fd(llbc, fd) {
+            inert_seed[i] = true;
+            continue;
+        }
+        let Some(body) = fd.unstructured_locals_and_terms() else {
+            inert_seed[i] = true;
             continue;
         };
-        let forward_blocks = super::forward_reachable_mask(llbc, &body);
-        for (bb_idx, block) in body.body().iter().enumerate() {
-            if !forward_blocks[bb_idx] {
-                continue;
-            }
-            if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-                && let Some(callee) = callee_fun_decl(call, llbc)
-            {
-                let callee_id = if let Some(&id) = fd_intern.get(&callee.def_id) {
-                    Some(id)
-                } else {
-                    let identity = super::scope_owner_identity(llbc, callee);
-                    match intern.get(identity.as_str()).copied() {
-                        Some(id) => {
-                            fd_intern.insert(callee.def_id, id);
-                            Some(id)
-                        }
-                        None => None,
+        let has_root_local = body
+            .locals
+            .locals
+            .iter()
+            .any(|l| ty_is_root_scope_or_rooted_items(&l.ty, llbc));
+        let mut can_be_inert = !has_root_local;
+        if !body.body.is_empty() {
+            let forward_blocks = super::forward_reachable_mask_terms(llbc, &body.body);
+            for (bb_idx, block) in body.body.iter().enumerate() {
+                if !forward_blocks[bb_idx] {
+                    continue;
+                }
+                if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) {
+                    if can_be_inert && classify_call(call, llbc).is_some() {
+                        can_be_inert = false;
                     }
-                };
-                if let Some(id) = callee_id {
-                    callers[id as usize].push(i);
+                    if let Some(callee) = callee_fun_decl(call, llbc) {
+                        if is_origportal_alias_fd(llbc, callee) {
+                            continue;
+                        }
+                        let callee_id = if let Some(&id) = fd_intern.get(&callee.def_id) {
+                            Some(id)
+                        } else {
+                            let identity = super::scope_owner_identity(llbc, callee);
+                            match intern.get(identity.as_str()).copied() {
+                                Some(id) => {
+                                    fd_intern.insert(callee.def_id, id);
+                                    Some(id)
+                                }
+                                None => {
+                                    if can_be_inert && !callee_effect_of(llbc, &identity).is_none()
+                                    {
+                                        can_be_inert = false;
+                                    }
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(id) = callee_id {
+                            callers[id as usize].push(i);
+                            if can_be_inert {
+                                local_callees[i].push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if can_be_inert {
+            local_callees[i].sort_unstable();
+            local_callees[i].dedup();
+            inert_seed[i] = true;
+        } else {
+            local_callees[i].clear();
+        }
+    }
+    for caller_list in &mut callers {
+        caller_list.sort_unstable();
+        caller_list.dedup();
+    }
+    // Sound DAG bottom-up Kahn peeling: never peel cycles because
+    // `CalleeEffect::bottom()` has `returns_index = true`.
+    let mut unresolved_callees: Vec<usize> = local_callees.iter().map(Vec::len).collect();
+    let mut proven_inert_fd = vec![false; fds.len()];
+    let mut inert_queue: VecDeque<usize> = VecDeque::new();
+    for i in 0..fds.len() {
+        if inert_seed[i] && unresolved_callees[i] == 0 {
+            inert_queue.push_back(i);
+        }
+    }
+    while let Some(i) = inert_queue.pop_front() {
+        proven_inert_fd[i] = true;
+        let cid = intern_of[i] as usize;
+        class_members_remaining[cid] -= 1;
+        if class_members_remaining[cid] == 0 {
+            class[cid] = CalleeEffect::none();
+            for &caller in &callers[cid] {
+                if inert_seed[caller] {
+                    unresolved_callees[caller] -= 1;
+                    if unresolved_callees[caller] == 0 {
+                        inert_queue.push_back(caller);
+                    }
                 }
             }
         }
@@ -10955,8 +11086,10 @@ fn discover_stack_effects(
     let mut queued = vec![false; fds.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
     for i in 0..fds.len() {
-        queued[i] = true;
-        queue.push_back(i);
+        if !proven_inert_fd[i] {
+            queued[i] = true;
+            queue.push_back(i);
+        }
     }
     let mut pops = 0usize;
     let mut walks = 0usize;
@@ -13290,6 +13423,80 @@ mod tests {
             "cycle must keep returns_index: ret={ret:?} sens={sens:?} obs={obs:?}"
         );
         assert!(obs.is_empty(), "obs={obs:?}");
+    }
+
+    #[test]
+    fn inert_dag_peels_leaves_and_keeps_root_scope_local_body() {
+        let root_scope_ty = root_scope_adt();
+        let unit_ty = json!({
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()}
+        });
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [null, root_scope_type_decl()],
+                "fun_decls": [
+                    null,
+                    opaque_fun(
+                        1,
+                        &["other", "inert_leaf"],
+                        unstructured_fun_body(1, vec![bb(json!("Return"))]),
+                    ),
+                    opaque_fun(
+                        2,
+                        &["other", "inert_caller"],
+                        unstructured_fun_body(
+                            2,
+                            vec![bb(call_fun(1, vec![], 1, 1)), bb(json!("Return"))],
+                        ),
+                    ),
+                    opaque_fun(
+                        3,
+                        &["other", "root_drop_no_call"],
+                        json!({
+                            "Unstructured": {
+                                "locals": {
+                                    "arg_count": 1,
+                                    "locals": [
+                                        {"index": 0, "name": null, "span": span(), "ty": unit_ty},
+                                        {"index": 1, "name": "g", "span": span(), "ty": root_scope_ty}
+                                    ]
+                                },
+                                "body": [
+                                    bb(drop_local(1, 1)),
+                                    bb(json!("Return"))
+                                ],
+                                "span": span()
+                            }
+                        }),
+                    )
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        let (sens, leaves, params, ret, obs, neutrals) = discover_stack_effects(&llbc);
+        assert!(
+            sens.iter().any(|id| id.contains("root_drop_no_call")),
+            "root-scope local drop without Call must NOT be peeled as inert: sens={sens:?}"
+        );
+        assert!(
+            leaves.iter().any(|id| id.contains("root_drop_no_call")),
+            "leaves={leaves:?}"
+        );
+        assert!(
+            obs.iter().any(|id| id.contains("root_drop_no_call")),
+            "root-scope local drop without Call must observe: obs={obs:?}"
+        );
+        assert!(
+            !sens.iter().any(|id| id.contains("inert_"))
+                && !obs.iter().any(|id| id.contains("inert_")),
+            "inert DAG must stay clean: sens={sens:?} obs={obs:?}"
+        );
+        assert!(params.is_empty(), "params={params:?}");
+        assert!(ret.is_empty(), "ret={ret:?}");
+        assert!(neutrals.is_empty(), "neutrals={neutrals:?}");
     }
 
     #[test]

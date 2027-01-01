@@ -3081,11 +3081,6 @@ pub struct BlackholeInterpBuilder {
     /// recopying the six `__init__` slots (`blackhole.py`
     /// `BlackholeInterpBuilder.acquire_interp`).
     shared_fields_gen: u32,
-    /// Portal `StateFieldLayout`, constant for the driver that owns this
-    /// builder. `blackhole_from_resumedata` copies it onto the first
-    /// acquired (outermost) interp. Inlined frames keep whatever the
-    /// pooled object already holds; they do not dispatch `state_field` ops.
-    pub(crate) state_field_layout: StateFieldLayout,
 }
 
 impl Default for BlackholeInterpBuilder {
@@ -3163,7 +3158,6 @@ impl BlackholeInterpBuilder {
             ]),
             jitdrivers_sd: std::sync::Arc::from([] as [BhJitDriverSd; 0]),
             shared_fields_gen: 0,
-            state_field_layout: StateFieldLayout::default(),
         }
     }
 
@@ -7571,10 +7565,8 @@ mod tests {
             );
         }
 
-        /// `state_field_layout` is written by the builder/seating copy
-        /// (`blackhole_from_resumedata` copies `builder.state_field_layout`
-        /// onto the first acquired interp). `release_interp` does not
-        /// default it.
+        /// `blackhole_from_resumedata` installs the current portal's layout
+        /// on the first acquired interpreter. Release leaves it alone.
         #[test]
         fn release_interp_leaves_state_field_layout_on_the_pooled_interp() {
             let _test_gil = crate::test_gil();

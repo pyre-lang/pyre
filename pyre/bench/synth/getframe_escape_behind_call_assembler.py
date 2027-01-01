@@ -7,6 +7,7 @@
 # The two hot run_gen guards account for 71,300 failures, matching the
 # forced frames. Other guards include the name comparison traced through
 # FrameLocalsProxy.locals_plus_value when gen reads its second local.
+# The vable escape still aborts exactly once, as on PyPy.
 # A minor collection can still move a JitCounter decay relative to a
 # bridge threshold (counter.py invoke_after_minor_collection).
 # pyre-check: jitstats-band=bridges_compiled=1,guard_failures=8

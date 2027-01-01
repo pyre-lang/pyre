@@ -24,7 +24,7 @@
 //! - `join_blocks` is not run between the rounds: the passes behind this one
 //!   expect the block that the front ends at each call.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -42,7 +42,7 @@ use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::rtyper::lltypesystem::opimpl::get_op_impl;
 
 /// The Variables that are a `Constant` to upstream, with their values.
-type KnownConstants = HashMap<Variable, Known>;
+type KnownConstants = FxHashMap<Variable, Known>;
 
 /// What such a `Constant` holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -450,7 +450,7 @@ fn exitswitch_type(
     vexit: &Variable,
 ) -> Option<ValueType> {
     let mut found = None;
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut pending = vec![(block, vexit.clone())];
     while let Some((block, v)) = pending.pop() {
         if !seen.insert((block, v.id())) {
@@ -605,7 +605,7 @@ fn pass_constants(
             *arg = constant;
         }
     }
-    let mut read: HashSet<Variable> = block
+    let mut read: FxHashSet<Variable> = block
         .operations
         .iter()
         .flat_map(|op| op_variable_refs(&op.kind))
@@ -695,7 +695,7 @@ fn constant_inputargs(
 )]
 fn known_constants(graph: &FunctionGraph) -> KnownConstants {
     let entries = entry_links(graph);
-    let mut known = KnownConstants::new();
+    let mut known = KnownConstants::default();
     loop {
         let before = known.len();
         for block in &graph.blocks {
@@ -1000,7 +1000,7 @@ enum FoldedLink {
     /// exception exits.
     Rewire(BlockId, Vec<LinkArg>),
     /// They decide the operations before this position.
-    Split(usize, HashMap<Variable, LinkArg>),
+    Split(usize, FxHashMap<Variable, LinkArg>),
 }
 
 /// `complete_constants`: `constants` maps some Variables of `link.target` to
@@ -1012,7 +1012,7 @@ enum FoldedLink {
 fn complete_constants(
     graph: &FunctionGraph,
     link: &Link,
-    constants: &mut HashMap<Variable, LinkArg>,
+    constants: &mut FxHashMap<Variable, LinkArg>,
 ) {
     let inputargs = &graph.block(link.target).inputargs;
     for (v1, v2) in link.args.iter().zip(inputargs) {
@@ -1038,7 +1038,7 @@ fn prepare_constant_fold_link(
 ) -> Option<FoldedLink> {
     let link = &graph.block(source).exits[exit];
     let block = graph.block(link.target);
-    let mut values = KnownConstants::new();
+    let mut values = KnownConstants::default();
     for (slot, inputarg) in block.inputargs.iter().enumerate() {
         if let Some(value) = constant_of(&link.args[slot], known) {
             values.insert(inputarg.clone(), value);
@@ -1048,7 +1048,7 @@ fn prepare_constant_fold_link(
         return None;
     }
 
-    let mut constants: HashMap<Variable, LinkArg> = HashMap::new();
+    let mut constants: FxHashMap<Variable, LinkArg> = FxHashMap::default();
 
     // `fold_op_list(block, constants, exit_early=True)`
     let mut operations = block.operations.as_slice();
@@ -1200,7 +1200,7 @@ fn prepare_constant_fold_link(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn substitute(args: &[LinkArg], constants: &HashMap<Variable, LinkArg>) -> Vec<LinkArg> {
+fn substitute(args: &[LinkArg], constants: &FxHashMap<Variable, LinkArg>) -> Vec<LinkArg> {
     args.iter()
         .map(|arg| match arg {
             LinkArg::Value(v) => constants.get(v).unwrap_or(arg).clone(),
@@ -1210,7 +1210,7 @@ fn substitute(args: &[LinkArg], constants: &HashMap<Variable, LinkArg>) -> Vec<L
 }
 
 /// A link into a block to be split: the position, the link, and its constants.
-type Split = (usize, (BlockId, usize), HashMap<Variable, LinkArg>);
+type Split = (usize, (BlockId, usize), FxHashMap<Variable, LinkArg>);
 
 /// What one round of [`constant_fold_links`] did.
 struct FoldedLinks {
@@ -1274,7 +1274,7 @@ fn rewire_links(
     splitblocks: Vec<(BlockId, Vec<Split>)>,
 ) {
     // A split moves the exits of a block to its second part.
-    let mut moved: HashMap<BlockId, BlockId> = HashMap::new();
+    let mut moved: FxHashMap<BlockId, BlockId> = FxHashMap::default();
     for (block, mut splits) in splitblocks {
         splits.sort_by_key(|&(position, link, _)| std::cmp::Reverse((position, link.0.0, link.1)));
         for (position, (source, exit), mut constants) in splits {
@@ -1359,7 +1359,7 @@ pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
         ssa_to_ssi(graph);
         ssi = is_ssi(graph);
     }
-    let mut known = KnownConstants::new();
+    let mut known = KnownConstants::default();
     for block in iterblocks_of_all_entries(graph) {
         let mut constants = Vec::new();
         fold_block(graph, &mut known, block, &mut constants);
@@ -2234,7 +2234,7 @@ mod tests {
             .collect();
         graph.set_control_flow_metadata(join, Some(ExitSwitch::Value(vexit)), exits);
 
-        let mut known = KnownConstants::new();
+        let mut known = KnownConstants::default();
         fold_block(&mut graph, &mut known, entry, &mut Vec::new());
         assert!(constant_diffuse(&mut graph, &mut known).changed);
         assert_eq!(known.get(&k), Some(&Known::Value(ConstValue::Int(7))));
@@ -2383,7 +2383,7 @@ mod tests {
         // Switch on the inputarg itself: nothing in the block folds.
         graph.block_mut(join).operations.pop();
         graph.block_mut(join).exitswitch = Some(ExitSwitch::Value(args[0].clone()));
-        let mut known = KnownConstants::new();
+        let mut known = KnownConstants::default();
         known.insert(
             graph.block(entry).operations[0].result.clone().unwrap(),
             Known::Value(ConstValue::Bool(true)),
@@ -2505,7 +2505,7 @@ mod tests {
             }));
         }
         let read = known_constants(&graph).get(&user_args[0]).cloned();
-        let mut known = KnownConstants::new();
+        let mut known = KnownConstants::default();
         constant_diffuse(&mut graph, &mut known);
         let written = known.get(&user_args[0]).cloned();
         assert_eq!(read, written);
