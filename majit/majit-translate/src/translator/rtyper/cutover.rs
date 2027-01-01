@@ -29530,6 +29530,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_gcarray_tuple_preserves_scalar_item_types() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+
+        let registry = CallRegistry::new(Rc::new(Bookkeeper::new()));
+        let key = FunctionPathKey::from_segments(["nested_arrays"]);
+        let mut graph = LegacyGraph::new("nested_arrays");
+        for outer in ["ref", "raw:CCHARP"] {
+            let token = format!("Tuple<{outer},Tuple<GcArray<i64>,GcArray<f64>>>");
+            assert!(residual_return_shell(Some(&token)).is_some(), "{token}");
+            graph.return_type = Some(token.clone());
+            let Some((_, SomeValue::Tuple(result))) =
+                residual_registration_from_graph(&registry, &key, &graph)
+            else {
+                panic!("expected tuple for {token}");
+            };
+            let [_, SomeValue::Tuple(pair)] = result.items.as_slice() else {
+                panic!("expected nested tuple for {token}");
+            };
+            assert_eq!(pair.items.len(), 2);
+            for (item, expected) in pair
+                .items
+                .iter()
+                .zip([LowLevelType::Signed, LowLevelType::Float])
+            {
+                let SomeValue::Ptr(ptr) = item else {
+                    panic!("expected array pointer, got {item:?}");
+                };
+                let PtrTarget::Array(array) = &ptr.ll_ptrtype.TO else {
+                    panic!("expected GcArray, got {ptr:?}");
+                };
+                assert_eq!(array.OF, expected);
+            }
+        }
+    }
+
+    #[test]
     fn mixed_raw_and_gcarray_wrapper_tuple_decodes_the_list_item() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::annotator::model::SomeValue;
