@@ -30,6 +30,7 @@ pub type Bytecode = [u8];
 const OP_NOP: u8 = 0;
 const OP_DOUBLE: u8 = 1;
 const OP_VOID: u8 = 2;
+const OP_CONSTANT: u8 = 3;
 
 /// The callee the fixture inline-calls. Its body is what the host would have
 /// deserialized, so it is spelled here the way the blob spells it: a committed
@@ -44,7 +45,19 @@ fn build_time_table() -> &'static EmbeddedJitCodeTable {
         let filler = canonical_jitcode("pipeline_filler", 0);
         let callee = canonical_jitcode("pipeline_double", 1);
         let void_callee = canonical_void_jitcode("pipeline_void", 2);
-        let table = EmbeddedJitCodeTable::materialize(&[filler, callee, void_callee], Vec::new());
+        // assembler.py USE_C_FORM can leave a constant return as the last
+        // block of a helper, as in aheui's band_div_raw zero-divisor exit.
+        let constant = majit_jitcode::jitcode::JitCode::new("pipeline_constant");
+        constant.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code: vec![majit_metainterp::jitcode::insns::BC_INT_RETURN_C, 0],
+            c_num_regs_i: 1,
+            ..Default::default()
+        });
+        constant.set_index(3);
+        let table = EmbeddedJitCodeTable::materialize(
+            &[filler, callee, void_callee, Arc::new(constant)],
+            Vec::new(),
+        );
         table.install_as_global_pool();
         table
     })
@@ -94,6 +107,10 @@ fn pipeline_double(value: i64) -> i64 {
 
 fn pipeline_void() {}
 
+fn pipeline_constant(_value: i64) -> i64 {
+    0
+}
+
 struct DoublingState {
     a: i64,
 }
@@ -106,6 +123,7 @@ struct DoublingState {
     calls = {
         pipeline_double => inline_pipeline_int,
         pipeline_void => inline_pipeline_void,
+        pipeline_constant => inline_pipeline_int,
     },
 )]
 #[allow(unused_assignments, unused_variables)]
@@ -127,6 +145,7 @@ fn doubling_interp(program: &Bytecode, threshold: u32) -> i64 {
             OP_NOP => {}
             OP_DOUBLE => state.a = pipeline_double(state.a),
             OP_VOID => pipeline_void(),
+            OP_CONSTANT => state.a = pipeline_constant(state.a),
             _ => break,
         }
     }
@@ -208,6 +227,10 @@ fn the_dispatch_jitcode_inline_calls_the_build_time_callee() {
     );
     let reached = reachable(&dispatch);
     let names: Vec<&str> = reached.iter().map(|jc| jc.name()).collect();
+    assert!(
+        names.contains(&"pipeline_constant"),
+        "int_return/c must keep the arm traceable, reached {names:?}",
+    );
     assert!(
         names.contains(&"pipeline_double"),
         "`inline_pipeline_int` must splice the host-resolved callee somewhere \

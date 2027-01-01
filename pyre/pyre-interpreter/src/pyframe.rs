@@ -3864,8 +3864,6 @@ pub fn code_flags_make_generator(flags: crate::CodeFlags) -> bool {
     )
 }
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame.fget_getdictscope`.
-///
 /// `GetSetProperty(PyFrame.fget_getdictscope)` binds this as `fget`.  The
 /// residual `jit_force_virtualizable` is the `replace_force_virtualizable_with_call`
 /// half; `jtransform.py rewrite_op_jit_force_virtualizable` deletes it from
@@ -3883,16 +3881,38 @@ pub fn code_flags_make_generator(flags: crate::CodeFlags) -> bool {
 /// the same reason, and `jit_fnaddr.rs`
 /// `every_builtin_wrapper_descriptor_carries_the_family_prefix` is the census
 /// that keeps them there.
-pub fn __majit_wrap_descr_typecheck_fget_getdictscope(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_locals(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(frame_fget_f_locals)
+    ));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
     let anchor = unsafe { crate::eval::FrameAnchor::from_raw(f) };
     crate::executioncontext::jit_force_virtualizable(anchor.live());
     unsafe { &mut *anchor.live() }.fget_getdictscope()
+}
+
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_FRAME_FGET_F_LOCALS,
+    Get,
+    frame_fget_f_locals
+);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame.fget_getdictscope`.
+pub fn __majit_wrap_descr_typecheck_fget_getdictscope(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_locals(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
 }
 
 /// Publish a hand-written frame getset wrapper in the same immutable function
@@ -3916,8 +3936,6 @@ register_frame_builtin_wrapper!(
     __majit_wrap_descr_typecheck_fget_getdictscope
 );
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_code`.
-///
 /// `GetSetProperty` binds this as its `fget` for `f_code`.
 ///
 /// No force marker, although `pycode` IS one of the redirected fields
@@ -3947,10 +3965,12 @@ register_frame_builtin_wrapper!(
 /// `loop:hot` and `root:rec` — each of them a `tb_frame.f_code` or
 /// `frame.f_code` read from interpreted code nested inside a residual call,
 /// which is where the marker forces the caller's live virtualizable.
-pub fn __majit_wrap_descr_typecheck_fget_f_code(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_code(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(frame_fget_f_code)));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
@@ -3958,18 +3978,34 @@ pub fn __majit_wrap_descr_typecheck_fget_f_code(
     Ok(unsafe { &*anchor.live() }.fget_f_code())
 }
 
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FRAME_FGET_F_CODE, Get, frame_fget_f_code);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_code`.
+pub fn __majit_wrap_descr_typecheck_fget_f_code(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_code(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
+}
+
 register_frame_builtin_wrapper!(
     __majit_builtin_wrapper_target_fget_f_code,
     __majit_wrap_descr_typecheck_fget_f_code
 );
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::get_w_globals`.
-///
 /// `GetSetProperty` binds this as its `fget` for `f_globals`.
-pub fn __majit_wrap_descr_typecheck_get_w_globals(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_globals(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(frame_fget_f_globals)
+    ));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
@@ -3981,6 +4017,22 @@ pub fn __majit_wrap_descr_typecheck_get_w_globals(
     } else {
         w
     })
+}
+
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_FRAME_FGET_F_GLOBALS,
+    Get,
+    frame_fget_f_globals
+);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::get_w_globals`.
+pub fn __majit_wrap_descr_typecheck_get_w_globals(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_globals(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
 }
 
 register_frame_builtin_wrapper!(
@@ -4008,8 +4060,31 @@ pub fn descr_get_f_back(frame: PyObjectRef) -> PyObjectRef {
     }
 }
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_back`.
+/// `pyframe.py fget_f_lasti`: `return space.newint(self.last_instr)`.
 ///
+/// pyre stores `last_instr` as an instruction-unit index (increments
+/// by 1 per instruction); the getset reports a byte offset (2 bytes per
+/// code unit).  Report the byte-offset form (× 2) so `dis` /
+/// `code.co_positions()` consumers that do `f_lasti // 2` recover the
+/// right instruction — the same adaptation `tb_lasti` uses (`typedef.rs`
+/// tb_lasti getter).  `pyframe.py fget_f_lasti` returns `last_instr`
+/// unscaled and stops there, so the scaling and the not-started arm live
+/// here rather than in [`PyFrame::fget_f_lasti`].
+pub fn descr_get_f_lasti(frame: PyObjectRef) -> PyObjectRef {
+    let frame = unsafe { &*(frame as *const PyFrame) };
+    let lasti = frame.fget_f_lasti();
+    if lasti >= 0 {
+        pyre_object::w_int_new(lasti as i64 * 2)
+    } else {
+        pyre_object::w_int_new(frame.not_started_lasti())
+    }
+}
+
+/// `pyframe.py fget_f_lineno`.
+pub fn descr_get_f_lineno(frame: PyObjectRef) -> PyObjectRef {
+    unsafe { &*(frame as *const PyFrame) }.fget_f_lineno()
+}
+
 /// `GetSetProperty` binds this as its `fget` for `f_back`.
 ///
 /// No force marker.  `rvirtualizable.py hook_access_field` emits
@@ -4027,10 +4102,12 @@ pub fn descr_get_f_back(frame: PyObjectRef) -> PyObjectRef {
 /// `frame.f_back` raised `VableEscapedDuringResidualCall` 35 times and the
 /// fixture compiled no loop; `frame.f_code`, whose field IS redirected, raised
 /// none because the walker folds that read instead of residualizing it.
-pub fn __majit_wrap_descr_typecheck_fget_f_back(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_back(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(frame_fget_f_back)));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
@@ -4038,18 +4115,34 @@ pub fn __majit_wrap_descr_typecheck_fget_f_back(
     Ok(descr_get_f_back(anchor.live() as PyObjectRef))
 }
 
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FRAME_FGET_F_BACK, Get, frame_fget_f_back);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_back`.
+pub fn __majit_wrap_descr_typecheck_fget_f_back(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_back(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
+}
+
 register_frame_builtin_wrapper!(
     __majit_builtin_wrapper_target_fget_f_back,
     __majit_wrap_descr_typecheck_fget_f_back
 );
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::get_generator`.
-///
 /// `GetSetProperty` binds this as its `fget` for `f_generator`.
-pub fn __majit_wrap_descr_typecheck_get_generator(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_generator(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(frame_fget_f_generator)
+    ));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
@@ -4061,95 +4154,56 @@ pub fn __majit_wrap_descr_typecheck_get_generator(
     })
 }
 
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_FRAME_FGET_F_GENERATOR,
+    Get,
+    frame_fget_f_generator
+);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::get_generator`.
+pub fn __majit_wrap_descr_typecheck_get_generator(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_generator(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
+}
+
 register_frame_builtin_wrapper!(
     __majit_builtin_wrapper_target_get_generator,
     __majit_wrap_descr_typecheck_get_generator
 );
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_lasti`.
-///
 /// `GetSetProperty` binds this as its `fget` for `f_lasti`.
-///
-///
-/// pyre stores `last_instr` as an instruction-unit index (increments
-/// by 1 per instruction); CPython's `f_lasti` is a byte offset
-/// (2 bytes per code unit).  Report the byte-offset form (× 2) so
-/// `dis` / `code.co_positions()` consumers that do `f_lasti // 2`
-/// recover the right instruction — the same adaptation `tb_lasti`
-/// uses (`typedef.rs` tb_lasti getter).
-///
-/// A negative `last_instr` means the frame has not run an instruction, and
-/// that is not a coordinate this getter can hand out: `frame_lasti_get_impl`
-/// turns only a negative `_PyInterpreterFrame_LASTI` into `-1`, and the
-/// pointer is not negative there.  Frame setup consumes the
-/// compiler-inserted prologue, so the pointer rests on the first `RESUME`
-/// -- `code->_co_firsttraceable` -- which is what the `call` event reports:
-/// 0 for a plain function, 2 past a closure's `COPY_FREE_VARS`, 4 past a
-/// generator's `RETURN_GENERATOR` / `POP_TOP`.  Handing out `-1` instead
-/// named a coordinate no frame ever executes.  `pyframe.py fget_f_lasti`
-/// returns `last_instr` unscaled and stops there, so both adaptations live
-/// here rather than in [`PyFrame::fget_f_lasti`].
-///
-/// A generator is the one shape whose not-yet-started frame rests somewhere
-/// else: `RETURN_GENERATOR` is what built the generator, so the frame it
-/// left behind sits on the instruction after it until the first resumption
-/// walks on to the `RESUME`.  Only the generator's own started flag
-/// separates the two, and the frame is reachable from Python in both states
-/// through `gi_frame`.
-///
-/// That flag is read through the back-reference, which is cleared when the
-/// generator is collected (`generator_finalize`) and when a generator that
-/// never ran finishes.  A frame that outlives its generator therefore
-/// cannot say which of the two it rests on, and the sentinel stands: the
-/// `RESUME` would be the coordinate for a frame still at its `call` event,
-/// which this one is not.
-///
-/// The flag alone does not separate a first `send` from a first `throw`,
-/// which marks the generator started and then injects before the `RESUME`
-/// is reached -- that frame is still on the instruction after
-/// `RETURN_GENERATOR`.  Nothing reads it there: the trace events that
-/// would are not emitted for an injection into a generator that never ran,
-/// and the frame is unlinked by the time the call returns.  Whatever
-/// starts emitting them owns that distinction.
-///
-/// `-1` is left for a code object with no `RESUME` too, where that index
-/// runs past the end and the frame starts no line either.
-pub fn __majit_wrap_descr_typecheck_fget_f_lasti(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_lasti(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(frame_fget_f_lasti)
+    ));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
     let anchor = unsafe { crate::eval::FrameAnchor::from_raw(f) };
     crate::executioncontext::jit_force_virtualizable(anchor.live());
-    let frame = unsafe { &*anchor.live() };
-    let lasti = frame.fget_f_lasti();
-    let lasti = if lasti < 0 {
-        let code = frame.code();
-        let owner = frame.get_generator();
-        let index = match crate::pycode::after_return_generator_index(code) {
-            0 => Some(crate::pycode::first_traceable_index(code)),
-            after_return_generator => (!owner.is_null()).then(|| {
-                if unsafe { pyre_object::generator::w_generator_is_started(owner) } {
-                    crate::pycode::first_traceable_index(code)
-                } else {
-                    after_return_generator
-                }
-            }),
-        };
-        match index {
-            Some(index) if index < code.instructions.len() => index as i64,
-            _ => -1,
-        }
-    } else {
-        lasti as i64
-    };
-    Ok(pyre_object::w_int_new(if lasti < 0 {
-        -1
-    } else {
-        lasti * 2
-    }))
+    Ok(descr_get_f_lasti(anchor.live() as PyObjectRef))
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FRAME_FGET_F_LASTI, Get, frame_fget_f_lasti);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_lasti`.
+pub fn __majit_wrap_descr_typecheck_fget_f_lasti(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_lasti(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
 }
 
 register_frame_builtin_wrapper!(
@@ -4157,18 +4211,21 @@ register_frame_builtin_wrapper!(
     __majit_wrap_descr_typecheck_fget_f_lasti
 );
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_builtins`.
-///
 /// `GetSetProperty` binds this as its `fget` for `f_builtins`.
 ///
-/// No force marker, for the reason
-/// [`__majit_wrap_descr_typecheck_fget_f_back`] gives:
+/// No force marker, for the reason [`frame_fget_f_back`] gives:
 /// [`PyFrame::fget_f_builtins`] reads `w_builtin` and the module's `w_dict`,
 /// and `_virtualizable_` names neither.
-pub fn __majit_wrap_descr_typecheck_fget_f_builtins(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_builtins(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(frame_fget_f_builtins)
+    ));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
@@ -4181,24 +4238,60 @@ pub fn __majit_wrap_descr_typecheck_fget_f_builtins(
     })
 }
 
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_FRAME_FGET_F_BUILTINS,
+    Get,
+    frame_fget_f_builtins
+);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_builtins`.
+pub fn __majit_wrap_descr_typecheck_fget_f_builtins(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_builtins(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
+}
+
 register_frame_builtin_wrapper!(
     __majit_builtin_wrapper_target_fget_f_builtins,
     __majit_wrap_descr_typecheck_fget_f_builtins
 );
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_lineno`.
-///
 /// `GetSetProperty` binds this as its `fget` for `f_lineno`.
-pub fn __majit_wrap_descr_typecheck_fget_f_lineno(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_lineno(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(frame_fget_f_lineno)
+    ));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
     let anchor = unsafe { crate::eval::FrameAnchor::from_raw(f) };
     crate::executioncontext::jit_force_virtualizable(anchor.live());
-    Ok(unsafe { &*anchor.live() }.fget_f_lineno())
+    Ok(descr_get_f_lineno(anchor.live() as PyObjectRef))
+}
+
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_FRAME_FGET_F_LINENO,
+    Get,
+    frame_fget_f_lineno
+);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_lineno`.
+pub fn __majit_wrap_descr_typecheck_fget_f_lineno(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_lineno(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
 }
 
 register_frame_builtin_wrapper!(
@@ -4230,13 +4323,17 @@ register_frame_builtin_wrapper!(
     __majit_wrap_descr_typecheck_fset_f_lineno
 );
 
-/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_trace`.
-///
 /// `GetSetProperty` binds this as its `fget` for `f_trace`.
-pub fn __majit_wrap_descr_typecheck_fget_f_trace(
-    args: &[PyObjectRef],
+pub(crate) fn frame_fget_f_trace(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let f = args.get(1).copied().unwrap_or(pyre_object::PY_NULL) as *mut PyFrame;
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(frame_fget_f_trace)
+    ));
+    let f = w_obj as *mut PyFrame;
     if f.is_null() {
         return Ok(pyre_object::w_none());
     }
@@ -4248,6 +4345,18 @@ pub fn __majit_wrap_descr_typecheck_fget_f_trace(
     } else {
         w
     })
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FRAME_FGET_F_TRACE, Get, frame_fget_f_trace);
+
+/// `typedef.py _make_descr_typecheck_wrapper` around `PyFrame::fget_f_trace`.
+pub fn __majit_wrap_descr_typecheck_fget_f_trace(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    frame_fget_f_trace(
+        pyre_object::PY_NULL,
+        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
+    )
 }
 
 register_frame_builtin_wrapper!(
@@ -6328,8 +6437,69 @@ impl PyFrame {
         if self.last_instr < 0 {
             return self.last_instr;
         }
-        crate::pyopcode::owning_instruction(&self.code().instructions, self.last_instr as usize)
-            as isize
+        unsafe {
+            crate::pycode::w_code_owning_instruction(
+                self.pycode as PyObjectRef,
+                self.last_instr as i64,
+            ) as isize
+        }
+    }
+
+    /// A negative `last_instr` means the frame has not run an instruction, and
+    /// that is not a coordinate this getter can hand out: `frame_lasti_get_impl`
+    /// turns only a negative `_PyInterpreterFrame_LASTI` into `-1`, and the
+    /// pointer is not negative there.  Frame setup consumes the
+    /// compiler-inserted prologue, so the pointer rests on the first `RESUME`
+    /// -- `code->_co_firsttraceable` -- which is what the `call` event reports:
+    /// 0 for a plain function, 2 past a closure's `COPY_FREE_VARS`, 4 past a
+    /// generator's `RETURN_GENERATOR` / `POP_TOP`.  Handing out `-1` instead
+    /// named a coordinate no frame ever executes.
+    ///
+    /// A generator is the one shape whose not-yet-started frame rests somewhere
+    /// else: `RETURN_GENERATOR` is what built the generator, so the frame it
+    /// left behind sits on the instruction after it until the first resumption
+    /// walks on to the `RESUME`.  Only the generator's own started flag
+    /// separates the two, and the frame is reachable from Python in both states
+    /// through `gi_frame`.
+    ///
+    /// That flag is read through the back-reference, which is cleared when the
+    /// generator is collected (`generator_finalize`) and when a generator that
+    /// never ran finishes.  A frame that outlives its generator therefore
+    /// cannot say which of the two it rests on, and the sentinel stands: the
+    /// `RESUME` would be the coordinate for a frame still at its `call` event,
+    /// which this one is not.
+    ///
+    /// The flag alone does not separate a first `send` from a first `throw`,
+    /// which marks the generator started and then injects before the `RESUME`
+    /// is reached -- that frame is still on the instruction after
+    /// `RETURN_GENERATOR`.  Nothing reads it there: the trace events that
+    /// would are not emitted for an injection into a generator that never ran,
+    /// and the frame is unlinked by the time the call returns.  Whatever
+    /// starts emitting them owns that distinction.
+    ///
+    /// `-1` is left for a code object with no `RESUME` too, where that index
+    /// runs past the end and the frame starts no line either.
+    fn not_started_lasti(&self) -> i64 {
+        let code = self.code();
+        let after_return_generator = crate::pycode::after_return_generator_index(code);
+        let index = if after_return_generator == 0 {
+            crate::pycode::first_traceable_index(code)
+        } else {
+            let owner = self.get_generator();
+            if owner.is_null() {
+                return -1;
+            }
+            if unsafe { pyre_object::generator::w_generator_is_started(owner) } {
+                crate::pycode::first_traceable_index(code)
+            } else {
+                after_return_generator
+            }
+        };
+        if index < code.instructions.len() {
+            (index as i64) * 2
+        } else {
+            -1
+        }
     }
 
     /// PyPy-compatible `fget_f_trace`.
@@ -6461,11 +6631,6 @@ impl PyFrame {
 
     /// [`Self::get_last_lineno`] for an instruction the caller names instead of
     /// the one the frame's own field records.
-    ///
-    /// `last_instr` is a virtualizable field, so a compiled loop keeps the
-    /// executing coordinate in its own trace-time state and the frame's copy is
-    /// only made current by a force.  A caller that already holds that
-    /// coordinate answers this read without one.
     #[inline]
     pub fn get_lineno_at(&self, last_instr: isize) -> isize {
         let stopat = if last_instr < 0 {
@@ -6493,19 +6658,7 @@ impl PyFrame {
     /// and the resolver now answers `-1` wherever `PyCode_Addr2Line` does.
     #[inline]
     pub fn fget_f_lineno(&self) -> PyObjectRef {
-        self.f_lineno_at(self.last_instr)
-    }
-
-    /// [`Self::fget_f_lineno`] for an instruction the caller names, on the same
-    /// terms as [`Self::get_lineno_at`].
-    ///
-    /// The whole getter body stays here rather than being split across the
-    /// caller: the `-1` sentinel and the `None` it renders as are one
-    /// decision, and a caller reproducing part of it would answer a
-    /// differently-shaped read.
-    #[inline]
-    pub fn f_lineno_at(&self, last_instr: isize) -> PyObjectRef {
-        let lineno = self.get_lineno_at(last_instr);
+        let lineno = self.get_lineno_at(self.last_instr);
         if lineno < 0 {
             return pyre_object::w_none();
         }

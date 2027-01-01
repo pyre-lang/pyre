@@ -1132,13 +1132,13 @@ fn rdict_hash_of_is_looked_inside() {
     );
 }
 
-/// `ll_dict_getitem` hashes a borrowed key: `<&K as Hash>::hash` runs
-/// `K::hash`, so each typed table's `ll_dict_hash_of` has a graph.
+/// The key-hash functions of `pyre_object`, lowered once and checked by the
+/// helpers it calls.
 #[test]
-fn borrowed_key_hash_runs_the_key_hash() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+fn key_hash_program_graphs() {
+    let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(&llbc),
+        std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
         &["dictmultiobject", "rordereddict", "lowlevel_string"],
         &[
@@ -1148,9 +1148,17 @@ fn borrowed_key_hash_runs_the_key_hash() {
             "hash_of",
             "ll_dict_hash_of",
             "hash",
+            "hash_string_bytes",
         ],
     )
-    .expect("lower borrowed-key Hash::hash");
+    .expect("lower the key-hash program");
+    check_borrowed_key_hash_runs_the_key_hash(&program);
+    check_string_digest_reads_its_first_byte(&program);
+}
+
+/// `ll_dict_getitem` hashes a borrowed key: `<&K as Hash>::hash` runs
+/// `K::hash`, so each typed table's `ll_dict_hash_of` has a graph.
+fn check_borrowed_key_hash_runs_the_key_hash(program: &SemanticProgram) {
     let leaf = |s: &[String]| s.last().cloned().unwrap_or_default();
     let calls = |name: &str, callee: &str| -> Vec<String> {
         program
@@ -1197,16 +1205,7 @@ fn borrowed_key_hash_runs_the_key_hash() {
 
 /// `_hash_string` reads `s[0]` of the bytes it is passed, so the digest of a
 /// name has a graph down to its byte reads.
-#[test]
-fn string_digest_reads_its_first_byte() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(&llbc),
-        HostStaticAddrs::default(),
-        &["lowlevel_string"],
-        &["hash_string_bytes"],
-    )
-    .expect("lower hash_string_bytes");
+fn check_string_digest_reads_its_first_byte(program: &SemanticProgram) {
     let digest = program
         .functions
         .iter()

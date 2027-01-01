@@ -211,6 +211,12 @@ pub struct JitCounterInner {
     shift: u32,
     /// counter.py `JitCounter.__init__` `self.timetable`
     timetable: Box<[Entry]>,
+    /// Bitmask of timetable buckets touched by `tick` or
+    /// `change_current_fraction`. Only set bits can hold non-zero times, so
+    /// `decay_all_counters` skips untouched buckets instead of scanning all
+    /// `size * ASSOCIATIVITY` atomics. Bits are never cleared so concurrent
+    /// free-threaded ticks cannot race with clearing.
+    active_buckets: Box<[AtomicU64]>,
     /// counter.py `JitCounter.__init__` `self._nexthash`
     _nexthash: AtomicU64,
     /// counter.py `JitCounter.set_decay` `decay_by_mult` — the bits of an f64
@@ -314,6 +320,7 @@ impl JitCounterInner {
             size,
             shift,
             timetable: std::iter::repeat_with(Entry::default).take(size).collect(),
+            active_buckets: (0..size.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             _nexthash: AtomicU64::new(0),
             decay_by_mult: AtomicU64::new(1.0_f64.to_bits()),
             last_decay_generation: AtomicUsize::new(DECAY_GENERATION.load(Ordering::Relaxed)),
@@ -417,9 +424,20 @@ impl JitCounterInner {
     /// access. Every elapsed interval is applied before the access, so a value
     /// written after a collection is not decayed for it.
     #[inline(always)]
+    fn mark_bucket_active(&self, index: usize) {
+        let word_idx = index >> 6;
+        let mask = 1u64 << (index & 63);
+        if (self.active_buckets[word_idx].load(Ordering::Relaxed) & mask) == 0 {
+            self.active_buckets[word_idx].fetch_or(mask, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
     pub fn tick(&self, hash: u64, increment: f64) -> bool {
         self.apply_pending_decay();
-        self.timetable[self._get_index(hash)].tick(Self::_get_subhash(hash), increment)
+        let index = self._get_index(hash);
+        self.mark_bucket_active(index);
+        self.timetable[index].tick(Self::_get_subhash(hash), increment)
     }
 
     /// counter.py change_current_fraction(hash, new_fraction)
@@ -427,6 +445,7 @@ impl JitCounterInner {
         self.apply_pending_decay();
 
         let index = self._get_index(hash);
+        self.mark_bucket_active(index);
         let subhash = Self::_get_subhash(hash);
         let entry = &self.timetable[index];
 
@@ -473,9 +492,23 @@ impl JitCounterInner {
     /// whenever the exact product lands near an f32 tie.
     pub fn decay_all_counters(&self) {
         let mult = self.decay_by_mult() as f32;
-        for entry in &self.timetable {
-            for time in &entry.times {
-                time.set(time.get() * mult);
+        if mult.is_finite() && mult >= 0.0 {
+            for (word_idx, atomic_word) in self.active_buckets.iter().enumerate() {
+                let mut word = atomic_word.load(Ordering::Relaxed);
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let idx = (word_idx << 6) | bit;
+                    for time in &self.timetable[idx].times {
+                        time.set(time.get() * mult);
+                    }
+                }
+            }
+        } else {
+            for entry in &self.timetable {
+                for time in &entry.times {
+                    time.set(time.get() * mult);
+                }
             }
         }
     }

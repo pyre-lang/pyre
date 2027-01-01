@@ -39,8 +39,8 @@ pub use interp_bytesio::{
 };
 pub mod interp_stringio;
 pub use interp_stringio::{
-    STRINGIO_USER_TYPE, W_STRINGIO_USER_GC_TYPE_ID_CELL, W_STRINGIO_USER_PYRE_CLASS_DESCRIPTOR,
-    W_StringIO, W_StringIOUser,
+    STRINGIO_USER_TYPE, UNICODE_IO_GC_TYPE_ID_CELL, UnicodeIO, W_STRINGIO_USER_GC_TYPE_ID_CELL,
+    W_STRINGIO_USER_PYRE_CLASS_DESCRIPTOR, W_StringIO, W_StringIOUser, set_unicode_io_gc_type_id,
 };
 pub mod interp_textio;
 pub use interp_textio::{
@@ -837,18 +837,28 @@ fn tag_io_instance_impl(
     needs_finalizer: bool,
     add_to_autoflusher: bool,
 ) -> PyObjectRef {
-    if !cls.is_null() {
-        crate::typedef::tag_subclass_instance(obj, cls);
+    // A nursery instance can move under `autoflusher_add`'s weakref box, so
+    // later uses read the pin's slot.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    let cls_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(cls);
+    if !pyre_object::gc_roots::shadow_stack_get(cls_slot).is_null() {
+        crate::typedef::tag_subclass_instance(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(cls_slot),
+        );
     }
-    let obj = if add_to_autoflusher {
-        autoflusher_add(obj)
-    } else {
-        obj
-    };
+    if add_to_autoflusher {
+        autoflusher_add(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+    }
     if needs_finalizer {
-        crate::executioncontext::register_finalizer(obj);
+        crate::executioncontext::register_finalizer(pyre_object::gc_roots::shadow_stack_get(
+            obj_slot,
+        ));
     }
-    obj
+    pyre_object::gc_roots::shadow_stack_get(obj_slot)
 }
 
 fn iobase_del(args: &[PyObjectRef]) -> crate::PyResult {
@@ -1354,7 +1364,17 @@ fn allocate_iobase_instance(
         )));
     };
     crate::typedef::check_user_subclass(owner, cls)?;
-    Ok(tag_io_instance(pyre_object::w_instance_new(cls), cls))
+    let _roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(cls);
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_instance_new(
+        pyre_object::gc_roots::shadow_stack_get(cls_slot),
+    ));
+    Ok(tag_io_instance(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(cls_slot),
+    ))
 }
 
 fn iobase_new(args: &[PyObjectRef]) -> crate::PyResult {

@@ -6126,3 +6126,29 @@ fn buffered_with_lock_releases_the_lock_on_the_raise_edge() {
         raise.operations
     );
 }
+
+// A pending error replaces the map lookup result before the object lock
+// is released. Both the locked and unlocked paths must return the payload.
+#[test]
+fn mapdict_result_after_pending_error_check() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue_checked",
+    )
+    .unwrap();
+    let mut returns = 0;
+    for block in graph.iterblocks() {
+        for link in &block.exits {
+            if link.target == graph.returnblock {
+                returns += 1;
+                let value = link.args[0].as_variable().expect("lookup result");
+                assert!(
+                    matches!(return_producer(&graph, value), Some(OpKind::FieldRead { field, .. }) if field.name == "__pos_0"),
+                    "block {:?} returned the Result shell instead of its payload",
+                    block.id
+                );
+            }
+        }
+    }
+    assert!(returns > 0);
+}

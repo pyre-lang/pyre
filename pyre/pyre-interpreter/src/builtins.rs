@@ -16376,11 +16376,14 @@ pub(crate) fn syntax_error_from_source_range(
 fn stamp_parser_syntax_metadata(error: &mut crate::PyError, source: &str) {
     // The exception is materialised and pinned before the tuple elements are
     // built: until it is stamped it lives only in this Rust `PyError`, which
-    // the collector does not scan.  Each element is likewise pinned as it is
-    // made and reloaded at the end.
+    // the collector does not scan.  The `PyError` names a movable object
+    // itself, so it is pinned too and reloaded for the caller.  Each element
+    // is likewise pinned as it is made and reloaded at the end.
     let _roots = pyre_object::gc_roots::push_roots();
+    let error_slot = error.pin(&_roots);
+    let w_exc = error.to_exc_object();
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(error.to_exc_object());
+    let _ = pyre_object::gc_roots::pin_root(w_exc);
     let source_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new_managed(source));
     let zero_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -16397,6 +16400,7 @@ fn stamp_parser_syntax_metadata(error: &mut crate::PyError, source: &str) {
             metadata,
         );
     }
+    error.reload(&_roots, error_slot);
 }
 
 /// Byte index of the one-based character column a parser diagnostic reports,

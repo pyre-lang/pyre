@@ -19976,7 +19976,6 @@ impl<M: Clone> MetaInterp<M> {
                     self.read_typeptr_from_exception(self.last_exc_value.get(), &arena)
                 }
             };
-            let exception_value = self.last_exc_value.get();
             let class_is_const = self.class_of_last_exc_is_const;
             // pyjitpl.py `generate_guard(GUARD_EXCEPTION)` records the
             // guard and then `capture_resumedata(resumepc=-1,
@@ -19994,6 +19993,10 @@ impl<M: Clone> MetaInterp<M> {
             if guard_op.is_some() {
                 self.capture_resumedata(true);
             }
+            // `val = cast_opaque_ptr(GCREF, self.last_exc_value)` after
+            // `generate_guard`: the snapshot allocates, and the collector
+            // rewrites the field, not a local read before it.
+            let exception_value = self.last_exc_value.get();
             let last_exc_box = match guard_op {
                 Some(_) if class_is_const => self
                     .tracing

@@ -1144,8 +1144,10 @@ fn make_mmap_iterator(
 ) -> pyre_object::PyObjectRef {
     let mut it = pyre_object::w_instance_new(mmap_iterator_type());
     pyre_object::with_roots!(it => mmap_set_attr(it, "_m", m));
-    pyre_object::with_roots!(it => mmap_set_attr(it, "_i", pyre_object::w_int_new(start)));
-    pyre_object::with_roots!(it => mmap_set_attr(it, "_step", pyre_object::w_int_new(step)));
+    let mut w_i = pyre_object::with_roots!(it => pyre_object::w_int_new(start));
+    pyre_object::with_roots!(it, w_i => mmap_set_attr(it, "_i", w_i));
+    let mut w_step = pyre_object::with_roots!(it => pyre_object::w_int_new(step));
+    pyre_object::with_roots!(it, w_step => mmap_set_attr(it, "_step", w_step));
     it
 }
 
@@ -1179,7 +1181,8 @@ fn init_mmap_iterator_type(ns: pyre_object::PyObjectRef) {
                         return Err(pyre_interpreter::PyError::stop_iteration());
                     }
                     let b = { *p.add(i as usize) };
-                    mmap_set_attr(it, "_i", pyre_object::w_int_new(i + step));
+                    let w_i = pyre_object::with_roots!(it => pyre_object::w_int_new(i + step));
+                    mmap_set_attr(it, "_i", w_i);
                     Ok(pyre_object::bytesobject::w_bytes_from_bytes(&[b]))
                 },
                 1,
@@ -1376,7 +1379,8 @@ fn init_mmap_type(ns: pyre_object::PyObjectRef) {
             if new_pos < 0 || (new_pos as usize) > len {
                 return Err(pyre_interpreter::PyError::value_error("seek out of range"));
             }
-            mmap_set_attr(obj, "_pos", pyre_object::w_int_new(new_pos));
+            let w_pos = pyre_object::with_roots!(obj => pyre_object::w_int_new(new_pos));
+            mmap_set_attr(obj, "_pos", w_pos);
             Ok(pyre_object::w_int_new(new_pos))
         })
     );
@@ -1411,7 +1415,9 @@ fn init_mmap_type(ns: pyre_object::PyObjectRef) {
                 };
                 let slice = { std::slice::from_raw_parts(p.add(pos), n) };
                 let data: Vec<u8> = slice.to_vec();
-                mmap_set_attr(obj, "_pos", pyre_object::w_int_new((pos + n) as i64));
+                let w_pos =
+                    pyre_object::with_roots!(obj => pyre_object::w_int_new((pos + n) as i64));
+                mmap_set_attr(obj, "_pos", w_pos);
                 Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
             })
         )
@@ -1434,7 +1440,9 @@ fn init_mmap_type(ns: pyre_object::PyObjectRef) {
                         ));
                     }
                     let b = { *p.add(pos) };
-                    mmap_set_attr(obj, "_pos", pyre_object::w_int_new((pos + 1) as i64));
+                    let w_pos =
+                        pyre_object::with_roots!(obj => pyre_object::w_int_new((pos + 1) as i64));
+                    mmap_set_attr(obj, "_pos", w_pos);
                     Ok(pyre_object::w_int_new(b as i64))
                 },
                 1,
@@ -1465,7 +1473,8 @@ fn init_mmap_type(ns: pyre_object::PyObjectRef) {
                         .position(|&b| b == b'\n')
                         .map_or(len, |i| pos + i + 1);
                     let data = { std::slice::from_raw_parts(p.add(pos), eol - pos) }.to_vec();
-                    mmap_set_attr(obj, "_pos", pyre_object::w_int_new(eol as i64));
+                    let w_pos = pyre_object::with_roots!(obj => pyre_object::w_int_new(eol as i64));
+                    mmap_set_attr(obj, "_pos", w_pos);
                     Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
                 },
                 1,
@@ -1501,11 +1510,10 @@ fn init_mmap_type(ns: pyre_object::PyObjectRef) {
                         return Err(pyre_interpreter::PyError::value_error("data out of range"));
                     }
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), p.add(pos), buf.len());
-                    mmap_set_attr(
-                        obj,
-                        "_pos",
-                        pyre_object::w_int_new((pos + buf.len()) as i64),
-                    );
+                    let w_pos = pyre_object::with_roots!(obj => {
+                        pyre_object::w_int_new((pos + buf.len()) as i64)
+                    });
+                    mmap_set_attr(obj, "_pos", w_pos);
                     Ok(pyre_object::w_int_new(buf.len() as i64))
                 },
                 2,
@@ -1552,7 +1560,9 @@ fn init_mmap_type(ns: pyre_object::PyObjectRef) {
                         ));
                     }
                     *p.add(pos) = raw as u8;
-                    mmap_set_attr(obj, "_pos", pyre_object::w_int_new((pos + 1) as i64));
+                    let w_pos =
+                        pyre_object::with_roots!(obj => pyre_object::w_int_new((pos + 1) as i64));
+                    mmap_set_attr(obj, "_pos", w_pos);
                     Ok(pyre_object::w_none())
                 },
                 2,

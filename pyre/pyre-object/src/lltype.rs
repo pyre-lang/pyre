@@ -1087,6 +1087,159 @@ pub fn malloc_raw<T>(value: T) -> *mut T {
     Box::into_raw(Box::new(value))
 }
 
+/// Interned owner of a residual `(*mut FixedObjectArray, *mut FixedObjectArray)`.
+///
+/// jitcode builds this pair as one GC tuple (`rtuple.py` `TupleRepr.lowleveltype`
+/// `Ptr(GcStruct('tuple2', ('item0', …), ('item1', …)))`). The front end spells
+/// that STRUCT `Tuple{suffix}` with `__pos_N` fields
+/// (`positional_shape_metadata` / `emit_tuple_ctor_with_typed_fields`).
+/// `new` mints SizeDescr via `positional_shape_id` / `get_size_descr_listed`;
+/// first mint wins (`make_simple_descr_group_keyed`).
+pub const VIEW_AS_KWARGS_TUPLE_OWNER: &str = "Tuple<*mut FixedObjectArray,*mut FixedObjectArray>";
+
+/// SizeDescr group for [`VIEW_AS_KWARGS_TUPLE_OWNER`].
+///
+/// First mint wins (`make_simple_descr_group_keyed`). The collector id is
+/// stamped later on this same `Arc` (`GcCache::register_unresolved_struct_tids`);
+/// readers take `size_descr.type_id()` live rather than a captured number.
+pub fn view_as_kwargs_tuple_group() -> &'static majit_ir::descr::SimpleDescrGroup {
+    static GROUP: std::sync::OnceLock<majit_ir::descr::SimpleDescrGroup> =
+        std::sync::OnceLock::new();
+    GROUP.get_or_init(|| {
+        use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
+        let cache_key = majit_ir::descr::positional_shape_id(VIEW_AS_KWARGS_TUPLE_OWNER)
+            .expect("shaped Tuple owner")
+            .as_u64();
+        let word = std::mem::size_of::<*mut crate::FixedObjectArray>();
+        let spec = |name: &str, offset: usize, index_in_parent: usize| SimpleFieldDescrSpec {
+            index: u32::MAX,
+            field_key: name.to_string(),
+            name: name.to_string(),
+            offset,
+            field_size: word,
+            field_type: majit_ir::value::Type::Ref,
+            is_immutable: true,
+            is_quasi_immutable: false,
+            flag: ArrayFlag::Pointer,
+            virtualizable: false,
+            index_in_parent,
+            is_class_word: None,
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+            u32::MAX,
+            2 * word,
+            0,
+            cache_key,
+            0,
+            true,
+            false,
+            true,
+            &[spec("__pos_0", 0, 0), spec("__pos_1", word, 1)],
+            &[],
+        )
+    })
+}
+
+fn view_as_kwargs_tuple_layout() -> (u32, usize, usize, usize) {
+    use majit_ir::descr::{FieldDescr, SizeDescr};
+    let group = view_as_kwargs_tuple_group();
+    let offset_of = |name: &str| {
+        group
+            .field_descrs
+            .iter()
+            .find(|field| field.field_key() == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .offset()
+    };
+    (
+        group.size_descr.type_id(),
+        group.size_descr.size(),
+        offset_of("__pos_0"),
+        offset_of("__pos_1"),
+    )
+}
+
+/// Pack a native pair of GC arrays into one TupleRepr GCREF word.
+///
+/// A residual call has one result register. RPython's `view_as_kwargs` returns
+/// `Ptr(GcStruct('tuple2', …))`; the native Rust pair is two words, so this
+/// adapter allocates the interned STRUCT jitcode reads (`__pos_0` / `__pos_1`)
+/// and returns that address. A null first item is `(None, None)` and is still
+/// a two-item tuple, never a null result. Allocation failure reports
+/// MemoryError (`GcAllocOutcome::allocated_or_raise`) and returns 0.
+///
+/// `pin_roots` holds both arrays across the collecting malloc
+/// (`framework.py` `gct_fv_gc_malloc`).
+pub fn residual_gc_ptr_pair_to_word(
+    item0: *mut crate::FixedObjectArray,
+    item1: *mut crate::FixedObjectArray,
+) -> i64 {
+    use majit_ir::descr::SizeDescr;
+    let group = view_as_kwargs_tuple_group();
+    let cache_key = group.size_descr.cache_key();
+    let (tid, size, off0, off1) = view_as_kwargs_tuple_layout();
+    let _roots = crate::gc_roots::push_roots();
+    let base =
+        crate::gc_roots::pin_roots(&[item0 as crate::PyObjectRef, item1 as crate::PyObjectRef]);
+    if majit_gc::gc_sync::is_initialized() {
+        assert!(
+            majit_ir::descr::is_collector_size_tid(cache_key, tid)
+                && !majit_ir::descr::struct_tid_is_unresolved(cache_key, tid),
+            "view_as_kwargs tuple SizeDescr.tid is not a collector id \
+             (init_size_descr / TypeLayoutBuilder.get_type_id); got {tid}"
+        );
+    }
+    let obj = match crate::gc_hook::GcAllocOutcome::from_hook(
+        crate::gc_hook::try_gc_alloc_collecting(tid, size),
+    )
+    .allocated_or_raise()
+    {
+        Some(raw) => raw,
+        None if crate::gc_hook::gc_alloc_failed_pending() => return 0,
+        None => {
+            let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(tid, size);
+            if raw.is_null() {
+                if crate::gc_hook::gc_alloc_failed_pending() {
+                    return 0;
+                }
+                let item0 = crate::gc_roots::shadow_stack_get(base) as *mut crate::FixedObjectArray;
+                let item1 =
+                    crate::gc_roots::shadow_stack_get(base + 1) as *mut crate::FixedObjectArray;
+                let p = majit_gc::header::alloc_with_gc_header((item0, item1), tid);
+                if p.is_null() {
+                    let _ = crate::gc_hook::GcAllocOutcome::Failed.allocated_or_raise();
+                    return 0;
+                }
+                return p as usize as i64;
+            }
+            raw
+        }
+    };
+    let item0 = crate::gc_roots::shadow_stack_get(base) as *mut crate::FixedObjectArray;
+    let item1 = crate::gc_roots::shadow_stack_get(base + 1) as *mut crate::FixedObjectArray;
+    unsafe {
+        core::ptr::write_bytes(obj as *mut u8, 0, size);
+        (obj as *mut u8)
+            .add(off0)
+            .cast::<*mut crate::FixedObjectArray>()
+            .write(item0);
+        (obj as *mut u8)
+            .add(off1)
+            .cast::<*mut crate::FixedObjectArray>()
+            .write(item1);
+        crate::gc_hook::try_gc_write_barrier(obj);
+    }
+    obj as usize as i64
+}
+
+impl majit_ir::helper_fnaddr::GcPointerPairItem for crate::FixedObjectArray {
+    fn pair_to_word(item0: *mut Self, item1: *mut Self) -> i64 {
+        residual_gc_ptr_pair_to_word(item0, item1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

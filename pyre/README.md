@@ -143,7 +143,7 @@ What's next, roughly in priority order:
 - **Broader JIT coverage** — float and exception JIT now fire on the hot-loop benchmarks; extend that coverage to more of the language.
 - **More Python built-ins** — str methods, dict operations, list comprehensions, generators.
 - **Free-threaded JIT & concurrent GC hardening** — OS threads and opt-in `PYRE_GIL=0` exist today; process-global shared JIT, JIT under `PYRE_GIL=0`, and aspect-layer concurrency remain to be finished.
-- **CPython C extension compatibility** — PyPy-style `cpyext` is implemented behind the non-default `cpyext` feature (`pyre/docs/cpyext.md`) as a provisional compatibility path; HPy (PyNI) is a parallel support target alongside it.
+- **CPython C extension compatibility** — Native pyrex enables [cpyext](docs/cpyext.md) by default for provisional compatibility. The [extension strategy](c-extension-strategy.md) also covers HPy (PyNI) and CFFI.
 
 ## Name
 

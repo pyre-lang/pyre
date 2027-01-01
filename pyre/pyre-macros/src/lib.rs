@@ -2439,11 +2439,11 @@ fn type_is_int_array(ty: &Type) -> bool {
         .is_some_and(|s| s.ident == "IntArray")
 }
 
-/// Last path segment is `ItemsBlock`, `FixedObjectArray` or `BytesBlock` under
-/// a `*mut` (`*mut ItemsBlock`, `*mut FixedObjectArray`, …). RPython treats
-/// `Ptr(GcArray(OBJECTPTR))` and `Ptr(STR)` as GC pointer fields; the layout generator
-/// emits `offset_of!(Struct, field)`. Skip the mapdict field `storage`
-/// (unboxed words must not be traced as refs).
+/// Last path segment is `ItemsBlock`, `FixedObjectArray`, `BytesBlock` or
+/// `UnicodeIO` under a `*mut` (`*mut ItemsBlock`, `*mut FixedObjectArray`, …).
+/// RPython treats `Ptr(GcArray(OBJECTPTR))` and `Ptr(STR)` as GC pointer
+/// fields; the layout generator emits `offset_of!(Struct, field)`. Skip the
+/// mapdict field `storage` (unboxed words must not be traced as refs).
 fn type_is_gc_block_ptr(ty: &Type) -> bool {
     let ty = unwrap_type_group(ty);
     let Type::Ptr(p) = ty else {
@@ -2457,7 +2457,10 @@ fn type_is_gc_block_ptr(ty: &Type) -> bool {
         return false;
     };
     path.path.segments.last().is_some_and(|s| {
-        s.ident == "ItemsBlock" || s.ident == "FixedObjectArray" || s.ident == "BytesBlock"
+        s.ident == "ItemsBlock"
+            || s.ident == "FixedObjectArray"
+            || s.ident == "BytesBlock"
+            || s.ident == "UnicodeIO"
     })
 }
 

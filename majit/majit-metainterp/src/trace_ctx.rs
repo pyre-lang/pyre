@@ -3311,6 +3311,7 @@ impl TraceCtx {
     /// fix has to decide what each site should answer for an unresolved box,
     /// which is a per-site question; dropping the sentinel here or there is
     /// not it.
+    #[inline]
     pub fn lookup_opref_concrete(&self, opref: OpRef) -> Option<Value> {
         if opref.is_constant() {
             return opref.inline_const_to_value();
@@ -3347,6 +3348,7 @@ impl TraceCtx {
     /// `AbstractValue.getint()` / `getref_base()` / `getfloatstorage()`:
     /// constants carry the payload inline; `*FrontendOp` / `InputArg*`
     /// read `_resint` / `_resref` / `_resfloat` off the recorded box.
+    #[inline]
     pub fn box_value(&self, opref: OpRef) -> Option<Value> {
         if let Some(v) = opref.inline_const_to_value() {
             Some(v)
@@ -5856,6 +5858,7 @@ impl TraceCtx {
         self.field_sanity_load(obj_ptr, &descr, Type::Ref)
     }
 
+    #[inline]
     pub fn concrete_of_opref(&self, opref: OpRef) -> Option<Value> {
         if opref.is_constant() {
             // history.py:220/261/307 box.type parity: the OpRef variant
@@ -8560,10 +8563,13 @@ impl TraceCtx {
                 }
                 _ => None,
             };
-            let stamp = value_pin
-                .as_ref()
-                .map(|g| Value::Ref(g.get()))
-                .unwrap_or(concrete);
+            // Each record below can move the value: read the pin at each use.
+            let live_value = || {
+                value_pin
+                    .as_ref()
+                    .map(|g| Value::Ref(g.get()))
+                    .unwrap_or(concrete)
+            };
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
             // `optimize_VIRTUAL_REF_FINISH` (`virtualize.py`) emits
@@ -8582,7 +8588,7 @@ impl TraceCtx {
                     index,
                     index_runtime_value,
                     value,
-                    stamp,
+                    live_value(),
                     adescr.clone(),
                     false,
                 );
@@ -8598,11 +8604,11 @@ impl TraceCtx {
                         vable_ptr,
                         &fdescr,
                         index_runtime_value,
-                        stamp,
+                        live_value(),
                     )
                 });
                 if !written && let Some(ptr) = self.live_ptr_of(array_opref) {
-                    self.array_store(ptr, index_runtime_value, &adescr, stamp);
+                    self.array_store(ptr, index_runtime_value, &adescr, live_value());
                 }
             }
             return VableArrayStore::Stored(None);

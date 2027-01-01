@@ -2227,7 +2227,7 @@ pub fn jump_target_forward_decoded(
 /// Forward jump helper for opcodes whose target is already the raw
 /// instruction oparg, not an `Arg<Label>` field.
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn jump_target_forward_from_oparg(
     code: &CodeObject,
     next_instr: usize,
@@ -2239,7 +2239,7 @@ pub fn jump_target_forward_from_oparg(
 
 /// Backward jump counterpart of [`jump_target_forward_decoded`].
 #[inline]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 pub fn jump_target_backward_decoded(
     code: &CodeObject,
     next_instr: usize,

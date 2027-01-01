@@ -225,7 +225,7 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
         } else {
             pyre_object::PY_NULL
         },
-        outer_active_boxes: Vec::new(),
+        outer_active_boxes: OuterActiveBoxes::EMPTY,
         ..Default::default()
     });
     let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&top_regs_r);
@@ -1801,7 +1801,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
     // Paused root portal frame for the multi-frame guard snapshot.
     let root_frame = compute_bridge_root_parent_frame(root_sym, ctx, root_pc)?;
     let outer_jitcode_index = root_frame.jitcode_index;
-    let outer_active_boxes = root_frame.boxes.clone();
+    let outer_active_boxes = OuterActiveBoxes::from_slice(&root_frame.boxes);
 
     let callee_code = jc.code.as_slice();
     // Build-time helpers (`JitCode::from_canonical`) resolve `d`/`j` through
@@ -1935,7 +1935,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
         }
         // Outermost-first within the level: the paused caller, then the tails
         // that ran between it and this frame, if the chain carried any.
-        let mut guard_parents = vec![parent_for_current.clone()];
+        let mut guard_parents: InlineParents = smallvec::smallvec![parent_for_current.clone()];
         guard_parents.extend(pending_tails.drain(..));
         parent_guards.push(InlineFrameGuard::enter(
             session,
@@ -2089,7 +2089,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
             outer_resume_marker_jit_pc: root_frame.resume_marker_jit_pc,
             outer_jitcode_index,
         };
-        let mut callee_parents = vec![parent_for_current];
+        let mut callee_parents: InlineParents = smallvec::smallvec![parent_for_current];
         callee_parents.extend(pending_tails.drain(..));
         let _inline_frame = InlineFrameGuard::enter(
             session,

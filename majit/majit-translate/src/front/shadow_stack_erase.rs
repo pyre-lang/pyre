@@ -16178,59 +16178,58 @@ mod tests {
     /// fields (`framework.py` `gct_direct_call`).
     #[test]
     fn instantiated_rdict_int_key_store_brackets_are_scalar_replaced() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/llbc/pyre-object.ullbc"
-        );
-        if !std::path::Path::new(path).is_file() {
-            return;
-        }
-        let llbc = Llbc::load(path).expect("load pyre-object llbc");
-        let skipped = super::super::LoweringSkips::default();
-        let tomb = HashSet::new();
-        let gc = super::super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-        let empty_raw = HashSet::new();
-        let state = super::super::CrateLoweringState::new(
-            &llbc,
-            &tomb,
-            HashMap::new(),
-            skipped,
-            &gc,
-            &empty_raw,
-            None,
-            None,
-            crate::codewriter::call::StructLayoutTable::default(),
-            &[],
-        );
-        let lowering =
-            super::super::CrateLowering::new(&llbc, crate::HostStaticAddrs::default(), &[], &state);
-        let store = fun_ending(&llbc, "::w_dict_store_int_strategy");
-        let mut body = store.unstructured().expect("store body");
-        for (callee, bracketed) in [
-            ("::insert", false),
-            ("::setitem", false),
-            ("::setitem_with_hash", false),
-            ("::ll_dict_setitem_lookup_done", false),
-            ("::ll_dict_setitem_lookup_done_orig", true),
-            ("::ll_dict_grow", false),
-            ("::ll_dict_grow_orig", false),
-            ("::replace_entries_array", true),
-        ] {
-            let fd = first_callee_ending(&body, &llbc, callee)
-                .unwrap_or_else(|| panic!("{callee} is called"));
-            let template = fd.unstructured().expect("template body");
-            assert_eq!(
-                first_callee_ending(&template, &llbc, "::push_roots").is_some(),
-                bracketed,
-                "{callee} opens a root bracket"
+        let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+        crate::test_support::with_shared_link_write(std::iter::once(llbc), || {
+            let skipped = super::super::LoweringSkips::default();
+            let tomb = HashSet::new();
+            let gc = super::super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+            let empty_raw = HashSet::new();
+            let state = super::super::CrateLoweringState::new(
+                llbc,
+                &tomb,
+                HashMap::new(),
+                skipped,
+                &gc,
+                &empty_raw,
+                None,
+                None,
+                crate::codewriter::call::StructLayoutTable::default(),
+                &[],
             );
-            let generics = first_call_generics(&body, &llbc, fd.def_id).expect("call generics");
-            body = declare_clause_spec(&lowering, &llbc, fd, &generics)
-                .body
-                .body
-                .clone();
-            assert_no_root_bracket_calls(&body, &llbc, callee);
-        }
+            let lowering = super::super::CrateLowering::new(
+                llbc,
+                crate::HostStaticAddrs::default(),
+                &[],
+                &state,
+            );
+            let store = fun_ending(llbc, "::w_dict_store_int_strategy");
+            let mut body = store.unstructured().expect("store body");
+            for (callee, bracketed) in [
+                ("::insert", false),
+                ("::setitem", false),
+                ("::setitem_with_hash", false),
+                ("::ll_dict_setitem_lookup_done", false),
+                ("::ll_dict_setitem_lookup_done_orig", true),
+                ("::ll_dict_grow", false),
+                ("::ll_dict_grow_orig", false),
+                ("::replace_entries_array", true),
+            ] {
+                let fd = first_callee_ending(&body, llbc, callee)
+                    .unwrap_or_else(|| panic!("{callee} is called"));
+                let template = fd.unstructured().expect("template body");
+                assert_eq!(
+                    first_callee_ending(&template, llbc, "::push_roots").is_some(),
+                    bracketed,
+                    "{callee} opens a root bracket"
+                );
+                let generics = first_call_generics(&body, llbc, fd.def_id).expect("call generics");
+                body = declare_clause_spec(&lowering, llbc, fd, &generics)
+                    .body
+                    .body
+                    .clone();
+                assert_no_root_bracket_calls(&body, llbc, callee);
+            }
+        });
     }
 
     fn fun_ending<'a>(llbc: &'a Llbc, suffix: &str) -> &'a FunDecl {

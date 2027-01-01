@@ -182,10 +182,11 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
     let c = BASE + 0x3000;
     let t = BASE + 0x4000;
     let frames = vec![
-        InlineFrameGuard::enter(&outer, 0, false, false, vec![parent(a)], 0),
-        InlineFrameGuard::enter(&outer, 0, false, false, vec![parent(b)], 0),
+        InlineFrameGuard::enter(&outer, 0, false, false, smallvec::smallvec![parent(a)], 0),
+        InlineFrameGuard::enter(&outer, 0, false, false, smallvec::smallvec![parent(b)], 0),
     ];
-    let inner_frame = InlineFrameGuard::enter(&inner, 0, false, false, vec![parent(c)], 0);
+    let inner_frame =
+        InlineFrameGuard::enter(&inner, 0, false, false, smallvec::smallvec![parent(c)], 0);
     let forward = || {
         let mut seen = Vec::new();
         let mut visit = |root: &mut majit_ir::GcRef| {
@@ -291,7 +292,8 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
     let pre_call = parent(word);
     let stale = pre_call.clone();
     let interned = stale.boxes[0];
-    let frame = InlineFrameGuard::enter(&session, 0, false, false, vec![pre_call], 0);
+    let frame =
+        InlineFrameGuard::enter(&session, 0, false, false, smallvec::smallvec![pre_call], 0);
     let _wave = majit_ir::const_ptr_table::Wave::enter();
     majit_gc::shadow_stack::walk_my_extra_areas(|root| {
         if (word..word + 0x1000).contains(&root.0) {
@@ -1003,7 +1005,7 @@ fn send_ex_finished_helper_level_is_foriter_then_after_teardown() {
     };
     let after_teardown = after.resume_pc;
     let base = HelperLevel {
-        parents: vec![caller.clone()],
+        parents: smallvec::smallvec![caller.clone()],
         resume: HelperResume::Section,
         call_entry: HelperCallEntry::CallerBoundary,
         entry_array_len: None,
@@ -4226,9 +4228,10 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
 
 /// `descroperation.py _make_binop_impl` / `call.py get_jitcode` store
 /// `getfunctionptr` so `blackhole.py bhimpl_inline_call_r_r` native-calls
-/// the helper. The not-taken arm of `sub`'s `is_not_implemented`
-/// `goto_if_not` is `sub_impl`; remaining from that live marker must not
-/// fold `sub_impl`'s body blockers.
+/// the helper. `WarmRunnerDesc.prejit_optimizations` splices `shortcut_sub`
+/// and inlines `is_not_implemented` (just like `add`); remaining from the
+/// `live` marker right before `sub_impl` must not fold `sub_impl`'s body
+/// blockers.
 #[test]
 fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -4275,18 +4278,25 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
         crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::sub")
             .expect("sub");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
-    let not_impl = ops
+    // `WarmRunnerDesc.prejit_optimizations` splices the try-inline shortcut
+    // and inlines `is_not_implemented`. Resume before the surviving fallback call.
+    assert!(
+        ops.iter()
+            .all(|op| inline_call_callee_name(&sub.code, op) != Some("shortcut_sub"))
+    );
+    let sub_impl = ops
         .iter()
-        .find(|op| inline_call_callee_name(&sub.code, op) == Some("is_not_implemented"))
-        .expect("sub inline_call of is_not_implemented");
+        .find(|op| inline_call_callee_name(&sub.code, op) == Some("sub_impl"))
+        .expect("sub inline_call of sub_impl");
     let resume_pc = ops
         .iter()
-        .find(|op| op.opname == "live" && op.pc > not_impl.pc)
+        .rev()
+        .find(|op| op.opname == "live" && op.pc < sub_impl.pc)
         .map(|op| op.pc)
-        .expect("live marker after is_not_implemented");
+        .expect("live marker before sub_impl");
     assert!(
         !super::inline_call::helper_resume_reaches_blocker(sub.index(), resume_pc, None),
-        "sub resume at the live marker after is_not_implemented must not reach a blocker"
+        "sub remaining at its fallback must not fold sub_impl body blockers"
     );
 
     let crl = crate::jitcode_runtime::named_jitcode("compute_range_length")
@@ -7102,7 +7112,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
         recursion_greenkey: true,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents: Vec::new(),
+        parents: InlineParents::new(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -7155,7 +7165,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
     });
-    session.borrow_mut().framestack.last_mut().unwrap().parents = vec![parent];
+    session.borrow_mut().framestack.last_mut().unwrap().parents = smallvec::smallvec![parent];
     assert_eq!(
         super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, 0),
         Ok(()),
@@ -7323,7 +7333,7 @@ fn portal_may_force_records_the_callee_execution_context() {
         0,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -7639,7 +7649,7 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
         0,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -7797,7 +7807,7 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
         0,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -8400,7 +8410,7 @@ fn enter_inline_converted_call_trace_caller<'a>(
         w_code as usize,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -8607,7 +8617,7 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
             InlineFrameGuard::enter_helper(
                 &session,
                 HelperLevel {
-                    parents: Vec::new(),
+                    parents: InlineParents::new(),
                     resume,
                     call_entry: HelperCallEntry::Unavailable,
                     entry_array_len: None,
@@ -12158,6 +12168,101 @@ fn with_authoritative_descent_walk<R>(
     result
 }
 
+/// Portal of [`install_call_result_portal`] and its jitcode offsets.
+struct CallResultPortal {
+    installed: *const crate::state::JitCode,
+    live_before: usize,
+    call_pc: usize,
+    live_pc: usize,
+}
+
+/// Root `HelperReturn::CallResult` (`pyjitpl.py` `perform_call` /
+/// `newframe` / `capture_resumedata`) numbers a helper section when the
+/// Python caller can pause past the CALL with a known dest. Parent is
+/// preceding `-live-`, `residual_call`, after-call `-live-`
+/// (`handle_residual_call` / `get_list_of_active_boxes(in_a_call=True)`).
+fn install_call_result_portal(name: &str) -> CallResultPortal {
+    let (residual_then_live, _, live_off) = for_iter_residual_then_live();
+    let live_byte = crate::state::op_live();
+    let live_vars =
+        crate::state::intern_liveness(&[], &[0], &[]).expect("FOR_ITER dest color 0 must intern");
+    let mut code = vec![live_byte, live_vars as u8, (live_vars >> 8) as u8];
+    let live_before = 0usize;
+    let call_pc = code.len();
+    code.extend_from_slice(&residual_then_live);
+    let live_pc = call_pc + live_off;
+    let py_code = pyre_interpreter::compile_exec(&format!("{name} = None"))
+        .expect("test code should compile");
+    let raw = Box::into_raw(Box::new(py_code));
+    let w_code = pyre_interpreter::w_code_new(raw as *const ()).unwrap() as *const ();
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([live_before, call_pc, live_pc].into_iter().collect()),
+        c_num_regs_i: 1,
+        c_num_regs_r: 1,
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(raw);
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.n_py_instrs = 1;
+    pyjit.metadata.forward_py_pc_marker_by_jit_pc =
+        vec![(live_before, 0), (call_pc, 0), (live_pc, 0)];
+    pyjit.metadata.forward_py_pc_pred_by_jit_pc =
+        vec![(live_before, 0), (call_pc, 0), (live_pc, 0)];
+    pyjit
+        .metadata
+        .after_residual_fallthrough_py_pc_marker_by_jit_pc = vec![(call_pc, 0)];
+    pyjit.metadata.depth_trivia_marker_by_jit_pc = vec![(live_before, Some(0)), (live_pc, Some(0))];
+    pyjit.metadata.after_residual_call_resume_marker_by_jit_pc = vec![(call_pc, Some(live_pc))];
+    pyjit.metadata.result_color_after_residual_marker_by_jit_pc = vec![(call_pc, Some(0))];
+    pyjit.stamp_w_code(w_code);
+    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode;
+    CallResultPortal {
+        installed,
+        live_before,
+        call_pc,
+        live_pc,
+    }
+}
+
+/// [`with_authoritative_descent_walk`] at the CALL of an
+/// [`install_call_result_portal`] portal, whose offset `run` receives: a
+/// `HelperReturn::CallResult` descent declines a caller it cannot pause past
+/// the call.
+fn with_authoritative_call_result_walk<R>(
+    tc: &mut TraceCtx,
+    new_block: pyre_object::PyObjectRef,
+    run: impl FnOnce(&mut WalkContext<'_, '_, crate::state::PyreSym>, usize) -> R,
+) -> R {
+    use crate::state::PyreSym;
+
+    let _pair = crate::state::ensure_trace_test_driver();
+    let portal = install_call_result_portal("authoritative_call_result_portal");
+    let mut snapshot_sym = PyreSym::new_uninit(OpRef::input_arg_ref(0));
+    snapshot_sym.jitcode = portal.installed;
+    let mut mode = test_fbw_mode();
+    mode.snapshot_sym = &snapshot_sym;
+    let cpu = AllocTestCpu::new([new_block as i64]);
+    tc.set_cpu(Some(&cpu));
+    let mut regs_r = [tc.const_ref(1); 4];
+    let mut concrete_r = [ConcreteValue::Null; 4];
+    let result = with_authoritative_mode_walk(tc, mode, &mut regs_r, &mut concrete_r, |wc| {
+        wc.entry_py_pc = EntryPyPc::Jit(portal.call_pc);
+        wc.outer_resume_marker_jit_pc = Some(portal.live_pc);
+        // SAFETY: `install_jitcode_for` keeps the portal alive.
+        wc.outer_jitcode_index = unsafe { (*portal.installed).index as u32 };
+        wc.live_before_jit_pc = portal.live_before;
+        wc.live_after_jit_pc = portal.live_pc;
+        run(wc, portal.call_pc)
+    });
+    tc.set_cpu(None);
+    std::hint::black_box(&mut snapshot_sym);
+    result
+}
+
 fn with_authoritative_mode_walk<R>(
     tc: &mut TraceCtx,
     fbw_mode: FbwWalkMode<crate::state::PyreSym>,
@@ -12263,7 +12368,7 @@ fn portal_helper_call_result_does_not_number_a_call_entry_section() {
                 recursion_greenkey: false,
                 call_id: 0,
                 debug_merge_point_py_pc: None,
-                parents: vec![InlineParentFrame::from(InlineParentFrameData {
+                parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
                     jitcode_index,
                     call_jitcode_pc: None,
                     helper_entry_call_pc: None,
@@ -17059,6 +17164,54 @@ fn descr_get_f_back_is_the_pypy_leaf() {
 }
 
 #[test]
+fn descr_get_f_lineno_is_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // pyframe.py `fget_f_lineno`. LOAD_ATTR of `f_lineno` descends this
+    // graph instead of residualising `bh_load_attr_fn`.
+    let path = "pyre_interpreter::pyframe::descr_get_f_lineno";
+    let getter = crate::jitcode_runtime::pathed_jitcode(path)
+        .expect("descr_get_f_lineno must be a discovered jitcode");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&getter.code)
+        .map(|op| op.opname)
+        .collect();
+    assert!(
+        !getter.code.is_empty(),
+        "{path} must carry assembled bytecode; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| op.starts_with("getfield_vable_i")),
+        "{path} must read last_instr; ops={ops:?}"
+    );
+    let targets = inlined_residual_targets(&getter);
+    let is = |paths: &Vec<&str>, name: &str| paths.iter().any(|path| path.ends_with(name));
+    assert!(
+        targets.iter().any(|paths| is(paths, "::_offset2lineno")),
+        "{path} must residualise _offset2lineno; targets={targets:?}"
+    );
+}
+
+#[test]
+fn descr_get_f_lasti_is_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // pyframe.py `fget_f_lasti`. LOAD_ATTR of `f_lasti` descends this
+    // graph instead of residualising `bh_load_attr_fn`.
+    let path = "pyre_interpreter::pyframe::descr_get_f_lasti";
+    let getter = crate::jitcode_runtime::pathed_jitcode(path)
+        .expect("descr_get_f_lasti must be a discovered jitcode");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&getter.code)
+        .map(|op| op.opname)
+        .collect();
+    assert!(
+        !getter.code.is_empty(),
+        "{path} must carry assembled bytecode; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| op.starts_with("getfield_vable_i")),
+        "{path} must read last_instr; ops={ops:?}"
+    );
+}
+
+#[test]
 fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `space.newutf8` / `W_UnicodeObject.__init__` (`objspace.py` /
@@ -17957,6 +18110,28 @@ fn jitcode_residual_targets(jc: &majit_jitcode::jitcode::JitCode) -> Vec<Vec<&'s
                 .collect()
         })
         .collect()
+}
+
+/// [`jitcode_residual_targets`] of `jc` and of every jitcode its `inline_call_*`
+/// ops enter, transitively.
+fn inlined_residual_targets(jc: &majit_jitcode::jitcode::JitCode) -> Vec<Vec<&'static str>> {
+    let mut targets = jitcode_residual_targets(jc);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending: Vec<usize> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .filter_map(|op| inline_call_callee_index(&jc.code, &op))
+        .collect();
+    while let Some(index) = pending.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        let callee = &crate::jitcode_runtime::all_jitcodes()[index];
+        targets.extend(jitcode_residual_targets(callee));
+        pending.extend(
+            crate::jitcode_runtime::decoded_ops(&callee.code)
+                .filter_map(|op| inline_call_callee_index(&callee.code, &op)),
+        );
+    }
+    targets
 }
 
 fn jitcode_named_calls(code: &[u8]) -> Vec<(String, String)> {
@@ -24769,7 +24944,7 @@ fn release_gil_forcing_stores_precede_call() {
     let parent_state = WalkFrameState::new(WalkFrameStateData {
         callee_shadow: Some(shadow),
         concrete_registers_r: Vec::new(),
-        outer_active_boxes: Vec::new(),
+        outer_active_boxes: super::OuterActiveBoxes::EMPTY,
         ..Default::default()
     });
     let parent = InlineParentFrame::from(InlineParentFrameData {
@@ -24790,7 +24965,8 @@ fn release_gil_forcing_stores_precede_call() {
         result_slot: CallResultSlot::Unknown,
     });
     let session = std::cell::RefCell::new(WalkSession::default());
-    let _inline = InlineFrameGuard::enter(&session, 1, false, false, vec![parent], 0);
+    let _inline =
+        InlineFrameGuard::enter(&session, 1, false, false, smallvec::smallvec![parent], 0);
     let mut effect = majit_ir::EffectInfo::default();
     effect.extraeffect = majit_ir::ExtraEffect::CanRaise;
     effect.call_release_gil_target = (forces_folded_vref_for_release_gil as *const () as u64, 0);
@@ -26078,7 +26254,7 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
         recursion_greenkey: false,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents: vec![InlineParentFrame::from(InlineParentFrameData {
+        parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: 1,
             call_jitcode_pc: Some(0),
             helper_entry_call_pc: None,
@@ -26272,8 +26448,8 @@ fn residual_call_through_a_rust_pointer_records_its_call_stub() {
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
+            concrete_registers_r: Vec::new(),
+            outer_active_boxes: super::OuterActiveBoxes::EMPTY,
             ..Default::default()
         }),
         inline_callee_consts: None,
@@ -29403,49 +29579,12 @@ fn dest_write_sync_helper_subraise_is_finishframe_exception() {
     };
     let lookup = |_: usize| None;
 
-    // Root `HelperReturn::CallResult` (`pyjitpl.py` `perform_call` /
-    // `newframe` / `capture_resumedata`) numbers a helper section when the
-    // Python caller can pause past the CALL with a known dest. Parent is
-    // preceding `-live-`, `residual_call`, after-call `-live-`
-    // (`handle_residual_call` / `get_list_of_active_boxes(in_a_call=True)`).
-    let (residual_then_live, _, live_off) = for_iter_residual_then_live();
-    let live_byte = crate::state::op_live();
-    let live_vars =
-        crate::state::intern_liveness(&[], &[0], &[]).expect("FOR_ITER dest color 0 must intern");
-    let mut code = vec![live_byte, live_vars as u8, (live_vars >> 8) as u8];
-    let live_before = 0usize;
-    let call_pc = code.len();
-    code.extend_from_slice(&residual_then_live);
-    let live_pc = call_pc + live_off;
-    let source = "bytes_getitem_sync_subraise_parent = None";
-    let py_code = pyre_interpreter::compile_exec(source).expect("test code should compile");
-    let raw = Box::into_raw(Box::new(py_code));
-    let w_code = pyre_interpreter::w_code_new(raw as *const ()).unwrap() as *const ();
-    let runtime_jc = majit_metainterp::jitcode::JitCode::new("bytes_getitem_sync_subraise_parent");
-    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code,
-        startpoints: Some([live_before, call_pc, live_pc].into_iter().collect()),
-        c_num_regs_i: 1,
-        c_num_regs_r: 1,
-        ..Default::default()
-    });
-    let mut pyjit = crate::PyJitCode::skeleton(raw);
-    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
-    pyjit.metadata.is_drained = true;
-    pyjit.metadata.n_py_instrs = 1;
-    pyjit.metadata.forward_py_pc_marker_by_jit_pc =
-        vec![(live_before, 0), (call_pc, 0), (live_pc, 0)];
-    pyjit.metadata.forward_py_pc_pred_by_jit_pc =
-        vec![(live_before, 0), (call_pc, 0), (live_pc, 0)];
-    pyjit
-        .metadata
-        .after_residual_fallthrough_py_pc_marker_by_jit_pc = vec![(call_pc, 0)];
-    pyjit.metadata.depth_trivia_marker_by_jit_pc = vec![(live_before, Some(0)), (live_pc, Some(0))];
-    pyjit.metadata.after_residual_call_resume_marker_by_jit_pc = vec![(call_pc, Some(live_pc))];
-    pyjit.metadata.result_color_after_residual_marker_by_jit_pc = vec![(call_pc, Some(0))];
-    pyjit.stamp_w_code(w_code);
-    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
-        as *const crate::state::JitCode;
+    let CallResultPortal {
+        installed,
+        live_before,
+        call_pc,
+        live_pc,
+    } = install_call_result_portal("bytes_getitem_sync_subraise_parent");
 
     let mut tc = fresh_trace_ctx();
     let dest = dummy_same_as_r_box(&mut tc);
@@ -29901,7 +30040,7 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
         call_site_py_pc: 0,
         outer_jitcode_index: test_outer_resume_jitcode_index(),
         call_site_marker: Some(0),
-        call_site_active: Vec::new(),
+        call_site_active: OuterActiveBoxes::EMPTY,
     };
     let result = super::inline_call::walk_translated_builtin_wrapper(
         &mut wc,
@@ -30057,7 +30196,7 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
         call_site_py_pc: 0,
         outer_jitcode_index: test_outer_resume_jitcode_index(),
         call_site_marker: Some(0),
-        call_site_active: Vec::new(),
+        call_site_active: OuterActiveBoxes::EMPTY,
     };
     let result = super::inline_call::walk_translated_builtin_wrapper(
         &mut wc,
@@ -31758,7 +31897,7 @@ fn numbered_helper_level(parents: Vec<InlineParentFrame>) -> InlineFrame {
         recursion_greenkey: false,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents,
+        parents: parents.into(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -31778,7 +31917,7 @@ fn python_level(parents: Vec<InlineParentFrame>) -> InlineFrame {
         recursion_greenkey: false,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents,
+        parents: parents.into(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -32240,7 +32379,7 @@ fn python_inline_entry_paths_publish_parent_sections() {
         1,
         false,
         false,
-        vec![numbered_helper_parent(caller, 0)],
+        smallvec::smallvec![numbered_helper_parent(caller, 0)],
         0,
     );
     assert_eq!(
@@ -32255,7 +32394,7 @@ fn python_inline_entry_paths_publish_parent_sections() {
         2,
         false,
         false,
-        vec![numbered_helper_parent(caller, 0), send_ex],
+        smallvec::smallvec![numbered_helper_parent(caller, 0), send_ex],
         0,
     );
     assert_eq!(
@@ -32270,7 +32409,7 @@ fn python_inline_entry_paths_publish_parent_sections() {
         3,
         false,
         false,
-        vec![
+        smallvec::smallvec![
             numbered_helper_parent(caller, 0),
             numbered_helper_parent(nested, 0),
         ],
@@ -32778,6 +32917,17 @@ fn a_level_resuming_on_an_abort_op_may_stop_the_blackhole() {
         majit_metainterp::MIFrame::new(std::sync::Arc::new(runtime_jc), pc)
     };
 
+    let mut permanent = live();
+    permanent.push(insns_opname_to_byte()["abort_permanent/"]);
+    assert!(
+        super::level_may_stop_blackhole(
+            &frame_at("permanent-after-live", permanent, 0),
+            false,
+            None
+        ),
+        "a non-root frame cannot hand its abort_permanent coordinate to the root"
+    );
+
     let mut abort_code = live();
     let abort_pc = abort_code.len();
     abort_code.extend(abort_op());
@@ -32860,7 +33010,7 @@ fn helper_activation_identity_is_the_shared_frame_state_not_jitcode_index() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(1848, 18, outer.clone())],
+            smallvec::smallvec![paused_helper_parent_for_activation(1848, 18, outer.clone())],
             0,
         ),
         InlineFrameGuard::enter(
@@ -32868,7 +33018,7 @@ fn helper_activation_identity_is_the_shared_frame_state_not_jitcode_index() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(1848, 18, inner.clone())],
+            smallvec::smallvec![paused_helper_parent_for_activation(1848, 18, inner.clone())],
             0,
         ),
     ];
@@ -32963,7 +33113,7 @@ fn splice_skips_helper_activations_already_on_the_latched_framestack() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(
+            smallvec::smallvec![paused_helper_parent_for_activation(
                 1848,
                 18,
                 try_inplace.clone(),
@@ -32975,7 +33125,7 @@ fn splice_skips_helper_activations_already_on_the_latched_framestack() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(
+            smallvec::smallvec![paused_helper_parent_for_activation(
                 1779,
                 50,
                 lookup.clone(),
@@ -33026,7 +33176,7 @@ fn splice_inserts_a_missing_helper_activation_below_the_innermost() {
         0,
         false,
         false,
-        vec![paused_helper_parent_for_activation(
+        smallvec::smallvec![paused_helper_parent_for_activation(
             1848,
             18,
             try_inplace.clone(),
@@ -36543,7 +36693,7 @@ fn jit_merge_point_inlined_first_visit_continues_before_loop_header() {
         recursion_greenkey: true,
         call_id: 1,
         debug_merge_point_py_pc: None,
-        parents: Vec::new(),
+        parents: InlineParents::new(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -36653,7 +36803,7 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
         recursion_greenkey: true,
         call_id: 1,
         debug_merge_point_py_pc: None,
-        parents: Vec::new(),
+        parents: InlineParents::new(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -39451,7 +39601,7 @@ fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
         recursion_greenkey: true,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents: vec![parent],
+        parents: smallvec::smallvec![parent],
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -40208,7 +40358,7 @@ fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         call_site_py_pc: CALL_PY_PC,
         outer_jitcode_index: jitcode_index,
         call_site_marker: Some(LIVE_PC),
-        call_site_active: Vec::new(),
+        call_site_active: OuterActiveBoxes::EMPTY,
     };
     let pre_fold_pos = wc.trace_ctx.get_trace_position();
     let _ = super::inline_call::walk_translated_builtin_wrapper(
@@ -41712,7 +41862,7 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
         w_code: 0,
         is_being_profiled: false,
         recursion_greenkey: false,
-        parents: vec![InlineParentFrame::from(InlineParentFrameData {
+        parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: 0,
             call_jitcode_pc: Some(0),
             helper_entry_call_pc: None,
@@ -41741,7 +41891,7 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
     );
 }
 
-/// `try_walker_specialize_frame_lineno` non-owned arm: a receiver that is a
+/// `try_walker_orthodox_frame_getter` for `f_lineno`: a receiver that is a
 /// frame but not the executing virtualizable must force through
 /// `walker_nonstandard_virtualizable` (`pyjitpl.py opimpl_getfield_vable_i` ->
 /// `_nonstandard_virtualizable` -> `emit_force_virtualizable`) before
@@ -41750,7 +41900,6 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
 /// virtualizable boxes.
 #[test]
 fn frame_lineno_non_owned_arm_forces_before_last_instr_getfield() {
-    use crate::state::ConcreteValue;
     use pyre_interpreter::compile_exec;
 
     let _hook_guard = WalkerQmutHookGuard::install();
@@ -41759,21 +41908,23 @@ fn frame_lineno_non_owned_arm_forces_before_last_instr_getfield() {
     let mut frame = pyre_interpreter::pyframe::PyFrame::new(code).expect("frame allocation");
     frame.last_instr = 6;
     let frame_ptr = (&mut *frame) as *mut pyre_interpreter::PyFrame as usize;
-    let _restore = [RestoreConstPtr::intern(frame_ptr)];
+    let new_int = pyre_object::intobject::w_int_new_unique(0);
+    let _restore = [
+        RestoreConstPtr::intern(frame_ptr),
+        RestoreConstPtr::intern(new_int as usize),
+    ];
 
     let mut tc = fresh_trace_ctx();
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     tc.install_virtualizable_info(info);
     let obj = tc.const_ref(frame_ptr as i64);
-    let mut regs_r = [OpRef::NONE];
-    let mut concrete_r = [ConcreteValue::Null];
-    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
-        super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "f_lineno", 0, 'r')
+    let folded = with_authoritative_call_result_walk(&mut tc, new_int, |wc, pc| {
+        super::specialize::try_walker_orthodox_frame_getter(wc, pc, obj, "f_lineno", 0, 'r')
             .expect("fold")
     });
     assert_eq!(
         folded,
-        Some(DispatchOutcome::Continue),
+        Some(()),
         "non-owned f_lineno fold must accept a live frame that is not the executing virtualizable"
     );
 

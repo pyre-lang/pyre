@@ -92,12 +92,12 @@ jobs:
     name: pre-commit
     runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
         # The citation check below needs the merge ref's first parent.
         fetch-depth: 2
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v6
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
       with:
         python-version: 3.x
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -139,7 +139,7 @@ jobs:
     # made a rustfmt-red PR also light the ABI job first.
     needs: pre-commit
     steps:
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - name: Check the exported C declarations
@@ -169,7 +169,7 @@ jobs:
     # on a saturated pool is already the larger half of every job's latency.
     needs: pre-commit
     steps: &prepare-charon-llbc-steps
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - name: Allow long git checkout paths
@@ -197,7 +197,7 @@ jobs:
       shell: bash
       run: scripts/llbc_extract_selftest.py
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-    - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+    - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       with:
         cache-bin: false
         # rust-cache saves the dependency builds alone: it drops the workspace
@@ -717,7 +717,7 @@ jobs:
     # sequential dynasm+cranelift work.
     timeout-minutes: 120
     steps: &cargo-test-steps
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - name: Allow long git checkout paths
@@ -729,7 +729,7 @@ jobs:
       if: runner.os == 'Linux'
       shell: bash
       run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
-    - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+    - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       with:
         cache-bin: false
         # The debug dependency builds of this job, on Linux only; macOS and
@@ -1256,11 +1256,11 @@ jobs:
     # compilation and prepass work here.
     timeout-minutes: 75
     steps:
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-    - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+    - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       with:
         cache-bin: false
         # Reads the release dependency builds the `pyre/check.py` dynasm job
@@ -1356,7 +1356,7 @@ jobs:
     # 4.10s of user CPU between them, so the same ~100x lands near 10 min.
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -1392,7 +1392,7 @@ jobs:
           args=(--record build/codspeed-environment.json --reference "$reference")
         fi
         python3 scripts/codspeed-environment.py "${args[@]}" --github-output
-    - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+    - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       if: ${{ steps.environment.outputs.match != 'false' }}
       with:
         cache-bin: false
@@ -1527,7 +1527,7 @@ jobs:
         - backend: cranelift
           label: cranelift
     steps: &pyre-check-steps
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - name: Allow long git checkout paths
@@ -1537,7 +1537,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
     - name: Set up CPython
       id: cpython
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         # Pinned, because the oracle's version is part of every pyre-vs-CPython
         # parity result. A bare `3.15` resolves per runner image: on 2026-10-26
@@ -1546,7 +1546,7 @@ jobs:
         python-version: "3.15.2"
     - name: Set up PyPy
       id: pypy
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         # Pinned, because the oracle's version is part of every pyre-vs-pypy
         # ratio. A bare `pypy3.11` resolves per runner image: on 2026-09-22
@@ -1554,7 +1554,7 @@ jobs:
         # 7.3.23, and float_loop's pypy time on x86 halved with 8.0.0, so the
         # same tree read 2.0x on one host and 0.7x on another.
         python-version: "pypy3.11-v8.0.0"
-    - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+    - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
       with:
         cache-bin: false
         # The release dependency builds, see the prepare job. On Linux the

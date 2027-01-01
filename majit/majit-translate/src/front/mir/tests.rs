@@ -3910,14 +3910,9 @@ fn funccall_flat_from_args_does_not_residualize_remember_frame_locals() {
 /// The call edge recasts the shared header word to that list repr
 /// (`pairtype(AbstractBaseListRepr, AbstractBaseListRepr).convert_from_to`);
 /// the callee must never receive the Vec annotation.
-#[test]
-fn object_vec_recasts_at_slice_formal_wrapper_call() {
-    let path = crate::runtime_names::artifacts::MODULE_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
+fn check_object_vec_recasts_at_slice_formal_wrapper_call(graph: &crate::model::FunctionGraph) {
     let name = "pyre_module::module::_cffi_backend::wrapper::wrapper_call";
-    let graph = crate::test_support::lower_function(llbc, name)
-        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
-    let ops = graph_ops(&graph);
+    let ops = graph_ops(graph);
     let args_w = ops
         .iter()
         .find_map(|op| match &op.kind {
@@ -20186,39 +20181,69 @@ fn number_string_parser_str_formal_owns_strlen_directly() {
     );
 }
 
-/// The number-parser graphs of `rbigint` and the slot-store helpers, lowered
-/// once from the five production artefacts and checked by the helpers below.
+/// The graph `program` holds for the function `name` of `module`.
+fn program_graph<'a>(
+    program: &'a crate::front::semantic::SemanticProgram,
+    module: &str,
+    name: &str,
+) -> &'a crate::model::FunctionGraph {
+    let matches: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|function| function.name == name && function.module_path == module)
+        .collect();
+    match matches.as_slice() {
+        [function] => function.graph(),
+        _ => panic!(
+            "expected one function {module}::{name}, found {}",
+            matches.len()
+        ),
+    }
+}
+
+/// The number-parser graphs of `rbigint`, the slot-store helpers, the portal
+/// and functions of `pyre-module`, lowered once from the five production
+/// artefacts and checked by the helpers it calls.
 #[test]
 fn five_crate_program_graphs() {
     use crate::runtime_names::artifacts;
+    use crate::{ErrorCarrierSpec, HostStaticAddrs};
 
-    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
-        return;
-    };
-    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
-        return;
-    };
-    let Some(interpreter) =
-        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
-    else {
-        return;
-    };
-    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
-        return;
-    };
-    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
-        return;
-    };
+    let rlib = crate::test_support::load_ullbc(artifacts::MAJIT_RLIB_ULLBC);
+    let object = crate::test_support::load_ullbc(artifacts::OBJECT_ULLBC);
+    let interpreter = crate::test_support::load_ullbc(artifacts::INTERPRETER_ULLBC);
+    let module = crate::test_support::load_ullbc(artifacts::MODULE_ULLBC);
+    let jit = crate::test_support::load_ullbc(artifacts::JIT_ULLBC);
     // Production `jit_static_ref_addrs` `rbigint::HOLDER` (`bookkeeper.py`
     // `immutablevalue`). Without the row the Global is a nullary Call.
-    let refs = [("rbigint::HOLDER", 0x1234_5678_i64)];
+    let refs = [
+        ("rbigint::HOLDER", 0x1234_5678_i64),
+        ("module::gc::hook::HOOKS_OBJECT", 0x1111),
+    ];
     let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[rlib, object, interpreter, module, jit],
-        crate::HostStaticAddrs {
+        HostStaticAddrs {
             refs: &refs,
+            error_carrier: ErrorCarrierSpec {
+                carrier_path: "pyre_interpreter::error::PyError",
+                carrier_class: "",
+                carrier_wrappers: &[],
+                to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
+                from_exc_object: Some(("PyError", "from_exc_object")),
+            },
             ..Default::default()
         },
-        &["rbigint"],
+        &[
+            "rbigint",
+            "module::_cffi_backend::lib_obj",
+            "module::_cffi_backend::wrapper",
+            "module::_cffi_backend::ctypeptr",
+            "module::math::interp_math",
+            "module::pyexpat",
+            "module::_random",
+            "module::_ssl::ssl_socket_methods",
+            "module::gc::hook",
+        ],
         &[
             "parse_digit_string",
             "_from_numberstring_parser",
@@ -20227,14 +20252,76 @@ fn five_crate_program_graphs() {
             "ll_dyn_meta_slot_store",
             "ll_slice_len_slot_store",
             "raw_write_ptr",
+            "eval_loop_jit",
+            "module::_cffi_backend::lib_obj::get_attr_elidable",
+            "module::_cffi_backend::lib_obj::_orig_get_attr_elidable_unlikely_name",
+            "module::_cffi_backend::wrapper::wrapper_call",
+            "module::_cffi_backend::ctypeptr::prepare_file",
+            "module::_cffi_backend::ctypeptr::prepare_file_argument",
+            "module::math::interp_math::__majit_wrap_math_log",
+            "module::pyexpat::<Impl>::flush_character_buffer",
+            "module::_random::<Impl>::rnd",
+            "module::_ssl::ssl_socket_methods::<Impl>::set_owner",
+            "module::gc::hook::app_hooks_ptr",
         ],
     )
-    .expect("build five-crate rbigint graphs");
+    .expect("build the five-crate graphs");
     check_number_string_parser_five_crate_strlen_is_not_unknown_receiver(&program);
     check_parse_digit_string_five_crate_holder_fields_are_getfield(&program);
     check_parse_string_from_binary_base_checked_arith_is_ovf_op(&program);
     check_parse_string_from_binary_base_fieldless_err_payload_is_not_recast(&program);
     check_ll_dyn_meta_slot_store_five_crate_cast_int_to_uint_before_raw_write(&program);
+    let portal = program_graph(&program, "eval", "eval_loop_jit");
+    crate::codewriter::jtransform::tests::check_eval_loop_jit_can_enter_jit_marker_lowers_to_loop_header_false(
+        portal,
+    );
+    super::strformat::tests::check_pypyjitdriver_named_const_is_a_marker_receiver_constant(portal);
+    crate::harvested_funcobj_hints_tests::check_product_get_attr_elidable_orig_residual_is_elidable_can_raise(
+        program_graph(&program, "module::_cffi_backend::lib_obj", "get_attr_elidable"),
+        program_graph(
+            &program,
+            "module::_cffi_backend::lib_obj",
+            "_orig_get_attr_elidable_unlikely_name",
+        ),
+    );
+    check_object_vec_recasts_at_slice_formal_wrapper_call(program_graph(
+        &program,
+        "module::_cffi_backend::wrapper",
+        "wrapper_call",
+    ));
+    check_prepare_file_null_mut_emits_voidp_nullptr(
+        program_graph(&program, "module::_cffi_backend::ctypeptr", "prepare_file"),
+        program_graph(
+            &program,
+            "module::_cffi_backend::ctypeptr",
+            "prepare_file_argument",
+        ),
+    );
+    check_slice_get_constant_index_lowers_to_a_guarded_item_read(program_graph(
+        &program,
+        "module::math::interp_math",
+        "__majit_wrap_math_log",
+    ));
+    check_mem_take_of_a_string_field_stays_a_call(program_graph(
+        &program,
+        "module::pyexpat::<Impl>",
+        "flush_character_buffer",
+    ));
+    super::flowcontext::tests::check_random_rnd_keeps_regular_call_to_core_body(program_graph(
+        &program,
+        "module::_random::<Impl>",
+        "rnd",
+    ));
+    super::flowcontext::tests::check_cell_set_of_a_call_result_writes_the_cell_field(
+        program_graph(
+            &program,
+            "module::_ssl::ssl_socket_methods::<Impl>",
+            "set_owner",
+        ),
+    );
+    super::consteval::tests::check_app_hooks_ptr_once_lock_get_leaves_the_call_without_chosen_layout(
+        program_graph(&program, "module::gc::hook", "app_hooks_ptr"),
+    );
 }
 
 /// Five-crate two-phase annotate of `NumberStringParser::new`: a Wtf8
@@ -55539,29 +55626,13 @@ fn null_mut_of_interned_c_void_ptr_emits_voidp_nullptr() {
 /// Production `prepare_file`: `Ok(null_mut())` dest is interned VOIDP.
 /// A leftover GC `null_mut` is classdef-less `SomeInstance` and cannot
 /// union with `prepare_file_argument`'s SomePtr return.
-#[test]
-fn prepare_file_null_mut_emits_voidp_nullptr() {
+fn check_prepare_file_null_mut_emits_voidp_nullptr(
+    graph: &crate::model::FunctionGraph,
+    arg_graph: &crate::model::FunctionGraph,
+) {
     use crate::translator::rtyper::lltypesystem::rffi::VOIDP;
-    use crate::{ErrorCarrierSpec, HostStaticAddrs};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-module.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let addrs = HostStaticAddrs {
-        error_carrier: ErrorCarrierSpec {
-            carrier_path: "pyre_interpreter::error::PyError",
-            carrier_class: "",
-            carrier_wrappers: &[],
-            to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
-            from_exc_object: Some(("PyError", "from_exc_object")),
-        },
-        ..Default::default()
-    };
     let name = "pyre_module::module::_cffi_backend::ctypeptr::prepare_file";
-    let graph = crate::test_support::lower_function_with_static_addrs(llbc, name, addrs)
-        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
-    assert_null_mut_is_typed_nullptr(&graph, &VOIDP, name);
+    assert_null_mut_is_typed_nullptr(graph, &VOIDP, name);
     use crate::model::{CallTarget, OpKind};
     let arg_call = graph
         .blocks
@@ -55586,11 +55657,8 @@ fn prepare_file_null_mut_emits_voidp_nullptr() {
         stamped, *VOIDP,
         "Result Ok *mut c_void keeps VOIDP through remint"
     );
-    crate::translator::rtyper::legacy_annotator::annotate(&graph);
-    let arg_name = "pyre_module::module::_cffi_backend::ctypeptr::prepare_file_argument";
-    let arg_graph = crate::test_support::lower_function_with_static_addrs(llbc, arg_name, addrs)
-        .unwrap_or_else(|err| panic!("lower {arg_name}: {err:?}"));
-    crate::translator::rtyper::legacy_annotator::annotate(&arg_graph);
+    crate::translator::rtyper::legacy_annotator::annotate(graph);
+    crate::translator::rtyper::legacy_annotator::annotate(arg_graph);
 }
 
 /// `null_mut()` dest `*mut *mut c_void` is `cast_int_to_ptr(VOIDPP, 0)`
@@ -65363,17 +65431,11 @@ fn unicode_hash_atomic_store_is_the_exact_residual_choke_point() {
     );
 }
 
-#[test]
-fn slice_get_constant_index_lowers_to_a_guarded_item_read() {
+fn check_slice_get_constant_index_lowers_to_a_guarded_item_read(
+    graph: &crate::model::FunctionGraph,
+) {
     use crate::model::{CallTarget, OpKind};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-module.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
     let name = "pyre_module::module::math::interp_math::__majit_wrap_math_log";
-    let graph = crate::test_support::lower_function(llbc, name)
-        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
     assert!(
             !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
                 matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
@@ -117684,21 +117746,10 @@ fn mem_take_of_a_one_word_item_vec_field_moves_the_header_out() {
 
 /// A `String` field is a three-word native header while its value is a GC
 /// `STR`, so `mem::take` of one is not a field exchange.
-#[test]
-fn mem_take_of_a_string_field_stays_a_call() {
+fn check_mem_take_of_a_string_field_stays_a_call(graph: &crate::model::FunctionGraph) {
     use crate::model::{CallTarget, OpKind};
 
-    let Some(module) =
-        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::MODULE_ULLBC)
-    else {
-        return;
-    };
-    let graph = crate::test_support::lower_function(
-        module,
-        "pyre_module::module::pyexpat::<Impl>::flush_character_buffer",
-    )
-    .expect("lower flush_character_buffer");
-    let ops = graph_ops(&graph);
+    let ops = graph_ops(graph);
     assert!(
         ops.iter().any(|op| matches!(
             &op.kind,

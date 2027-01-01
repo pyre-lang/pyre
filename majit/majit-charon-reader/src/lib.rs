@@ -643,28 +643,43 @@ impl Llbc {
         let mut dedup_const: Vec<(u64, DedupBody)> = Vec::new();
         let mut dedup_layout: Vec<(u64, DedupBody)> = Vec::new();
         let mut span_bodies: Vec<(u32, ullbc::SpanData)> = Vec::new();
-        collect_dedup_bodies(
-            bytes,
-            &mut dedup_adt,
-            &mut dedup_body,
-            &mut dedup_trait,
-            &mut dedup_const,
-            &mut dedup_layout,
-            &mut span_bodies,
-        );
-        dedup_adt.sort_by_key(|&(id, _)| id);
-        dedup_adt.dedup_by_key(|p| p.0);
-        dedup_body.sort_by_key(|p| p.0);
-        dedup_body.dedup_by_key(|p| p.0);
-        dedup_trait.sort_by_key(|p| p.0);
-        dedup_trait.dedup_by_key(|p| p.0);
-        dedup_const.sort_by_key(|p| p.0);
-        dedup_const.dedup_by_key(|p| p.0);
-        dedup_layout.sort_by_key(|p| p.0);
-        dedup_layout.dedup_by_key(|p| p.0);
-        span_bodies.sort_by_key(|p| p.0);
-        span_bodies.dedup_by_key(|p| p.0);
-        let mut file: LlbcFile = serde_json::from_slice(bytes).map_err(SchemaError::Parse)?;
+        let mut file: LlbcFile = if bytes.len() >= 1_000_000 {
+            std::thread::scope(|scope| {
+                let scan = scope.spawn(|| {
+                    collect_dedup_bodies(
+                        bytes,
+                        &mut dedup_adt,
+                        &mut dedup_body,
+                        &mut dedup_trait,
+                        &mut dedup_const,
+                        &mut dedup_layout,
+                        &mut span_bodies,
+                    );
+                });
+                // Keep `from_slice` on the calling thread so `raw_body::PARSE_BACKING`
+                // thread-local storage remains visible to `RawBody::deserialize`.
+                let parsed = serde_json::from_slice(bytes).map_err(SchemaError::Parse);
+                scan.join().expect("collect_dedup_bodies panicked");
+                parsed
+            })?
+        } else {
+            collect_dedup_bodies(
+                bytes,
+                &mut dedup_adt,
+                &mut dedup_body,
+                &mut dedup_trait,
+                &mut dedup_const,
+                &mut dedup_layout,
+                &mut span_bodies,
+            );
+            serde_json::from_slice(bytes).map_err(SchemaError::Parse)?
+        };
+        sort_unique_by_key(&mut dedup_adt, |p| p.0);
+        sort_unique_by_key(&mut dedup_body, |p| p.0);
+        sort_unique_by_key(&mut dedup_trait, |p| p.0);
+        sort_unique_by_key(&mut dedup_const, |p| p.0);
+        sort_unique_by_key(&mut dedup_layout, |p| p.0);
+        sort_unique_by_key(&mut span_bodies, |p| p.0);
         ullbc::attach_promoted_inits(&mut file, &dedup_const);
         dedup_adt.shrink_to_fit();
         dedup_body.shrink_to_fit();
@@ -2096,6 +2111,115 @@ fn rewrite_sidecar_ty(llbc: &Llbc, v: &serde_json::Value, depth: u8, ctx: TyRewr
 /// its own `seen` set so a layout `Plus` that is written first does
 /// not steal the later type body (`clause_spec::Space`). Within one
 /// space the bodies are identical, so the first one is kept.
+fn sort_unique_by_key<T, K: Ord>(items: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    let already_sorted_unique = items.windows(2).all(|w| key(&w[0]) < key(&w[1]));
+    if !already_sorted_unique {
+        items.sort_by_key(|item| key(item));
+        items.dedup_by_key(|item| key(item));
+    }
+}
+
+/// Dense bitset for Charon's zero-based hash-cons ids with a sparse `HashSet`
+/// fallback for ids at or above `DENSE_LIMIT`. Avoids SipHash overhead on the
+/// hot `collect_dedup_bodies` loop.
+struct SeenIds {
+    bits: Vec<u64>,
+    overflow: std::collections::HashSet<u64>,
+}
+
+impl SeenIds {
+    const DENSE_LIMIT: u64 = 4_194_304;
+
+    fn new() -> Self {
+        Self {
+            bits: Vec::new(),
+            overflow: std::collections::HashSet::new(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: u64) -> bool {
+        if id < Self::DENSE_LIMIT {
+            let idx = (id / 64) as usize;
+            self.bits
+                .get(idx)
+                .is_some_and(|w| (w & (1u64 << (id % 64))) != 0)
+        } else {
+            self.overflow.contains(&id)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u64) -> bool {
+        if id < Self::DENSE_LIMIT {
+            let idx = (id / 64) as usize;
+            if idx >= self.bits.len() {
+                self.bits.resize(idx + 1, 0);
+            }
+            let mask = 1u64 << (id % 64);
+            let was_set = (self.bits[idx] & mask) != 0;
+            self.bits[idx] |= mask;
+            !was_set
+        } else {
+            self.overflow.insert(id)
+        }
+    }
+}
+
+#[inline]
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() {
+        match bytes[*pos] {
+            b' ' | b'\t' | b'\r' | b'\n' => *pos += 1,
+            _ => break,
+        }
+    }
+}
+
+#[inline]
+fn parse_json_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *bytes.get(*pos)?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut val = (first - b'0') as u64;
+    *pos += 1;
+    if first == b'0' {
+        if bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        return Some(0);
+    }
+    while let Some(&b) = bytes.get(*pos) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+        *pos += 1;
+    }
+    Some(val)
+}
+
+/// Parse `[<ws><id><ws>,<ws>` right after `"Value":`, returning `(id, body_start)`.
+#[inline]
+fn parse_value_pair_prefix(bytes: &[u8]) -> Option<(u64, usize)> {
+    let mut pos = 0usize;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos).copied() != Some(b'[') {
+        return None;
+    }
+    pos += 1;
+    skip_json_ws(bytes, &mut pos);
+    let id = parse_json_u64(bytes, &mut pos)?;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos).copied() != Some(b',') {
+        return None;
+    }
+    pos += 1;
+    skip_json_ws(bytes, &mut pos);
+    Some((id, pos))
+}
+
 fn collect_dedup_bodies(
     bytes: &[u8],
     adt: &mut Vec<(u64, u64)>,
@@ -2105,156 +2229,410 @@ fn collect_dedup_bodies(
     layouts: &mut Vec<(u64, DedupBody)>,
     spans: &mut Vec<(u32, ullbc::SpanData)>,
 ) {
-    // The artefact is UTF-8 JSON; on the off chance it is not, there are
-    // no Value entries to find and the typed parse will fail
-    // loudly downstream.
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
-    };
     // `SerDedup::Value` is the wrapper for every hash-consed value, so the
     // key is shared by types, trait refs, constants, and spans. Each kind
     // numbers its ids from zero, so the tables stay separate.
-    const KEY: &str = "\"Value\":";
-    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut seen_trait: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut seen_const: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut seen_layout: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut seen_span: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for (off, _) in text.match_indices(KEY) {
+    // The key bytes are all ASCII (< 0x80), so scanning raw bytes matches
+    // UTF-8 boundaries without a separate whole-file UTF-8 validation pass;
+    // `serde_json::from_slice::<LlbcFile>` validates the full document.
+    const KEY: &[u8] = b"\"Value\":";
+    let finder = memchr::memmem::Finder::new(KEY);
+    let mut seen = SeenIds::new();
+    let mut seen_trait = SeenIds::new();
+    let mut seen_const = SeenIds::new();
+    let mut seen_layout = SeenIds::new();
+    let mut seen_span = SeenIds::new();
+    for off in finder.find_iter(bytes) {
         let val_start = off + KEY.len();
-        // The value after the key is the `[id, body]` array; deserialize
-        // exactly that one value (the deserializer stops at the array's
-        // close, ignoring the trailing document).
-        let mut de = serde_json::Deserializer::from_slice(&bytes[val_start..]);
-        let Ok((id, raw)) = <(u64, Box<serde_json::value::RawValue>)>::deserialize(&mut de) else {
+        let val_bytes = &bytes[val_start..];
+        let Some((id, body_off)) = parse_value_pair_prefix(val_bytes) else {
             continue;
         };
-        match classify_value_body(&raw) {
-            ValueBody::Ty => {
+        let body_bytes = &val_bytes[body_off..];
+        let kind = classify_value_body_bytes(body_bytes);
+        match kind {
+            ValueBody::Other => continue,
+            ValueBody::Span => {
+                if seen_span.contains(id) {
+                    continue;
+                }
+                if let Some(data) = ullbc::parse_span_data_fast(body_bytes) {
+                    if seen_span.insert(id) {
+                        let id = u32::try_from(id).expect("span id exceeds u32");
+                        spans.push((id, data));
+                    }
+                    continue;
+                }
+                let mut de = serde_json::Deserializer::from_slice(val_bytes);
+                let Ok((id, raw)) = <(u64, &serde_json::value::RawValue)>::deserialize(&mut de)
+                else {
+                    continue;
+                };
+                if seen_span.contains(id) {
+                    continue;
+                }
+                if let Some(data) = ullbc::span_data_from_body(raw)
+                    && seen_span.insert(id)
+                {
+                    let id = u32::try_from(id).expect("span id exceeds u32");
+                    spans.push((id, data));
+                }
+            }
+            ValueBody::Ty { is_adt } => {
+                if seen.contains(id) {
+                    continue;
+                }
+                let mut de = serde_json::Deserializer::from_slice(val_bytes);
+                let Ok((id, raw)) = <(u64, &serde_json::value::RawValue)>::deserialize(&mut de)
+                else {
+                    continue;
+                };
                 if seen.insert(id) {
-                    if let Some(def_id) = adt_def_id_from_ty_body(&raw) {
+                    if is_adt && let Some(def_id) = adt_def_id_from_ty_body(raw) {
                         adt.push((id, def_id));
                     }
                     bodies.push((
                         id,
                         DedupBody {
-                            raw,
+                            raw: raw.to_owned(),
                             parsed: std::sync::OnceLock::new(),
                         },
                     ));
                 }
             }
             ValueBody::Trait => {
+                if seen_trait.contains(id) {
+                    continue;
+                }
+                let mut de = serde_json::Deserializer::from_slice(val_bytes);
+                let Ok((id, raw)) = <(u64, &serde_json::value::RawValue)>::deserialize(&mut de)
+                else {
+                    continue;
+                };
                 if seen_trait.insert(id) {
                     traits.push((
                         id,
                         DedupBody {
-                            raw,
+                            raw: raw.to_owned(),
                             parsed: std::sync::OnceLock::new(),
                         },
                     ));
                 }
             }
             ValueBody::Const => {
+                if seen_const.contains(id) {
+                    continue;
+                }
+                let mut de = serde_json::Deserializer::from_slice(val_bytes);
+                let Ok((id, raw)) = <(u64, &serde_json::value::RawValue)>::deserialize(&mut de)
+                else {
+                    continue;
+                };
                 if seen_const.insert(id) {
                     consts.push((
                         id,
                         DedupBody {
-                            raw,
+                            raw: raw.to_owned(),
                             parsed: std::sync::OnceLock::new(),
                         },
                     ));
                 }
             }
             ValueBody::Layout => {
+                if seen_layout.contains(id) {
+                    continue;
+                }
+                let mut de = serde_json::Deserializer::from_slice(val_bytes);
+                let Ok((id, raw)) = <(u64, &serde_json::value::RawValue)>::deserialize(&mut de)
+                else {
+                    continue;
+                };
                 if seen_layout.insert(id) {
                     layouts.push((
                         id,
                         DedupBody {
-                            raw,
+                            raw: raw.to_owned(),
                             parsed: std::sync::OnceLock::new(),
                         },
                     ));
                 }
             }
-            ValueBody::Span => {
-                if seen_span.insert(id)
-                    && let Some(data) = ullbc::span_data_from_body(&raw)
+            ValueBody::EscapedString => {
+                if seen.contains(id) {
+                    continue;
+                }
+                let mut de = serde_json::Deserializer::from_slice(val_bytes);
+                let Ok((id, raw)) = <(u64, &serde_json::value::RawValue)>::deserialize(&mut de)
+                else {
+                    continue;
+                };
+                if let Ok(kind) = serde_json::from_str::<&str>(raw.get())
+                    && TY_KINDS.contains(&kind)
+                    && seen.insert(id)
                 {
-                    let id = u32::try_from(id).expect("span id exceeds u32");
-                    spans.push((id, data));
+                    bodies.push((
+                        id,
+                        DedupBody {
+                            raw: raw.to_owned(),
+                            parsed: std::sync::OnceLock::new(),
+                        },
+                    ));
                 }
             }
-            ValueBody::Other => {}
         }
     }
 }
 
+const TY_KINDS: &[&str] = &[
+    "Scalar",
+    "Array",
+    "Slice",
+    "Adt",
+    "Ref",
+    "RawPtr",
+    "FnDef",
+    "FnPtr",
+    "DynTrait",
+    "Pattern",
+    "Never",
+    "Bool",
+    "TypeVar",
+    "TraitType",
+    "PtrMetadata",
+];
+
 enum ValueBody {
-    Ty,
+    Ty {
+        is_adt: bool,
+    },
     Trait,
     Const,
     /// `{"Constant": ...}` layout scalar. Ids restart apart from const exprs.
     Layout,
     Span,
+    /// Quoted string body containing a backslash escape; verify after serde decode.
+    EscapedString,
     Other,
 }
 
-/// One probe of the body's first key. An array body is a constant
-/// expression (`[literal, ty]`, including `Str` / `ByteStr` / `FnDef` /
-/// `Global` and the other const kinds). A layout scalar is the object
-/// `{"Constant": {"Value": [id, [literal, ty]]}}` and uses its own id
-/// space. An object body is otherwise a type, a trait ref (`"kind"`),
-/// or a span (`"data"`). A string body is a payload-free type kind
-/// (`"Never"`, `"Bool"`).
-fn classify_value_body(raw: &serde_json::value::RawValue) -> ValueBody {
-    const TY_KINDS: &[&str] = &[
-        "Scalar",
-        "Array",
-        "Slice",
-        "Adt",
-        "Ref",
-        "RawPtr",
-        "FnDef",
-        "FnPtr",
-        "DynTrait",
-        "Pattern",
-        "Never",
-        "Bool",
-        "TypeVar",
-        "TraitType",
-        "PtrMetadata",
-    ];
-    let text = raw.get().trim_start();
-    let Some(first) = text.as_bytes().first().copied() else {
+/// One probe of the body's first key directly on raw bytes (already trimmed of
+/// leading JSON whitespace by `parse_value_pair_prefix`). An array body is a
+/// constant expression (`[literal, ty]`, including `Str` / `ByteStr` / `FnDef`
+/// / `Global` and the other const kinds). A layout scalar is the object
+/// `{"Constant": {"Value": [id, [literal, ty]]}}` and uses its own id space.
+/// An object body is otherwise a type, a trait ref (`"kind"`), or a span
+/// (`"data"`). A string body is a payload-free type kind (`"Never"`, `"Bool"`).
+#[inline]
+fn classify_value_body_bytes(bytes: &[u8]) -> ValueBody {
+    let Some(&first) = bytes.first() else {
         return ValueBody::Other;
     };
     if first == b'[' {
         return ValueBody::Const;
     }
     if first == b'"' {
-        return match serde_json::from_str::<&str>(text) {
-            Ok(kind) if TY_KINDS.contains(&kind) => ValueBody::Ty,
-            _ => ValueBody::Other,
-        };
+        let rest = &bytes[1..];
+        let mut i = 0usize;
+        while i < rest.len() {
+            match rest[i] {
+                b'\\' => return ValueBody::EscapedString,
+                b'"' => {
+                    let s = &rest[..i];
+                    return if TY_KINDS.iter().any(|k| k.as_bytes() == s) {
+                        ValueBody::Ty { is_adt: false }
+                    } else {
+                        ValueBody::Other
+                    };
+                }
+                _ => i += 1,
+            }
+        }
+        return ValueBody::Other;
     }
     if first != b'{' {
         return ValueBody::Other;
     }
-    match first_json_key(text) {
-        Some("data") => ValueBody::Span,
-        Some("kind") => ValueBody::Trait,
-        Some("Constant") => ValueBody::Layout,
-        Some(key) if TY_KINDS.contains(&key) => ValueBody::Ty,
+    let Some(key) = first_json_key_bytes(bytes) else {
+        return ValueBody::Other;
+    };
+    match key {
+        b"data" => ValueBody::Span,
+        b"kind" => ValueBody::Trait,
+        b"Constant" => ValueBody::Layout,
+        b"Adt" => ValueBody::Ty { is_adt: true },
+        _ if TY_KINDS.iter().any(|k| k.as_bytes() == key) => ValueBody::Ty { is_adt: false },
         _ => ValueBody::Other,
     }
 }
 
-fn first_json_key(text: &str) -> Option<&str> {
-    let rest = text.trim_start().strip_prefix('{')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+#[inline]
+fn first_json_key_bytes(bytes: &[u8]) -> Option<&[u8]> {
+    let mut pos = 1usize;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos).copied() != Some(b'"') {
+        return None;
+    }
+    pos += 1;
+    let start = pos;
+    let rel_end = memchr::memchr(b'"', &bytes[start..])?;
+    Some(&bytes[start..start + rel_end])
+}
+
+/// Skip one JSON value starting at `*pos` (non-whitespace), advancing `*pos`
+/// past the end of that value. Returns `None` on malformed or truncated input.
+fn skip_json_value(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    skip_json_ws(bytes, pos);
+    match *bytes.get(*pos)? {
+        b'"' => {
+            *pos += 1;
+            while let Some(&b) = bytes.get(*pos) {
+                *pos += 1;
+                match b {
+                    b'\\' => {
+                        bytes.get(*pos)?;
+                        *pos += 1;
+                    }
+                    b'"' => return Some(()),
+                    _ => {}
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth = 1usize;
+            *pos += 1;
+            while let Some(&b) = bytes.get(*pos) {
+                *pos += 1;
+                match b {
+                    b'"' => {
+                        while let Some(&sb) = bytes.get(*pos) {
+                            *pos += 1;
+                            match sb {
+                                b'\\' => {
+                                    bytes.get(*pos)?;
+                                    *pos += 1;
+                                }
+                                b'"' => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => {
+            while let Some(&b) = bytes.get(*pos) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                *pos += 1;
+            }
+            Some(())
+        }
+    }
+}
+
+/// Fast byte-level parser for `{"Adt":{"id":<u64>,...,"builtin":null|"Box"|"Str"|"Tuple"}}`.
+/// Returns `Some(result)` on recognized shape, or `None` to fall back to `serde_json`.
+fn parse_adt_def_id_fast(bytes: &[u8]) -> Option<Option<u64>> {
+    let mut pos = 0usize;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos).copied() != Some(b'{') {
+        return None;
+    }
+    pos += 1;
+    skip_json_ws(bytes, &mut pos);
+    if !bytes[pos..].starts_with(b"\"Adt\"") {
+        return None;
+    }
+    pos += 5;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos).copied() != Some(b':') {
+        return None;
+    }
+    pos += 1;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos).copied() != Some(b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut id: Option<u64> = None;
+    let mut is_nominal = true;
+    let mut first_field = true;
+    loop {
+        skip_json_ws(bytes, &mut pos);
+        match *bytes.get(pos)? {
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            b',' if !first_field => {
+                pos += 1;
+                skip_json_ws(bytes, &mut pos);
+            }
+            _ if first_field => {}
+            _ => return None,
+        }
+        first_field = false;
+        if bytes.get(pos).copied() != Some(b'"') {
+            return None;
+        }
+        pos += 1;
+        let key_start = pos;
+        let key_len = memchr::memchr(b'"', &bytes[key_start..])?;
+        let key = &bytes[key_start..key_start + key_len];
+        pos += key_len + 1;
+        if key.contains(&b'\\') {
+            return None;
+        }
+        skip_json_ws(bytes, &mut pos);
+        if bytes.get(pos).copied() != Some(b':') {
+            return None;
+        }
+        pos += 1;
+        skip_json_ws(bytes, &mut pos);
+        match key {
+            b"id" => {
+                id = Some(parse_json_u64(bytes, &mut pos)?);
+            }
+            b"builtin" => {
+                if bytes[pos..].starts_with(b"null") {
+                    pos += 4;
+                    is_nominal = true;
+                } else if bytes.get(pos).copied() == Some(b'"') {
+                    pos += 1;
+                    let v_start = pos;
+                    let v_len = memchr::memchr(b'"', &bytes[v_start..])?;
+                    let val = &bytes[v_start..v_start + v_len];
+                    if val.contains(&b'\\') {
+                        return None;
+                    }
+                    pos += v_len + 1;
+                    is_nominal = val == b"Box";
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                skip_json_value(bytes, &mut pos)?;
+            }
+        }
+    }
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos).copied() != Some(b'}') {
+        return None;
+    }
+    let id = id?;
+    Some(is_nominal.then_some(id))
 }
 
 /// Project a type-expression body to its underlying ADT `def_id`,
@@ -2265,6 +2643,9 @@ fn first_json_key(text: &str) -> Option<&str> {
 /// `Value` tree: this runs once per hash-consed id at load time, and
 /// materialising all of them is what the [`DedupBody`] laziness avoids.
 fn adt_def_id_from_ty_body(raw: &serde_json::value::RawValue) -> Option<u64> {
+    if let Some(res) = parse_adt_def_id_fast(raw.get().as_bytes()) {
+        return res;
+    }
     #[derive(Deserialize)]
     struct Body {
         #[serde(rename = "Adt")]
@@ -3104,5 +3485,134 @@ mod tests {
             Some("million")
         );
         assert!(sparse.get(42).is_none());
+    }
+
+    #[test]
+    fn parse_span_data_fast_matches_serde_and_falls_back() {
+        let cases = [
+            (
+                br#"{"data":{"file_id":168,"beg":{"line":881,"col":17},"end":{"line":881,"col":34}},"generated_from_span":null}]"#.as_slice(),
+                Some((168, 881, 17, 881, 34)),
+            ),
+            (
+                br#"{"data":{"file_id":0,"beg":{"line":0,"col":0},"end":{"line":1,"col":2}},"generated_from_span":{"Deduplicated":99}}]"#.as_slice(),
+                Some((0, 0, 0, 1, 2)),
+            ),
+            (
+                br#"{"data":{"file_id":7,"beg":{"line":10,"col":2},"end":{"line":12,"col":8}}}]"#.as_slice(),
+                Some((7, 10, 2, 12, 8)),
+            ),
+            (
+                br#"{ "data" : { "file_id" : 3 , "beg" : { "line" : 4 , "col" : 5 } , "end" : { "line" : 6 , "col" : 7 } } , "generated_from_span" : null } ]"#.as_slice(),
+                Some((3, 4, 5, 6, 7)),
+            ),
+            // Nested inline generated_from_span falls back to serde_json.
+            (
+                br#"{"data":{"file_id":1,"beg":{"line":1,"col":0},"end":{"line":1,"col":1}},"generated_from_span":{"Value":[1,{"data":{"file_id":0,"beg":{"line":0,"col":0},"end":{"line":0,"col":1}},"generated_from_span":null}]}}]"#.as_slice(),
+                None,
+            ),
+            // Reordered keys fall back.
+            (
+                br#"{"data":{"beg":{"line":1,"col":0},"file_id":1,"end":{"line":1,"col":1}},"generated_from_span":null}]"#.as_slice(),
+                None,
+            ),
+            // Leading zero rejected.
+            (
+                br#"{"data":{"file_id":01,"beg":{"line":1,"col":0},"end":{"line":1,"col":1}},"generated_from_span":null}]"#.as_slice(),
+                None,
+            ),
+        ];
+        for (input, expected) in cases {
+            let got = ullbc::parse_span_data_fast(input)
+                .map(|s| (s.file_id, s.beg.line, s.beg.col, s.end.line, s.end.col));
+            assert_eq!(got, expected, "input: {}", String::from_utf8_lossy(input));
+        }
+    }
+
+    #[test]
+    fn adt_def_id_fast_handles_nested_builtins_and_fallbacks() {
+        let cases = [
+            (
+                r#"{"Adt":{"id":572,"generics":{"regions":[],"types":[{"Value":[1,{"Adt":{"id":999,"generics":{},"builtin":"Box"}}]}],"const_generics":[],"trait_refs":[]},"builtin":null}}"#,
+                Some(572),
+            ),
+            (
+                r#"{"Adt":{"id":12,"generics":{},"builtin":"Box"}}"#,
+                Some(12),
+            ),
+            (r#"{"Adt":{"id":13,"generics":{},"builtin":"Str"}}"#, None),
+            (r#"{"Adt":{"id":14,"generics":{},"builtin":"Tuple"}}"#, None),
+            (r#"{"Adt":{"id":15}}"#, Some(15)),
+            (
+                r#"{"Adt":{"builtin":"Box","generics":{"types":[{"builtin":"Str"}]},"id":16}}"#,
+                Some(16),
+            ),
+            (
+                r#"{"Adt":{"id":17,"builtin":null,"generics":{"note":"\"builtin\":\"Str\"}"}}}"#,
+                Some(17),
+            ),
+            (r#"{"Scalar":"I32"}"#, None),
+        ];
+        for (json, expected) in cases {
+            let raw = serde_json::value::RawValue::from_string(json.to_string()).unwrap();
+            assert_eq!(adt_def_id_from_ty_body(&raw), expected, "json: {json}");
+        }
+    }
+
+    #[test]
+    fn collect_dedup_bodies_handles_dups_overflow_unsorted_and_other() {
+        // Note: `id` 4_194_304 exercises SeenIds overflow HashSet; ids arrive
+        // unsorted; duplicate ids keep the first entry; `Other` and `not_array`
+        // are ignored.
+        let doc = concat!(
+            r#"{"charon_version":"t","has_errors":false,"translated":{"crate_name":"c","fun_decls":[],"extra":["#,
+            r#"{"Value":[10,{"Adt":{"id":100,"generics":{},"builtin":null}}]},"#,
+            r#"{"Value":[10,{"Adt":{"id":999,"generics":{},"builtin":null}}]},"#,
+            r#"{"Value":[4194304,{"Scalar":"U8"}]},"#,
+            r#"{"Value":[4194304,{"Scalar":"I64"}]},"#,
+            r#"{"Value":[2,"Bool"]},"#,
+            r#"{"Value":[3,{"UnknownKind":123}]},"#,
+            r#"{"Value":"not_array"},"#,
+            r#"{"Value":[5,{"data":{"file_id":4,"beg":{"line":1,"col":2},"end":{"line":3,"col":4}},"generated_from_span":null}]},"#,
+            r#"{"Value":[1,{"data":{"file_id":9,"beg":{"line":5,"col":6},"end":{"line":7,"col":8}},"generated_from_span":{"Deduplicated":5}}]},"#,
+            r#"{"Value":[5,{"data":{"file_id":99,"beg":{"line":0,"col":0},"end":{"line":0,"col":0}},"generated_from_span":null}]},"#,
+            r#"{"Value":[7,{"kind":{"TraitDecl":1},"generics":{}}]},"#,
+            r#"{"Value":[8,[{"Scalar":"I32"},{"Deduplicated":0}]]},"#,
+            r#"{"Value":[6,{"Constant":{"Deduplicated":8}}]}"#,
+            r#"]}}"#
+        );
+        let llbc = Llbc::from_slice_lenient(doc.as_bytes()).expect("parses");
+        assert_eq!(llbc.dedup_adt, vec![(10, 100)]);
+        assert_eq!(llbc.dedup_body.table_len(), 4_194_305);
+        assert_eq!(
+            llbc.dedup_body
+                .get(4_194_304)
+                .and_then(|v| v["Scalar"].as_str()),
+            Some("U8")
+        );
+        assert_eq!(
+            llbc.dedup_body.get(2).and_then(|v| v.as_str()),
+            Some("Bool")
+        );
+        assert!(llbc.dedup_body.get(3).is_none());
+        assert_eq!(
+            llbc.span_bodies
+                .iter()
+                .map(|(id, s)| (*id, s.file_id, s.beg.line, s.beg.col, s.end.line, s.end.col))
+                .collect::<Vec<_>>(),
+            vec![(1, 9, 5, 6, 7, 8), (5, 4, 1, 2, 3, 4)]
+        );
+        assert!(llbc.dedup_trait.get(7).is_some());
+        assert!(llbc.dedup_const.get(8).is_some());
+        assert!(llbc.dedup_layout.get(6).is_some());
+    }
+
+    #[test]
+    fn from_slice_lenient_rejects_invalid_utf8() {
+        let mut bytes =
+            br#"{"charon_version":"t","has_errors":false,"translated":{"crate_name":"c","fun_decls":[]}}"#
+                .to_vec();
+        bytes.push(0xff);
+        assert!(Llbc::from_slice_lenient(&bytes).is_err());
     }
 }

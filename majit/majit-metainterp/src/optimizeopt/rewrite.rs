@@ -374,21 +374,37 @@ impl OptRewrite {
                 return OptimizationResult::Remove;
             }
         } else {
-            // rewrite.py:550-553: non-instance array pointer comparison.
-            // If both are ArrayPtrInfo with known-different length bounds,
-            // they cannot be the same object.
-            let lb0 = info0
-                .clone()
-                .and_then(|mut i| i.getlenbound(None, &ctx.arena));
-            let lb1 = info1
-                .clone()
-                .and_then(|mut i| i.getlenbound(None, &ctx.arena));
-            if let (Some(lb0), Some(lb1)) = (lb0, lb1)
-                && lb0.borrow().known_ne(&lb1.borrow())
-            {
-                let b = Operand::from_bound_op(op_rc);
-                ctx.make_constant_box(&b, Value::Int(expect_isnot as i64));
-                return OptimizationResult::Remove;
+            // rewrite.py `_optimize_oois_ooisnot`: non-instance array pointer
+            // comparison. Lazily initialize lenbounds on the live infos
+            // rather than on cloned snapshots.
+            let r0 = ctx.resolve_operand_operand(arg0);
+            let r1 = ctx.resolve_operand_operand(arg1);
+            let is_array_like = |info: Option<&PtrInfo>| {
+                matches!(
+                    info,
+                    Some(
+                        PtrInfo::Array(_)
+                            | PtrInfo::VirtualArray(_)
+                            | PtrInfo::VirtualArrayStruct(_)
+                    )
+                )
+            };
+            let both_array_like =
+                r0.with_ptr_info(is_array_like) && r1.with_ptr_info(is_array_like);
+            if both_array_like {
+                let lb0 = ctx
+                    .with_ptr_info_mut(&r0, |i| i.getlenbound(None, &ctx.arena))
+                    .flatten();
+                let lb1 = ctx
+                    .with_ptr_info_mut(&r1, |i| i.getlenbound(None, &ctx.arena))
+                    .flatten();
+                if let (Some(lb0), Some(lb1)) = (lb0, lb1)
+                    && lb0.borrow().known_ne(&lb1.borrow())
+                {
+                    let b = Operand::from_bound_op(op_rc);
+                    ctx.make_constant_box(&b, Value::Int(expect_isnot as i64));
+                    return OptimizationResult::Remove;
+                }
             }
         }
 
@@ -4056,6 +4072,44 @@ mod tests {
         assert!(
             matches!(result, Err(crate::optimize::InvalidLoop(_))),
             "expected InvalidLoop, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_ptr_eq_mixed_array_and_non_array_does_not_init_lenbound() {
+        let mut ctx =
+            OptContext::with_inputarg_types(64, &[majit_ir::Type::Ref, majit_ir::Type::Ref]);
+        let arr_box = ctx.inputargs[0].clone();
+        let other_box = ctx.inputargs[1].clone();
+        let arr_descr: majit_ir::DescrRef = std::sync::Arc::new(
+            majit_ir::descr::SimpleArrayDescr::new(77, 0, 8, 77, majit_ir::Type::Int),
+        );
+        ctx.set_ptr_info(
+            &arr_box,
+            PtrInfo::Array(crate::optimizeopt::info::ArrayPtrInfo {
+                descr: arr_descr,
+                lenbound: None,
+                items: Vec::new(),
+                last_guard_pos: -1,
+            }),
+        );
+        ctx.set_ptr_info(&other_box, PtrInfo::nonnull());
+
+        let cmp_rc = majit_ir::OpRc::new_in(
+            &ctx.arena,
+            Op::new(OpCode::PtrEq, &[arr_box.clone(), other_box]),
+        );
+        ctx.arena.adopt_op(&cmp_rc);
+        let pass = OptRewrite::new();
+        let res = pass.optimize_oois_ooisnot(&cmp_rc, &cmp_rc, false, false, &mut ctx);
+        assert!(matches!(res, OptimizationResult::PassOn));
+        let arr_lenbound_is_none = arr_box.with_ptr_info(|info| match info {
+            Some(PtrInfo::Array(a)) => a.lenbound.is_none(),
+            _ => false,
+        });
+        assert!(
+            arr_lenbound_is_none,
+            "rewrite.py OptRewrite._optimize_oois_ooisnot must check both infos are array-like before calling getlenbound"
         );
     }
 }

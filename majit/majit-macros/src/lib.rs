@@ -38,6 +38,19 @@ mod sandbox_replace;
 mod valuefmt;
 mod virtualizable;
 
+/// jtransform.py rewrite_op_getarrayitem uses the lowered ARRAY.OF.
+/// Preserve the interpreter's concrete item type (e.g. a transparent
+/// integer wrapper) while checking the stride used by the JIT descriptor.
+fn header_items(element: &Path) -> proc_macro2::TokenStream {
+    quote! {{
+        fn __items<T, const N: usize>(p: *mut [T; N]) -> *mut T {
+            const { assert!(core::mem::size_of::<T>() == core::mem::size_of::<#element>()) }
+            p.cast()
+        }
+        __items(core::ptr::addr_of_mut!((*__majit_arr_block).items))
+    }}
+}
+
 /// `llexternal` (`rffi.py`): funcptr, `ccall_<name>`, and the forwarding wrapper.
 /// `macro = true` or `macro = "NAME"` is `rffi.py generate_macro_wrapper`.
 #[proc_macro]
@@ -534,6 +547,7 @@ fn rewrite_jit_inline_ref_param_fields(
                 // the block, and element 0 is `header.items` — the same
                 // concrete shape `jit_interp` emits for `ElementType in Header`.
                 *expr = if let Some(header) = header {
+                    let items = crate::header_items(&element);
                     syn::parse_quote! {
                         {
                             let __majit_arr_val = #rhs;
@@ -546,9 +560,7 @@ fn rewrite_jit_inline_ref_param_fields(
                                 >(
                                     (*(__majit_arr_obj as *const #struct_path)).#member,
                                 );
-                                let __majit_arr_items = (__majit_arr_block as *mut u8).add(
-                                    core::mem::offset_of!(#header, items),
-                                ) as *mut #element;
+                                let __majit_arr_items = #items;
                                 *__majit_arr_items.add(__majit_arr_idx as usize) = __majit_arr_val;
                             }
                         }
@@ -590,6 +602,7 @@ fn rewrite_jit_inline_ref_param_fields(
                 let mut idx = (*index_expr.index).clone();
                 self.visit_expr_mut(&mut idx);
                 *expr = if let Some(header) = header {
+                    let items = crate::header_items(&element);
                     syn::parse_quote! {
                         {
                             let __majit_arr_obj = #base;
@@ -601,9 +614,7 @@ fn rewrite_jit_inline_ref_param_fields(
                                 >(
                                     (*(__majit_arr_obj as *const #struct_path)).#member,
                                 );
-                                let __majit_arr_items = (__majit_arr_block as *mut u8).add(
-                                    core::mem::offset_of!(#header, items),
-                                ) as *mut #element;
+                                let __majit_arr_items = #items;
                                 *__majit_arr_items.add(__majit_arr_idx as usize)
                             }
                         }
@@ -944,6 +955,28 @@ fn is_raw_pointer_type(ty: &Type) -> bool {
     matches!(ty, Type::Ptr(_)) || is_pointer_alias(ty)
 }
 
+/// `*mut …FixedObjectArray` (last ident), a GC array pointer.
+fn is_fixed_object_array_ptr(ty: &Type) -> bool {
+    let Type::Ptr(ptr) = ty else {
+        return false;
+    };
+    path_type_last_ident(&ptr.elem).is_some_and(|ident| ident == "FixedObjectArray")
+}
+
+/// Native `view_as_kwargs` result: two GC array pointers.
+///
+/// jitcode stores that pair as one TupleRepr GCREF
+/// (`rtuple.py` `TupleRepr.lowleveltype`). Other two-item tuples stay
+/// [`HelperCallKind::Unsupported`].
+fn is_two_gc_pointer_fixed_object_array_tuple(ty: &Type) -> bool {
+    let Type::Tuple(tuple) = ty else {
+        return false;
+    };
+    tuple.elems.len() == 2
+        && is_fixed_object_array_ptr(&tuple.elems[0])
+        && is_fixed_object_array_ptr(&tuple.elems[1])
+}
+
 /// Path aliases of a thin pointer. The proc-macro sees tokens, not the
 /// expanded type, so these last-idents are the same one-word case as
 /// `Type::Ptr`.
@@ -1203,6 +1236,7 @@ fn helper_call_kind_for_type(ty: &Type) -> HelperCallKind {
         || is_shared_rstr_ref(ty)
         || nullable_pointer_option(ty)
         || option_of_project_error_inner(ty).is_some()
+        || is_two_gc_pointer_fixed_object_array_tuple(ty)
     {
         return HelperCallKind::Ref;
     }
@@ -1959,6 +1993,82 @@ fn emit_helper_fnaddr_ctors(
     quote! { #(#ctors)* }
 }
 
+/// `NATIVE_ENTRY_SUFFIX` (`"$native"`) row: the function's own entry.
+/// `concat!` needs a string literal; the const is that same spelling.
+fn emit_native_entry_fnaddr_registration(
+    path_name: &Ident,
+    native_ptr: &proc_macro2::TokenStream,
+    arity: u8,
+    abi: &str,
+) -> proc_macro2::TokenStream {
+    let static_name = format_ident!("__MAJIT_HELPER_FNADDR_{path_name}_native");
+    let row = quote! {
+        ::majit_ir::helper_fnaddr::HelperFnAddr::new(
+            ::core::concat!(::core::module_path!(), "::", stringify!(#path_name), "$native"),
+            #native_ptr,
+            #arity,
+            #abi,
+        )
+    };
+    quote! {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[::majit_ir::linkme::distributed_slice(::majit_ir::helper_fnaddr::HELPER_FNADDRS)]
+            #[linkme(crate = ::majit_ir::linkme)]
+            #[allow(non_upper_case_globals, unused)]
+            static #static_name: ::majit_ir::helper_fnaddr::HelperFnAddr = #row;
+        }
+    }
+}
+
+fn emit_native_entry_fnaddr_registrations(
+    path_names: &[&Ident],
+    native_ptr: &proc_macro2::TokenStream,
+    arity: u8,
+    abi: &str,
+) -> proc_macro2::TokenStream {
+    let rows = path_names
+        .iter()
+        .map(|path_name| emit_native_entry_fnaddr_registration(path_name, native_ptr, arity, abi));
+    quote! { #(#rows)* }
+}
+
+fn emit_native_entry_fnaddr_ctor(
+    path_name: &Ident,
+    native_ptr: &proc_macro2::TokenStream,
+    arity: u8,
+    abi: &str,
+) -> proc_macro2::TokenStream {
+    let ctor_name = format_ident!("__majit_register_helper_fnaddr_{path_name}_native");
+    let register = quote! {
+        ::majit_ir::helper_fnaddr::register(
+            ::core::concat!(::core::module_path!(), "::", stringify!(#path_name), "$native"),
+            #native_ptr,
+            #arity,
+            #abi,
+        );
+    };
+    quote! {
+        #[cfg(target_arch = "wasm32")]
+        #[::ctor::ctor(unsafe)]
+        fn #ctor_name() {
+            #register
+        }
+    }
+}
+
+fn emit_native_entry_fnaddr_ctors(
+    path_names: &[&Ident],
+    native_ptr: &proc_macro2::TokenStream,
+    arity: u8,
+    abi: &str,
+) -> proc_macro2::TokenStream {
+    let ctors = path_names
+        .iter()
+        .map(|path_name| emit_native_entry_fnaddr_ctor(path_name, native_ptr, arity, abi));
+    quote! { #(#ctors)* }
+}
+
 /// Linker symbol for the associated `register_impl_method` function.
 ///
 /// Nested items inside the trampoline cannot name `Self` (`E0401`), and
@@ -2293,6 +2403,19 @@ fn helper_return_to_i64(
             ::majit_rlib::lltypesystem::rffi::write_raw_owned_header(__majit_owned) as i64
         }});
     }
+    if is_two_gc_pointer_fixed_object_array_tuple(ty) {
+        let Type::Tuple(tuple) = ty else {
+            return None;
+        };
+        let Type::Ptr(ptr) = &tuple.elems[0] else {
+            return None;
+        };
+        let elem = &ptr.elem;
+        return Some(quote! {{
+            let (__item0, __item1) = #value;
+            <#elem as ::majit_ir::helper_fnaddr::GcPointerPairItem>::pair_to_word(__item0, __item1)
+        }});
+    }
     if matches!(ty, Type::BareFn(_)) {
         return Some(quote! { (#value) as usize as i64 });
     }
@@ -2596,9 +2719,30 @@ fn emit_helper_call_target_fn(
     }
     let trampoline_abi = trampoline_abi_string(func, word_enums);
     let trace_ptr = trampoline_fn_ptr(&trace_target_name, in_impl);
+    let native_ptr = trampoline_fn_ptr(helper_name, in_impl);
+    let foa_pair_result = match &func.sig.output {
+        ReturnType::Type(_, ty) => is_two_gc_pointer_fixed_object_array_tuple(ty),
+        ReturnType::Default => false,
+    };
     let method_span = func.sig.ident.span();
     let shim_registration = if register_fnaddr && !has_float_arg && !in_impl {
-        emit_helper_fnaddr_registrations(&fnaddr_path_names, &trace_ptr, arity, &trampoline_abi)
+        let word = emit_helper_fnaddr_registrations(
+            &fnaddr_path_names,
+            &trace_ptr,
+            arity,
+            &trampoline_abi,
+        );
+        let native = if foa_pair_result {
+            emit_native_entry_fnaddr_registrations(
+                &fnaddr_path_names,
+                &native_ptr,
+                arity,
+                &trampoline_abi,
+            )
+        } else {
+            quote! {}
+        };
+        quote! { #word #native }
     } else if register_fnaddr && !has_float_arg && in_impl {
         emit_impl_helper_fnaddr_ctor(&trace_target_name, method_span)
     } else {
@@ -2760,7 +2904,13 @@ fn emit_helper_call_target_fn(
             #sibling
         }
     } else if register_fnaddr && !in_impl {
-        emit_helper_fnaddr_ctors(&fnaddr_path_names, &trace_ptr, arity, &trampoline_abi)
+        let word = emit_helper_fnaddr_ctors(&fnaddr_path_names, &trace_ptr, arity, &trampoline_abi);
+        let native = if foa_pair_result {
+            emit_native_entry_fnaddr_ctors(&fnaddr_path_names, &native_ptr, arity, &trampoline_abi)
+        } else {
+            quote! {}
+        };
+        quote! { #word #native }
     } else {
         quote! {}
     };
@@ -7197,6 +7347,26 @@ mod tests {
         assert!(
             tramp_text.contains("non_snake_case"),
             "trampoline of a leading-underscore name must allow non_snake_case, got {tramp_text}"
+        );
+    }
+
+    #[test]
+    fn two_fixed_object_array_tuple_is_a_ref_word_and_emits_native_entry() {
+        let func = parse_fn(
+            "unsafe fn view_as_kwargs(s: PyObjectRef) -> (*mut FixedObjectArray, *mut FixedObjectArray) { (core::ptr::null_mut(), core::ptr::null_mut()) }",
+        );
+        assert_eq!(trampoline_skip_reason(&func, "look_inside_iff", &[]), None);
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&func, true, None, "look_inside_iff", &[], false)
+                .expect("emit")
+                .expect("word adapter");
+        let text = tokens.to_string();
+        assert!(text.contains("GcPointerPairItem"), "{text}");
+        assert!(text.contains("pair_to_word"), "{text}");
+        assert!(text.contains("$native"), "{text}");
+        assert!(
+            text.contains("view_as_kwargs as * const ()"),
+            "native row must name the pair function, got {text}"
         );
     }
 

@@ -39,14 +39,27 @@ import pickle
 import encodings.latin_1
 import encodings.raw_unicode_escape
 
+# Finish the import nursery before lowering the thresholds. On wasm even
+# the length of PYTHONPYCACHEPREFIX shifts a minor collection across the
+# measured guards (1104 or 1105 failures with the same 66 loops). A full
+# collection changes which loops compile. The core build has no gc module.
+try:
+    import gc
+except ImportError:
+    pass
+else:
+    gc.collect(0)
+
 try:
     import pypyjit
 
     # Several `save`/`load` traces run past the limit, and the bytecode the cut
     # lands on decides which method gets its own entry trace. A wasm trace is a
     # few ops longer than the 64-bit one, so the limit must sit away from such
-    # a step: 5903..6069 read the same counters on dynasm.
-    pypyjit.set_param("threshold=1,function_threshold=1,trace_limit=5985")
+    # a step. With forwarded Results split after cleanup, 5985 cuts past
+    # the memoize and save_global entries. Samples from 5780 through 5900
+    # on dynasm retain both entries and the original guard count.
+    pypyjit.set_param("threshold=1,function_threshold=1,trace_limit=5840")
 except ImportError:
     pass
 

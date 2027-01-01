@@ -41,7 +41,7 @@ pub mod virtualstate;
 pub mod vstring;
 // walkvirtual moved to crate::walkvirtual (RPython: metainterp/walkvirtual.py)
 
-use crate::optimizeopt::intutils::{IntBound, IntBoundMakeGuards};
+use crate::optimizeopt::intutils::IntBoundMakeGuards;
 use crate::resume::SnapshotBox;
 use info::{EnsuredPtrInfo, PtrInfo};
 use majit_ir::operand::Operand;
@@ -4552,12 +4552,14 @@ impl OptContext {
             );
         }
 
-        // unroll.py `ArrayPtrInfo` — deep-clone `lenbound` into a fresh cell
-        // so peeled-loop refinements never mutate the preamble's `lenbound`.
+        // unroll.py `setinfo_from_preamble` `ArrayPtrInfo` — call
+        // `preamble_info.getlenbound(None)` on the live source info, then
+        // deep-clone into a fresh cell so peeled-loop refinements never
+        // mutate the preamble's `lenbound`.
         if let PtrInfo::Array(ainfo) = preamble_info {
-            let cloned_bound = ainfo
-                .lenbound
-                .as_ref()
+            let cloned_bound = preamble_info_handle
+                .borrow_mut()
+                .getlenbound(None, &self.arena)
                 .map(|rc| rc.borrow().clone())
                 .unwrap_or_else(crate::optimizeopt::intutils::IntBound::nonnegative);
             self.set_ptr_info(
@@ -4572,17 +4574,16 @@ impl OptContext {
             );
         }
 
-        // unroll.py `StrPtrInfo` — preserve `sinfo.length` when `lenbound`
-        // is uninitialized and deep-clone into a fresh cell so peeled-loop
-        // refinements never mutate the preamble's `lenbound`.
+        // unroll.py `setinfo_from_preamble` `StrPtrInfo` — call
+        // `preamble_info.getlenbound(None)` on the live source info (which
+        // preserves `sinfo.length` lazily), then deep-clone into a fresh cell
+        // so peeled-loop refinements never mutate the preamble's `lenbound`.
         if let PtrInfo::Str(sinfo) = preamble_info {
-            let cloned_bound = if let Some(rc) = &sinfo.lenbound {
-                rc.borrow().clone()
-            } else if sinfo.length != -1 {
-                crate::optimizeopt::intutils::IntBound::from_constant(sinfo.length as i64)
-            } else {
-                crate::optimizeopt::intutils::IntBound::nonnegative()
-            };
+            let cloned_bound = preamble_info_handle
+                .borrow_mut()
+                .getlenbound(None, &self.arena)
+                .map(|rc| rc.borrow().clone())
+                .unwrap_or_else(crate::optimizeopt::intutils::IntBound::nonnegative);
             let new_info = crate::optimizeopt::info::StrPtrInfo {
                 lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
                     &self.arena,
@@ -5896,16 +5897,14 @@ impl OptContext {
             }
             // info.py ArrayPtrInfo.copy_fields_to_const →
             // constinfo._get_array_info(descr, optheap) → ArrayPtrInfo(descr).
+            // Upstream copies only `_items`, leaving `lenbound` uninitialized.
             PtrInfo::Array(v) if !v.items.is_empty() => {
                 let descr = v.descr.clone();
-                let lenbound = v.lenbound.as_ref().map(|rc| {
-                    majit_ir::intbound::IntBoundRc::new_in(&self.arena, rc.borrow().clone())
-                });
                 let items = v.items.clone();
                 let ci = self.const_infos.entry(key).or_insert_with(|| {
                     PtrInfo::Array(ArrayPtrInfo {
                         descr,
-                        lenbound,
+                        lenbound: None,
                         items: Vec::new(),
                         last_guard_pos: -1,
                     })
@@ -5916,7 +5915,6 @@ impl OptContext {
             }
             PtrInfo::VirtualArray(v) if !v.items.is_empty() => {
                 let descr = v.descr.clone();
-                let len = v.items.len() as i64;
                 let items: Vec<FieldEntry> = v
                     .items
                     .iter()
@@ -5925,10 +5923,7 @@ impl OptContext {
                 let ci = self.const_infos.entry(key).or_insert_with(|| {
                     PtrInfo::Array(ArrayPtrInfo {
                         descr,
-                        lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
-                            &self.arena,
-                            IntBound::from_constant(len),
-                        )),
+                        lenbound: None,
                         items: Vec::new(),
                         last_guard_pos: -1,
                     })
@@ -11052,6 +11047,57 @@ mod ensure_ptr_info_arg0_tests {
         assert_eq!((b_str.borrow().lower, b_str.borrow().upper), (11, 11));
         let b_uni = info.getlenbound(Some(1), &ctx.arena).unwrap();
         assert_eq!((b_uni.borrow().lower, b_uni.borrow().upper), (6, 6));
+    }
+
+    #[test]
+    fn live_lenbound_init_in_preamble_and_ptr_eq() {
+        let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref, Type::Ref]);
+        let descr: DescrRef = std::sync::Arc::new(TestSizeDescr {
+            index: 1,
+            is_object: false,
+        });
+        let a0 = ctx.inputargs[0].clone();
+        let a1 = ctx.inputargs[1].clone();
+        ctx.set_ptr_info(&a0, PtrInfo::array(descr.clone(), None));
+        ctx.set_ptr_info(&a1, PtrInfo::array(descr, None));
+
+        // setinfo_from_preamble must initialize the live source ArrayPtrInfo.lenbound.
+        let src_handle = a0.ptr_info_handle().unwrap();
+        let dst_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+        let dst = Operand::InputArg(&dst_ia);
+        ctx.setinfo_from_preamble(&dst, &src_handle, None);
+        match &*src_handle.borrow() {
+            PtrInfo::Array(a) => assert!(
+                a.lenbound.is_some(),
+                "setinfo_from_preamble must initialize live source ArrayPtrInfo.lenbound"
+            ),
+            other => panic!("expected PtrInfo::Array, got {other:?}"),
+        }
+
+        // PtrEq via OptRewrite must initialize both live ArrayPtrInfo.lenbound cells.
+        let a2_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(2));
+        let a2 = Operand::InputArg(&a2_ia);
+        let a3_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(3));
+        let a3 = Operand::InputArg(&a3_ia);
+        let d2: DescrRef = std::sync::Arc::new(TestSizeDescr {
+            index: 2,
+            is_object: false,
+        });
+        ctx.set_ptr_info(&a2, PtrInfo::array(d2.clone(), None));
+        ctx.set_ptr_info(&a3, PtrInfo::array(d2, None));
+        let eq_op = OpRc::new(Op::new(OpCode::PtrEq, &[a2.clone(), a3.clone()]));
+        eq_op.pos().set(OpRef::int_op(20));
+        let rewrite = crate::optimizeopt::rewrite::OptRewrite::new();
+        let _ = rewrite.propagate_forward(&eq_op, &eq_op, &mut None, &mut ctx);
+        for (name, box_) in [("a2", &a2), ("a3", &a3)] {
+            match &*box_.ptr_info_handle().unwrap().borrow() {
+                PtrInfo::Array(a) => assert!(
+                    a.lenbound.is_some(),
+                    "PtrEq must initialize live ArrayPtrInfo.lenbound on {name}"
+                ),
+                other => panic!("expected PtrInfo::Array, got {other:?}"),
+            }
+        }
     }
 
     /// optimizer.py:467-469 `if isinstance(opinfo, AbstractVirtualPtrInfo):

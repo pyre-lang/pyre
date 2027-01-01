@@ -354,8 +354,6 @@ spec_folds! {
     InstanceNext         => ("instance_next",            "residual_call", "-"),
     InstanceIter         => ("instance_iter",            "residual_call", "-"),
     GeneratorNext        => ("generator_next",           "residual_call", "-"),
-    FrameLasti           => ("frame_lasti",              "specialize",    "load_attr"),
-    FrameLineno          => ("frame_lineno",             "specialize",    "load_attr"),
     BareSuperCall        => ("bare_super_call",          "residual_call", "-"),
     BareSuperVirtual     => ("bare_super_virtual",       "residual_call", "-"),
     TwoArgSuperCall      => ("two_arg_super_call",       "residual_call", "-"),

@@ -262,8 +262,7 @@ charter §3.9 instead).
   strategy and `_pickle_support` (frame/generator/cell pickling);
   provisional `cpyext` (`pyre/docs/cpyext.md`) is missing `CPythonListStrategy`
   (`PySequence_Fast_ITEMS`), keeps a leaked address-keyed `PyType_FromSpec`
-  side table (`TypeSideTable`), is macOS/Linux-only, and stays off by default until `_testsinglephase` /
-  `_testmultiphase` build.
+  side table (`TypeSideTable`), and is macOS/Linux-only.
 - **F30 — Wasm `nbody` float tolerance (`wasm_float_tol=True`). [v]**
   `pyre/check.py` enables a float tolerance on wasm `nbody`, violating A4
   ("bit-exact — no float tolerances"). Root-cause the FMA/rounding divergence
@@ -436,10 +435,6 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   non-closure positional self-recursion `CALL_ASSEMBLER_R` has landed for the
   `fib_recursive` shape). The nested-loop / cross-loop walls (gh#152, gh#177)
   are closed.
-- **Phase C decision document** (gh#376, open): HPy (PyNI) is settled as a
-  parallel support target alongside `cpyext` (`design.md` §5, Phase C), and
-  no HPy code exists in the tree yet. The document still owes the cffi-class
-  question and the no-GIL / moving-GC contract of each surface.
 
 ---
 

@@ -2444,6 +2444,24 @@ pub fn fn_ptr_plan_is_word_abi(signature: &FnPtrSignature, plan: &AdapterPlan) -
         }
 }
 
+/// TupleRepr of GC pointer items (`rtuple.py` `TUPLE_TYPE`). Native
+/// `view_as_kwargs` is `(*mut FixedObjectArray, *mut FixedObjectArray)`;
+/// residual of that pair is one GCREF (`residual_gc_ptr_pair_to_word`).
+fn stub_result_is_gc_tuple(result: &ResultConversion) -> bool {
+    match result {
+        ResultConversion::RtypedInstance {
+            shape: RtypedShape::Tuple { elems },
+            ..
+        } => {
+            !elems.is_empty()
+                && elems
+                    .iter()
+                    .all(|elem| matches!(elem, ResultConversion::GcRef))
+        }
+        _ => false,
+    }
+}
+
 /// [`AdapterPlan`] of the call stub `target`
 /// (`descr.py CallDescr.create_call_stub`), for a [`fn_ptr_stub_target`].
 ///
@@ -2465,7 +2483,7 @@ pub fn plan_fn_ptr_stub(target: &SymbolicFnaddrTarget) -> Result<AdapterPlan, &'
         ResultConversion::ExceptionTransformed { ok, .. } => ok,
         result => result,
     };
-    matches!(
+    (matches!(
         result,
         ResultConversion::Void
             | ResultConversion::Word
@@ -2473,7 +2491,7 @@ pub fn plan_fn_ptr_stub(target: &SymbolicFnaddrTarget) -> Result<AdapterPlan, &'
             | ResultConversion::GcRef
             | ResultConversion::OptionNiche
             | ResultConversion::EnumToInt
-    )
+    ) || stub_result_is_gc_tuple(result))
     .then_some(plan)
     .ok_or("ret-shape")
 }
@@ -2501,6 +2519,7 @@ pub fn fn_ptr_rust_type(signature: &FnPtrSignature) -> Option<String> {
                 let args: Option<Vec<String>> = args.iter().map(spell).collect();
                 Some(format!("{path}<{}>", args?.join(", ")))
             }
+            TyShape::Tuple { .. } => rust_ty_path(ty),
             ty => rust_ty_path(ty),
         }
     }
@@ -6081,6 +6100,56 @@ mod tests {
                     elems: vec![ResultConversion::GcRef, ResultConversion::GcRef],
                 },
             }
+        );
+    }
+
+    /// Native `view_as_kwargs` is a pair of GC arrays; the call stub of that
+    /// FUNC packs them as one TupleRepr GCREF (`descr.py`
+    /// `CallDescr.create_call_stub`, `residual_gc_ptr_pair_to_word`).
+    #[test]
+    fn a_fn_ptr_returning_a_gc_tuple_is_called_through_its_stub() {
+        let array = TyShape::RawPtr {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(TyShape::adt(
+                "pyre_object::object_array::FixedObjectArray",
+                Vec::new(),
+            )),
+        };
+        let strategy = TyShape::Ref {
+            mutable: false,
+            sized: true,
+            pointee: Box::new(TyShape::adt(
+                "pyre_object::dictstrategy::DictStrategy",
+                Vec::new(),
+            )),
+        };
+        let signature = FnPtrSignature {
+            abi: "Rust".to_string(),
+            is_unsafe: true,
+            inputs: vec![strategy, raw_ptr()],
+            output: TyShape::Tuple {
+                elems: vec![array.clone(), array.clone()],
+            },
+            exception_transformed: false,
+        };
+        assert_eq!(
+            fn_ptr_rust_type(&signature).as_deref(),
+            Some(
+                "unsafe fn(&pyre_object::dictstrategy::DictStrategy, \
+                 *mut pyre_object::pyobject::PyObject) -> \
+                 (*mut pyre_object::object_array::FixedObjectArray,\
+                 *mut pyre_object::object_array::FixedObjectArray)"
+            )
+        );
+        assert_eq!(
+            fn_ptr_residual(Some(&signature), 2),
+            Ok(FnPtrResidual::Stub)
+        );
+        let intern = intern_owner_of(&signature.output);
+        assert_eq!(
+            intern.as_deref(),
+            Some("Tuple<*mut FixedObjectArray,*mut FixedObjectArray>")
         );
     }
 
