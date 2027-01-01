@@ -3,7 +3,7 @@
 # name may leave this list, and may not join it.  A listed graph is
 # unsafe: tracing into its marker panics, and a blackhole that reaches
 # the marker repeats effects.
-# corpus=df317243b6640fe4 platform=linux
+# corpus=55de0543836de99a platform=linux
 raw-address	baseobjspace::SimpleBufferBytes::as_bytes
 raw-address	baseobjspace::charbuf_w::closure::<impl core::ops::function::FnOnce<pyre_interpreter::baseobjspace::charbuf_w::closure,(core::option::Option<pyre_interpreter::baseobjspace::SimpleBufferBytes>,)>>::call_once
 raw-address	buffer::Buffer::<impl core::clone::Clone<pyre_object::buffer::Buffer>>::clone

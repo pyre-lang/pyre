@@ -4531,7 +4531,7 @@ where
         bytecode: u8,
     ) -> TraceAction {
         let dst = self.frames.current_mut().next_reg() as usize;
-        let exc_value = self.last_exception_value;
+        let exc_value = self.live_last_exc_value(ctx);
         // pyjitpl.py opimpl_last_exception:
         //     exc_value = self.metainterp.last_exc_value
         //     assert exc_value
@@ -4574,7 +4574,7 @@ where
         // remain populated with stale data after a successful
         // residual call.  PyPy's `assert exc_value` makes the
         // stale-box read fail-fast.
-        let value = self.last_exception_value;
+        let value = self.live_last_exc_value(ctx);
         assert!(value != 0, "last_exc_value without active exception");
         let opref = self
             .last_exception_box
@@ -4609,7 +4609,7 @@ where
             let frame = self.frames.current_mut();
             (frame.next_reg() as usize, frame.next_label())
         };
-        let exc_value = self.last_exception_value;
+        let exc_value = self.live_last_exc_value(ctx);
         assert!(
             exc_value != 0,
             "goto_if_exception_mismatch without active exception",

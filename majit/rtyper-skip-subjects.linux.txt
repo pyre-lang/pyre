@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=df317243b6640fe4 platform=linux
+# corpus=55de0543836de99a platform=linux
 two-phase-annotate-skipped	_pypy_generic_alias::ga_call_origin__spec_closure_2b49e23afccf3d24
 two-phase-annotate-skipped	cpyext::ForkMutex::lock__spec_Global__a7de3245c73b1793
 two-phase-annotate-skipped	error::write_exception_from_parts__spec_Global__d6f1eb33c3bf8ff4
@@ -168,7 +168,6 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::add_internal_exceptio
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::async_gen_asend_do_send
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::async_gen_send_ex_unwrap
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::base_exception_add_note
-two-phase-annotate-skipped	pyre_interpreter::baseobjspace::builtin_iter_override
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::c_filedescriptor_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::c_int_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::c_ushort_w
@@ -307,6 +306,7 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_list_slice
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_slot
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_str
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setslice_sequence
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::shortcut_fallback_iter
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::shortcut_fallback_next
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::simple_buffer_bytes
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::space_index
@@ -1581,7 +1581,12 @@ two-phase-annotate-skipped	pyre_interpreter::module::time::interp_time::time_imp
 two-phase-annotate-skipped	pyre_interpreter::module::time::timeutils::timestamp_as_timespec
 two-phase-annotate-skipped	pyre_interpreter::module::time::timeutils::timestamp_from_object
 two-phase-annotate-skipped	pyre_interpreter::module::time::timeutils::timestamp_w
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::_orig_tuple_descr_ge
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::_orig_tuple_descr_gt
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::_orig_tuple_descr_le
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::_orig_tuple_descr_lt
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::compare
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::compare_slot
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::divmod
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::divmod_builtin
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::inplace_pow
@@ -1608,10 +1613,10 @@ two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::try_inpla
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::try_lookup_unaryop
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::try_numeric_unaryop_override
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::try_subclass_binop_override
-two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::xor
-two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::xor_impl
-two-phase-annotate-skipped	pyre_interpreter::objspace::std::iterobject::w_bytearray_iter_new
-two-phase-annotate-skipped	pyre_interpreter::objspace::std::iterobject::w_bytes_iter_new
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::tuple_descr_ge
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::tuple_descr_gt
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::tuple_descr_le
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::tuple_descr_lt
 two-phase-annotate-skipped	pyre_interpreter::objspace::std::mapdict::getweakref
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::_dict_merge_loop
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::_orig__dict_merge_loop
@@ -1852,9 +1857,6 @@ two-phase-annotate-skipped	pyre_interpreter::typedef::repeat_descr_new_from
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_descr_init_args
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_init_from_iterable
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_init_from_iterable_impl
-two-phase-annotate-skipped	pyre_interpreter::typedef::set_method_symmetric_difference
-two-phase-annotate-skipped	pyre_interpreter::typedef::set_newobj
-two-phase-annotate-skipped	pyre_interpreter::typedef::set_operand_as_set
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_update_from_operand
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::accumulate::shortcut_next
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::array_iter::shortcut_next
@@ -1872,6 +1874,7 @@ two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::groupby::shortc
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::groupby_iterator::shortcut_next
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::islice::shortcut_next
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::map::shortcut_next
+two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::mappingproxy::shortcut_iter
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::memory_iter::shortcut_next
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::pairwise::shortcut_next
 two-phase-annotate-skipped	pyre_interpreter::typedef::shortcuts::permutations::shortcut_next
@@ -2446,6 +2449,8 @@ two-phase-divergence	majit_rlib::rtime::c_clock_settime
 two-phase-divergence	option::Option::or_else__spec__str_closure_a04a0f25851a1644
 two-phase-divergence	pyre_interpreter::module::time::interp_time::get_clock_info_resolution
 two-phase-divergence	pyre_interpreter::module::time::interp_time::other_clock_info
+two-phase-divergence	pyre_interpreter::objspace::std::iterobject::w_bytearray_iter_new
+two-phase-divergence	pyre_interpreter::objspace::std::iterobject::w_bytes_iter_new
 two-phase-never-a-subject	_ll_fixed_alloc_and_set_jit___i64_
 two-phase-never-a-subject	_ll_fixed_alloc_and_set_nojit___i64_
 two-phase-never-a-subject	_ll_fixed_alloc_and_set_nonnull___i64_
