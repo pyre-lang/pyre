@@ -4388,4 +4388,92 @@ mod tests {
             other => panic!("expected PtrInfo::Str, got {other:?}"),
         }
     }
+
+    #[test]
+    fn test_strgetitem_invalid_loop_and_get_known_str_length_without_speculative_gate() {
+        use crate::cpu::{Cpu, DefaultCpu};
+
+        struct StubLenCpu;
+        impl Cpu for StubLenCpu {
+            fn bh_classof(&self, gcref: majit_ir::GcRef) -> i64 {
+                DefaultCpu.bh_classof(gcref)
+            }
+            fn bh_getfield_gc_i(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> i64 {
+                DefaultCpu.bh_getfield_gc_i(base, descr)
+            }
+            fn bh_getfield_gc_r(
+                &self,
+                base: usize,
+                descr: &dyn majit_ir::FieldDescr,
+            ) -> majit_ir::GcRef {
+                DefaultCpu.bh_getfield_gc_r(base, descr)
+            }
+            fn bh_getfield_gc_f(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> f64 {
+                DefaultCpu.bh_getfield_gc_f(base, descr)
+            }
+            fn bh_strlen(&self, _string: majit_ir::GcRef) -> Option<i64> {
+                Some(4)
+            }
+            fn bh_unicodelen(&self, _unicode: majit_ir::GcRef) -> Option<i64> {
+                Some(4)
+            }
+        }
+
+        let gcref = majit_ir::GcRef(0x8888_0000);
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 50);
+        ctx.cpu = std::sync::Arc::new(StubLenCpu);
+        assert_eq!(
+            PtrInfo::Constant(gcref).get_known_str_length(&ctx, mode_string),
+            Some(4)
+        );
+        assert_eq!(
+            PtrInfo::Constant(gcref).get_known_str_length(&ctx, mode_unicode),
+            Some(4)
+        );
+
+        let intbounds = crate::optimizeopt::intbounds::OptIntBounds::new();
+        for (opcode, mode) in [
+            (OpCode::Strgetitem, mode_string),
+            (OpCode::Unicodegetitem, mode_unicode),
+        ] {
+            // Non-constant StrPtrInfo with length == 4 and index == 4 -> InvalidLoop.
+            let mut ctx_nc = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 10);
+            let p0_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+            let p0 = Operand::InputArg(&p0_ia);
+            ctx_nc.set_ptr_info(
+                &p0,
+                PtrInfo::Str(StrPtrInfo {
+                    lenbound: None,
+                    lgtop: None,
+                    mode,
+                    length: 4,
+                    _is_virtual: false,
+                    variant: VStringVariant::Ptr,
+                    last_guard_pos: -1,
+                    avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+                }),
+            );
+            let c4 = Operand::const_in(Const::Int(4), &ctx_nc.arena);
+            let get_nc = OpRc::new(Op::new(opcode, &[p0, c4]));
+            get_nc.pos().set(OpRef::int_op(10));
+            intbounds.propagate_postprocess(&get_nc, &get_nc, &mut ctx_nc);
+            assert!(
+                ctx_nc.take_invalid_loop().is_some(),
+                "{opcode:?} on non-constant length-4 string at index 4 must signal InvalidLoop"
+            );
+
+            // Constant string with CPU length == 4 and index == 4 -> InvalidLoop.
+            let mut ctx_c = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 10);
+            ctx_c.cpu = std::sync::Arc::new(StubLenCpu);
+            let c_str = Operand::const_in(Const::from_gcref(gcref), &ctx_c.arena);
+            let c4 = Operand::const_in(Const::Int(4), &ctx_c.arena);
+            let get_c = OpRc::new(Op::new(opcode, &[c_str, c4]));
+            get_c.pos().set(OpRef::int_op(10));
+            intbounds.propagate_postprocess(&get_c, &get_c, &mut ctx_c);
+            assert!(
+                ctx_c.take_invalid_loop().is_some(),
+                "{opcode:?} on constant length-4 string at index 4 must signal InvalidLoop"
+            );
+        }
+    }
 }

@@ -516,23 +516,27 @@ impl ArrayCachedItem {
     ) -> bool {
         use crate::optimizeopt::info::PtrInfo;
         // heap.py ArrayCachedItem._cannot_alias_via_classes_or_lengths:
-        // both must be ArrayPtrInfo with known_ne lenbounds.
-        let r1 = ctx.resolve_operand_with_fwd(box1);
-        let r2 = ctx.resolve_operand_with_fwd(box2);
-        r1.with_ptr_info(|opt1| {
-            let Some(PtrInfo::Array(a1)) = opt1 else {
-                return false;
-            };
-            r2.with_ptr_info(|opt2| {
-                let Some(PtrInfo::Array(a2)) = opt2 else {
-                    return false;
-                };
-                match (&a1.lenbound, &a2.lenbound) {
-                    (Some(lb1), Some(lb2)) => lb1.borrow().known_ne(&lb2.borrow()),
-                    _ => false,
-                }
+        // both must be ArrayPtrInfo; lazily initialize both lenbounds on the
+        // live infos before comparing (avoid holding both RefCell borrows at
+        // once in case box1 and box2 alias).
+        let b1 = ctx.resolve_operand_operand(box1);
+        let b2 = ctx.resolve_operand_operand(box2);
+        let lb1 = ctx
+            .with_ptr_info_mut(&b1, |info| match info {
+                PtrInfo::Array(a) => Some(a.getlenbound_rc(&ctx.arena)),
+                _ => None,
             })
-        })
+            .flatten();
+        let lb2 = ctx
+            .with_ptr_info_mut(&b2, |info| match info {
+                PtrInfo::Array(a) => Some(a.getlenbound_rc(&ctx.arena)),
+                _ => None,
+            })
+            .flatten();
+        match (lb1, lb2) {
+            (Some(lb1), Some(lb2)) => lb1.borrow().known_ne(&lb2.borrow()),
+            _ => false,
+        }
     }
 
     /// heap.py ArrayCachedItem._cannot_alias_via_content
@@ -3021,12 +3025,15 @@ impl OptHeapState {
         if let Some(key) = Self::arrayitem_key(op, ctx) {
             let (array, descr_idx, const_index) = key;
             let descr = op.getdescr().unwrap();
-            if pure && const_index >= 0 {
-                // `optimize_GETARRAYITEM_GC_PURE_I` tightens the length
-                // before the constant-index cache lookup.
+            if const_index >= 0 {
+                // heap.py `optimize_GETARRAYITEM_GC_I`: tighten the length
+                // before the constant-index cache lookup for both pure and
+                // ordinary reads, propagating InvalidLoop on contradiction.
                 let mut arrayinfo = ctx.ensure_ptr_info_arg0(op);
-                if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena) {
-                    let _ = bound.borrow_mut().make_gt_const(const_index);
+                if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena)
+                    && let Err(e) = bound.borrow_mut().make_gt_const(const_index)
+                {
+                    return OptimizationResult::InvalidLoop(e.0);
                 }
             }
             // heap.py getfield_from_cache — 3-way aliasing check.
@@ -3185,43 +3192,14 @@ impl OptHeapState {
             }
             if pure {
                 // `optimize_GETARRAYITEM_GC_PURE_I` has no postprocess.
-                if const_index >= 0 {
-                    let mut arrayinfo = ctx.ensure_ptr_info_arg0(op);
-                    if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena) {
-                        let _ = bound.borrow_mut().make_gt_const(const_index);
-                    }
-                }
                 make_nonnull_box(ctx, op.arg_ref(0));
                 return OptimizationResult::PassOn;
             }
             let array_box = ctx.resolve_operand_operand(&array_ref);
             self.cache_arrayitem(&array_box, descr_idx, const_index, op.getdescr().as_ref());
-            // heap.py:676-681:
-            //     arrayinfo = self.ensure_ptr_info_arg0(op)
-            //     ...
-            //     arrayinfo.getlenbound(None).make_gt_const(index)
-            //
-            // PyPy then `arrayinfo.setitem(...)` records the cached element.
-            // The Rust port:
-            //   1) `make_nonnull(op.getarg(0))` (heap.py:701) on the box itself
-            //   2) for non-constant arg0, narrow the lenbound on the
-            //      Forwarded::Info(ArrayPtrInfo) slot via `ensure_ptr_info_arg0`
-            //   3) `arrayinfo.setitem(...)` via `arrayinfo_setitem` which
-            //      routes constant arg0 through `_get_array_info` /
-            //      `const_infos[gcref]` and regular arg0 through
-            //      `ensure_ptr_info_arg0(op).as_mut().setitem(...)`.
-            if const_index >= 0 {
-                let mut arrayinfo = ctx.ensure_ptr_info_arg0(op);
-                if let Some(bound) = arrayinfo.getlenbound(None, &ctx.arena) {
-                    let _ = bound.borrow_mut().make_gt_const(const_index);
-                }
-            }
-            // heap.py:703 `make_nonnull(op.getarg(0))` runs in the
-            // fallthrough default of `optimize_GETARRAYITEM_GC_I`. PyPy's
-            // constant-index branch only short-circuits on a cache hit;
-            // when it falls through to record the new value (matching
-            // pyre's `arrayinfo_setitem` below), `make_nonnull` still
-            // fires.
+            // heap.py `optimize_GETARRAYITEM_GC_I`: `make_nonnull(op.getarg(0))`
+            // runs on the fallthrough default; lenbound narrowing already ran
+            // before cache lookup above.
             make_nonnull_box(ctx, op.arg_ref(0));
             ctx.arrayinfo_setitem(op, const_index as usize, &Operand::from_bound_op(op_rc));
             return OptimizationResult::PassOn;

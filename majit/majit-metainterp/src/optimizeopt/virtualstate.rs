@@ -2799,8 +2799,8 @@ fn export_single_operand(
             | VirtualStateInfo::NonNull
             | VirtualStateInfo::Unknown(Type::Ref)
     ) {
-        ctx.peek_ptr_info(&box_)
-            .and_then(|mut ptr_info| ptr_info.getlenbound(None, &ctx.arena))
+        ctx.with_ptr_info_mut(&box_, |ptr_info| ptr_info.getlenbound(None, &ctx.arena))
+            .flatten()
             .map(|bound| bound.borrow().widen())
     } else {
         None
@@ -3662,6 +3662,48 @@ mod tests {
             .expect("non-virtual array length bound");
         assert_eq!((lenbound.lower, lenbound.upper), (0, 10));
         assert!(lenbound.are_knownbits_implied());
+    }
+
+    #[test]
+    fn test_export_nonvirtual_array_and_str_lazily_init_live_lenbound() {
+        let ctx = OptContext::new(32);
+        let array_box = rooted_resop_operand(Type::Ref, 10);
+        ctx.set_ptr_info(&array_box, PtrInfo::array(test_descr(20), None));
+        let str_box = rooted_resop_operand(Type::Ref, 11);
+        ctx.set_ptr_info(
+            &str_box,
+            PtrInfo::Str(majit_ir::ptr_info::StrPtrInfo {
+                lenbound: None,
+                lgtop: None,
+                mode: 0,
+                length: 4,
+                _is_virtual: false,
+                variant: majit_ir::ptr_info::VStringVariant::Ptr,
+                last_guard_pos: -1,
+                avpi: majit_ir::ptr_info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+
+        let _state = export_state_operands(&[array_box.clone(), str_box.clone()], &ctx);
+        match &*array_box.ptr_info_handle().unwrap().borrow() {
+            PtrInfo::Array(a) => assert!(
+                a.lenbound.is_some(),
+                "export_single_operand must lazily initialize live ArrayPtrInfo.lenbound"
+            ),
+            other => panic!("expected PtrInfo::Array, got {other:?}"),
+        }
+        match &*str_box.ptr_info_handle().unwrap().borrow() {
+            PtrInfo::Str(s) => {
+                let b = s
+                    .lenbound
+                    .as_ref()
+                    .expect("export_single_operand must lazily initialize live StrPtrInfo.lenbound")
+                    .borrow()
+                    .clone();
+                assert_eq!((b.lower, b.upper), (4, 4));
+            }
+            other => panic!("expected PtrInfo::Str, got {other:?}"),
+        }
     }
 
     #[test]

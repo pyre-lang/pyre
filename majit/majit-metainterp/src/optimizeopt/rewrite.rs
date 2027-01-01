@@ -374,15 +374,27 @@ impl OptRewrite {
                 return OptimizationResult::Remove;
             }
         } else {
-            // rewrite.py:550-553: non-instance array pointer comparison.
-            // If both are ArrayPtrInfo with known-different length bounds,
-            // they cannot be the same object.
-            let lb0 = info0
-                .clone()
-                .and_then(|mut i| i.getlenbound(None, &ctx.arena));
-            let lb1 = info1
-                .clone()
-                .and_then(|mut i| i.getlenbound(None, &ctx.arena));
+            // rewrite.py `_optimize_oois_ooisnot`: non-instance array pointer
+            // comparison. Lazily initialize lenbounds on the live infos
+            // rather than on cloned snapshots.
+            let r0 = ctx.resolve_operand_operand(arg0);
+            let r1 = ctx.resolve_operand_operand(arg1);
+            let lb0 = ctx
+                .with_ptr_info_mut(&r0, |i| match i {
+                    PtrInfo::Array(_)
+                    | PtrInfo::VirtualArray(_)
+                    | PtrInfo::VirtualArrayStruct(_) => i.getlenbound(None, &ctx.arena),
+                    _ => None,
+                })
+                .flatten();
+            let lb1 = ctx
+                .with_ptr_info_mut(&r1, |i| match i {
+                    PtrInfo::Array(_)
+                    | PtrInfo::VirtualArray(_)
+                    | PtrInfo::VirtualArrayStruct(_) => i.getlenbound(None, &ctx.arena),
+                    _ => None,
+                })
+                .flatten();
             if let (Some(lb0), Some(lb1)) = (lb0, lb1)
                 && lb0.borrow().known_ne(&lb1.borrow())
             {

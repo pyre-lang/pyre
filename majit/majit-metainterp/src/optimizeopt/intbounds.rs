@@ -509,6 +509,37 @@ impl OptIntBoundsState {
         self.intersect_bound(res_box, &result, ctx);
     }
 
+    /// `intbounds.py` `postprocess_STRGETITEM` / `postprocess_UNICODEGETITEM`:
+    /// tighten the source string's length bound (including `ConstPtrInfo`)
+    /// and propagate `InvalidLoop` on contradiction.
+    fn refine_strgetitem_lenbound(&mut self, op: &Op, mode: u8, ctx: &mut OptContext) {
+        let idx_lower = self.getintbound_arg(op.arg_ref(1), ctx).lower;
+        let arg0 = ctx.resolve_operand_operand(op.arg_ref(0));
+        let err = if arg0.is_constant() {
+            let gcref = match arg0.const_value() {
+                Some(majit_ir::Value::Ref(g)) => g,
+                Some(majit_ir::Value::Int(bits)) => majit_ir::GcRef(bits as usize),
+                _ => majit_ir::GcRef::NULL,
+            };
+            let mut info = crate::optimizeopt::info::EnsuredPtrInfo::Constant {
+                gcref,
+                string_length_resolver: ctx.string_length_resolver.clone(),
+                cpu: std::sync::Arc::clone(&ctx.cpu),
+            };
+            info.getlenbound(Some(mode), &ctx.arena)
+                .and_then(|lenbound| lenbound.borrow_mut().make_gt_const(idx_lower).err())
+        } else {
+            ctx.with_ptr_info_mut(&arg0, |info| {
+                info.getlenbound(Some(mode), &ctx.arena)
+                    .and_then(|lenbound| lenbound.borrow_mut().make_gt_const(idx_lower).err())
+            })
+            .flatten()
+        };
+        if let Some(e) = err {
+            ctx.signal_invalid_loop(e.0);
+        }
+    }
+
     fn postprocess_arraylen_gc(&mut self, op: &Op, res_box: &Operand, ctx: &mut OptContext) {
         // intbounds.py `postprocess_ARRAYLEN_GC`:
         //     array = self.ensure_ptr_info_arg0(op)
@@ -1659,33 +1690,12 @@ impl OptIntBoundsState {
 
             // ── String/Unicode items ──
             OpCode::Strgetitem => {
-                let idx_lower = self.getintbound_arg(op.arg_ref(1), ctx).lower;
-                let arg0 = ctx.resolve_operand_operand(op.arg_ref(0));
-                if !arg0.is_constant() {
-                    ctx.with_ptr_info_mut(&arg0, |info| {
-                        if let Some(lenbound) = info
-                            .getlenbound(Some(crate::optimizeopt::vstring::mode_string), &ctx.arena)
-                        {
-                            let _ = lenbound.borrow_mut().make_gt_const(idx_lower);
-                        }
-                    });
-                }
+                self.refine_strgetitem_lenbound(op, crate::optimizeopt::vstring::mode_string, ctx);
                 self.intersect_bound(&res_box, &IntBound::bounded(0, 255), ctx);
             }
             OpCode::Unicodegetitem => {
                 self.intersect_bound(&res_box, &IntBound::nonnegative(), ctx);
-                let idx_lower = self.getintbound_arg(op.arg_ref(1), ctx).lower;
-                let arg0 = ctx.resolve_operand_operand(op.arg_ref(0));
-                if !arg0.is_constant() {
-                    ctx.with_ptr_info_mut(&arg0, |info| {
-                        if let Some(lenbound) = info.getlenbound(
-                            Some(crate::optimizeopt::vstring::mode_unicode),
-                            &ctx.arena,
-                        ) {
-                            let _ = lenbound.borrow_mut().make_gt_const(idx_lower);
-                        }
-                    });
-                }
+                self.refine_strgetitem_lenbound(op, crate::optimizeopt::vstring::mode_unicode, ctx);
             }
 
             // ── Field accesses ──
