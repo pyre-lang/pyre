@@ -156,6 +156,13 @@ pub fn space_lookup_builtin(name: &str) -> Option<PyObjectRef> {
 // `_context_recorded` (`error.py OperationError.record_context`), so
 // a frame the error unwinds through does not record a context the
 // raising frame already decided.
+//
+// In a trace and in the blackhole interpreter the exception state holds
+// only between the raising residual and the `catch_exception` that takes
+// it (`pyjitpl.py handle_possible_exception`, `clear_exception`), so it is
+// empty by the time the container's handler runs. The carrier is therefore
+// noted as well: it is the `e` that handler's `except OperationError, e`
+// binds.
 #[derive(Clone, Copy)]
 struct DictCallbackRaise {
     from_hash: bool,
@@ -170,17 +177,45 @@ const NO_DICT_CALLBACK_RAISE: DictCallbackRaise = DictCallbackRaise {
 thread_local! {
     static PENDING_CALLBACK_RAISE: Cell<DictCallbackRaise> =
         const { Cell::new(NO_DICT_CALLBACK_RAISE) };
+
+    /// Carrier word of the noted raise, 0 for none. A GC root of this thread
+    /// (`PyFrameRootArea`).
+    static PENDING_CALLBACK_CARRIER: Cell<i64> = const { Cell::new(0) };
+}
+
+pub(crate) fn capture_pending_callback_carrier_area() -> *const Cell<i64> {
+    PENDING_CALLBACK_CARRIER.with(|cell| cell as *const _)
+}
+
+/// Visit the noted carrier of the calling thread.
+pub fn walk_pending_callback_carrier(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    unsafe {
+        crate::eval::walk_raw_exception_cell_area(capture_pending_callback_carrier_area(), visitor)
+    };
 }
 
 /// Record the raise a dict-key callback is about to publish: whether
-/// `hash_w` (`from_hash`) or `eq_w` raised it, and its carrier's
-/// `context_recorded`.
+/// `hash_w` (`from_hash`) or `eq_w` raised it, its carrier's
+/// `context_recorded`, and the carrier.
 pub fn note_dict_callback_raise(err: &PyError, from_hash: bool) {
     let raise = DictCallbackRaise {
         from_hash,
         context_recorded: err.context_recorded,
     };
     PENDING_CALLBACK_RAISE.with(|cell| cell.set(raise));
+    PENDING_CALLBACK_CARRIER.with(|cell| cell.set(err.as_raw() as i64));
+}
+
+/// A native rpyexc_fetch consumes the exception, including when an
+/// infallible probe discards it. A JIT catch instead takes the backend
+/// word directly, without going through the object-level converter.
+pub(crate) fn forget_fetched_callback(value: PyObjectRef) {
+    PENDING_CALLBACK_CARRIER.with(|cell| {
+        if cell.get() == value as i64 {
+            cell.set(0);
+            take_noted_callback_raise();
+        }
+    });
 }
 
 fn take_noted_callback_raise() -> DictCallbackRaise {
@@ -204,8 +239,14 @@ pub fn take_pending_hash_error() -> PyError {
 /// fetched word may be the low-level MemoryError singleton
 /// (`runtime_ops::fetch_memory_error`).
 fn fetch_pending_callback_error(noted: DictCallbackRaise) -> PyError {
+    // Taken before the fetch, which can collect; only the empty-state arm,
+    // which does not, reads it.
+    let carrier = PENDING_CALLBACK_CARRIER.with(|cell| cell.replace(0));
     let obj = pyre_object::interp_exceptions::rpyexc_fetch();
     if obj.is_null() {
+        if carrier != 0 {
+            return PyError::from_raw(carrier as PyObjectRef);
+        }
         PyError::type_error("unhashable type")
     } else if crate::runtime_ops::rpyexc_fetched_is_memory_error_singleton(obj) {
         crate::runtime_ops::asynchronous_memory_error()
@@ -6311,9 +6352,9 @@ pub(crate) unsafe fn setitem_list(
 /// `W_ListObject.descr_setitem` after `getindex_w`: `self.setitem(idx, w_any)`
 /// and its `except IndexError` arm.
 ///
-/// Returns nothing, like the method. STORE_SUBSCR descends this body, so a
-/// guard that fails in `w_list_setitem_inner` returns to this frame, which
-/// raises. The lock-free arm is `getitem_list`'s `gil_ready` split.
+/// Returns nothing, like the method. A guard that fails in
+/// `w_list_setitem_inner` returns to this frame, which raises. The
+/// lock-free arm is `getitem_list`'s `gil_ready` split.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
@@ -28726,6 +28767,38 @@ mod tests {
             assert_eq!(fetched.context_recorded, recorded);
             assert!(!pyre_object::interp_exceptions::rpyexc_occurred());
         }
+    }
+
+    #[test]
+    fn dict_callback_discard_releases_the_carrier() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let err = PyError::value_error("discarded");
+        note_dict_callback_raise(&err, true);
+        crate::runtime_ops::jit_publish_residual_error(err);
+        assert!(!pyre_object::interp_exceptions::rpyexc_fetch().is_null());
+        assert_eq!(PENDING_CALLBACK_CARRIER.with(|cell| cell.get()), 0);
+        assert!(!take_noted_callback_raise().from_hash);
+    }
+
+    /// A trace takes the raise off the exception state at the residual that
+    /// raised it, so the handler finds the state empty and still gets the
+    /// error with its container message.
+    #[test]
+    fn dict_callback_raise_survives_a_cleared_exception_state() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let err = PyError::type_error("unhashable type: 'x'");
+        note_dict_callback_raise(&err, true);
+        crate::runtime_ops::jit_publish_residual_error(err);
+        let _ = crate::runtime_ops::rpyexc_fetch_exception();
+        let fetched = take_pending_dict_key_error(w_int_new(1));
+        assert_eq!(fetched.kind, PyErrorKind::TypeError);
+        assert_eq!(
+            fetched.message_text(),
+            "cannot use 'int' as a dict key (unhashable type: 'x')"
+        );
+        assert_eq!(PENDING_CALLBACK_CARRIER.with(|cell| cell.get()), 0);
     }
 
     /// `W_Zip.next_w`: one tuple iterator in both slots. An odd remainder

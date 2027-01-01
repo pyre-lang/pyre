@@ -2607,18 +2607,11 @@ impl InstanceRepr {
     }
 
     /// The `Ptr(FuncType)` of `attr` when the struct declares it as a `fn`
-    /// pointer. A dotted name is a leaf of a by-value nested struct
-    /// (`hash_builder.fnkeyeq`).
+    /// pointer (`Bookkeeper::declared_fn_ptr_field_spelling`).
     fn declared_fn_ptr_field_type(&self, attr: &str) -> Option<Ptr> {
         let classdef = self.classdef.as_ref()?.borrow();
         let bk = classdef.bookkeeper.upgrade()?;
-        let fields = bk.struct_fields.borrow();
-        let registry = fields.as_ref()?;
-        let mut ty = classdef.name.clone();
-        for name in attr.split('.') {
-            let rows = registry.intern_field_rows(&ty)?;
-            ty = rows.iter().find(|row| row.name == name)?.ty.clone();
-        }
+        let ty = bk.declared_fn_ptr_field_spelling(&classdef.name, attr)?;
         match crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in(&ty, Some(&bk))? {
             SomeValue::Ptr(s_ptr) => Some(s_ptr.ll_ptrtype),
             _ => None,

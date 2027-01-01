@@ -7457,6 +7457,61 @@ impl<'a> Lowering<'a> {
         loaded
     }
 
+    /// One-byte `raw_store` at `data + index` (`CCHARP`), the write half of
+    /// [`Self::emit_window_raw_load`].
+    pub(in crate::front::mir) fn emit_window_raw_store(
+        &mut self,
+        mir_bb: usize,
+        data: Variable,
+        index: Variable,
+        value: Variable,
+    ) {
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::RawStore {
+                base: data,
+                offset: index,
+                value,
+                item_ty: ValueType::Unsigned,
+                itemsize: 1,
+                is_item_signed: false,
+            },
+        });
+    }
+
+    /// The items pointer of `*s` when `s` is a `&mut [u8]` over a native
+    /// `Vec<u8>` header ([`native_vec_header_locals`]). Its items are bytes
+    /// behind `ll_vec_as_ptr`, not the `items` array of a GC list.
+    pub(in crate::front::mir) fn native_mut_u8_items(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<Variable>, LowerError> {
+        let PlaceKind::Projection(slice, ProjectionElem::Atom(atom)) = &place.kind else {
+            return Ok(None);
+        };
+        let PlaceKind::Local(local) = slice.kind else {
+            return Ok(None);
+        };
+        if atom != "Deref"
+            || !tyref_is_mut_u8_slice(&slice.ty, self.llbc)
+            || !self
+                .native_vec_header_locals
+                .get(local as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        if let Some((ptr, _)) = self.pair_place_parts(mir_bb, slice)? {
+            return Ok(Some(ptr));
+        }
+        let header = self.resolve_place(mir_bb, (**slice).clone())?;
+        let (ptr, _) = self.owner_to_window(mir_bb, header, Some(&slice.ty))?;
+        Ok(Some(ptr))
+    }
+
     /// Byte-stride `data + k` of a window (`direct_ptradd` of `Char`).
     pub(in crate::front::mir) fn window_ptr_add(
         &mut self,

@@ -4731,7 +4731,7 @@ fn emit_frontend_buildslice_shadow_graph(
 }
 
 fn emit_frontend_setitem(
-    _graph: &mut super::flow::FunctionGraph,
+    graph: &mut super::flow::FunctionGraph,
     block: &super::flow::BlockRef,
     obj: super::flow::FlowValue,
     key: super::flow::FlowValue,
@@ -4740,16 +4740,14 @@ fn emit_frontend_setitem(
 ) {
     // flowcontext.py STORE_SUBSCR ->
     // `op.setitem(w_obj, w_subscr, w_newvalue).eval(self)`.
-    // Upstream `HLOperation.__init__` (operation.py:66) unconditionally
-    // creates a result Variable that rtyper later rewrites to void.
-    // pyre has no rtyper, so the op is emitted directly without a
-    // result slot; `flatten_space_operation`'s `result == None` branch
-    // consumes it identically to what rtyper would produce.
-    record_graph_op(
+    // pyopcode.py STORE_SUBSCR drops the result of `space.setitem`; the
+    // Variable stays unused.
+    let _ = emit_graph_op_with_result(
+        graph,
         block,
         "setitem",
         vec![obj.into(), key.into(), value.into()],
-        None,
+        Kind::Ref,
         offset,
     );
 }
@@ -4785,7 +4783,9 @@ fn emit_frontend_delsubscr(
     offset: i64,
 ) {
     // flowcontext.py DELETE_SUBSCR -> `op.delitem(w_obj, w_subscr).eval(self)`.
-    // See `emit_frontend_setitem` for the void-result rationale.
+    // Upstream `HLOperation.__init__` (operation.py) unconditionally creates
+    // a result Variable that rtyper later rewrites to void. pyre has no
+    // rtyper here, so the op is recorded without a result slot.
     record_graph_op(
         block,
         "delete_subscr",
@@ -4806,7 +4806,7 @@ fn emit_frontend_setattr(
 ) {
     // flowcontext.py STORE_ATTR ->
     // `op.setattr(w_obj, w_attributename, w_newvalue).eval(self)`.
-    // See `emit_frontend_setitem` for the void-result rationale.
+    // See `emit_frontend_delsubscr` for the void-result rationale.
     record_graph_op(
         block,
         "setattr",
@@ -22762,7 +22762,10 @@ mod tests {
         assert_eq!(op.opname, "setitem");
         assert_eq!(op.offset, 55);
         assert_eq!(op.args, vec![obj.into(), key.into(), value.into()]);
-        assert_eq!(op.result, None);
+        let Some(super::super::flow::FlowValue::Variable(result)) = op.result else {
+            panic!("setitem has a result Variable, got {:?}", op.result);
+        };
+        assert_eq!(result.kind, Some(Kind::Ref));
     }
 
     #[test]

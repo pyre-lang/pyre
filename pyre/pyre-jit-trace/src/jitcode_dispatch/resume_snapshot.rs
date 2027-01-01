@@ -5691,8 +5691,8 @@ fn outermost_helper_heap_writing_at_entry<Sym: WalkSym>(
         .or(ctx.fbw_mode.transparent_helper_heap_writing_at_entry)
 }
 
-/// `store_attr_direct` bumps the executed odometer without a list/cell
-/// journal entry. CALL-entry collapse re-applies that store
+/// A list store (`fbw_array_item_stored_since`) and `store_attr_direct`,
+/// which bumps the executed odometer without a journal entry, both count. CALL-entry collapse re-applies that store
 /// (`capture_converted_driver_helper_guard`; `functional.py` `__index__`).
 /// A declined residual (`fbw_mark_unjournaled_effect`) recorded since `mark`
 /// counts as well: it stays on the trace and compiled code runs it before
@@ -5705,7 +5705,7 @@ fn helper_unjournaled_effect_since(mark: FbwEffectJournalMark) -> bool {
 fn unjournaled_effect_between(mark: FbwEffectJournalMark, now: FbwEffectJournalMark) -> bool {
     let journaled = now.journaled_since(mark);
     let executed = now.executed.saturating_sub(mark.executed);
-    now.stores > mark.stores || executed > journaled || now.declined > mark.declined
+    fbw_array_item_stored_since(mark) || executed > journaled || now.declined > mark.declined
 }
 
 /// True when a heap-writing residual, a journaled live-heap effect, or an
@@ -5826,7 +5826,7 @@ fn capture_converted_driver_helper_guard<Sym: WalkSym>(
         return false;
     }
     // CALL-entry re-runs the helper (`resume_in_blackhole`). A list store
-    // (`fbw_store_journal_root`, `calls[0] += 1`) or a STORE_ATTR fold
+    // (`fbw_array_item_stored_since`, `calls[0] += 1`) or a STORE_ATTR fold
     // (`store_attr_direct`, `self.n += 1`) would apply twice. Bound's
     // `__index__` is a pure load; its executed-effect delta is the cell/gc
     // journal of W_Range setfields (`fbw_gc_store_journal_push`) and must
@@ -6428,7 +6428,6 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
 pub(crate) fn numbered_helper_chain_has_effect(session: &WalkSession) -> bool {
     let counters = fbw_effect_counters();
     if counters.heap_writing == 0
-        && counters.mark.stores == 0
         && counters.mark.list_effects == 0
         && counters.mark.cells == 0
         && counters.mark.executed == 0

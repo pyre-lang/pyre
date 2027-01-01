@@ -5340,6 +5340,18 @@ fn init_someinstance_overrides(
                         });
                     }
                 }
+                let declared_fn_ptr = {
+                    let clsdef = clsdef.borrow();
+                    ann.bookkeeper
+                        .declared_fn_ptr_field_spelling(&clsdef.name, &attr)
+                };
+                if let Some(spelling) = declared_fn_ptr {
+                    ann.bookkeeper
+                        .annotate_fn_ptr_field_store(&spelling, &s_obj)
+                        .unwrap_or_else(|err| {
+                            panic!("AnnotatorError: SomeInstance.setattr({attr:?}): {err:?}")
+                        });
+                }
                 // unaryop.py setattr — success path returns None (void).
                 None
             }),

@@ -13182,6 +13182,8 @@ fn raw_store_i_records_the_store_and_performs_it() {
         ConcreteValue::Int(8),
         ConcreteValue::Int(42),
     ];
+    fbw_state::fbw_store_journal_reset();
+    let pos = tc.get_trace_position();
     let (outcome, next_pc) = run_hint_step_full(
         &code,
         &mut tc,
@@ -13193,6 +13195,10 @@ fn raw_store_i_records_the_store_and_performs_it() {
         &descr_pool,
     )
     .expect("`raw_store_i/iiid` must dispatch");
+    assert_eq!(fbw_state::fbw_executed_effect_count(), 1);
+    assert_eq!(fbw_state::fbw_heap_writing_effect_count(), 1);
+    assert!(fbw_state::fbw_unrewindable_since(0, pos, 0));
+    fbw_state::fbw_store_journal_reset();
     assert_eq!(outcome, DispatchOutcome::Continue);
     assert_eq!(
         next_pc, 6,
@@ -13542,6 +13548,8 @@ fn raw_store_f_records_the_store_and_performs_it() {
     let mut regs_i = [base, offset];
     let mut concrete_i = [ConcreteValue::Int(addr), ConcreteValue::Int(8)];
     let mut regs_f = [value];
+    fbw_state::fbw_store_journal_reset();
+    let pos = tc.get_trace_position();
     let (outcome, next_pc) = run_hint_step_full(
         &code,
         &mut tc,
@@ -13553,6 +13561,10 @@ fn raw_store_f_records_the_store_and_performs_it() {
         &descr_pool,
     )
     .expect("`raw_store_f/iifd` must dispatch");
+    assert_eq!(fbw_state::fbw_executed_effect_count(), 1);
+    assert_eq!(fbw_state::fbw_heap_writing_effect_count(), 1);
+    assert!(fbw_state::fbw_unrewindable_since(0, pos, 0));
+    fbw_state::fbw_store_journal_reset();
     assert_eq!(outcome, DispatchOutcome::Continue);
     assert_eq!(
         next_pc, 6,

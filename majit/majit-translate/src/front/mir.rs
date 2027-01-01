@@ -14202,6 +14202,9 @@ fn lower_unstructured_body(
                 lo.graph.name, site.call_once_owner
             )));
         }
+        // Before simplify: a merged block would put other operations beside
+        // the test.
+        crate::front::rpyexc_check::rewire_rpyexc_checks(&mut lo.graph);
         // `residual.map_err(...)?` fuses onto the rbigint residual's typed
         // catch before simplify and `result_exc`: the carrier map_err rewrite
         // below would FieldRead `__discriminant` of the reminted payload.

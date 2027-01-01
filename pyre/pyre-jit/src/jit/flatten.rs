@@ -5778,24 +5778,17 @@ fn build_residual_call_r_i_insn_from_operands(
     )
 }
 
-/// Lower a SETITEM-family pre-rtype HLOp `setitem(obj, key, value)`
-/// (no result — `emit_frontend_setitem` records the SpaceOperation
-/// with `result = None` per upstream rtyper-equivalent void
-/// rewrite) to the equivalent post-rtype
-/// `residual_call_r_v(ConstInt(fn_idx), ListR([obj, key, value]),
-/// Descr)` Insn.  `store_subscr_fn` has signature
-/// `(ref, ref, ref) → void` so the residual_call Insn carries no
-/// trailing result Register.
+/// Lower the STORE_SUBSCR HLOp `setitem(obj, key, value)` to
+/// `inline_call_r_r` of `baseobjspace::setitem` when this build binds that
+/// body fully (pyopcode.py STORE_SUBSCR → `space.setitem`;
+/// `jtransform.py handle_regular_call`), else to
+/// `residual_call_r_v(ConstInt(fn_idx), ListR([obj, key, value]), Descr)`.
+/// `bh_store_subscr_fn(obj, key, value)` runs the same function; a user
+/// `__setitem__` may force virtualizables → `MayForce`.
 ///
-/// Single HLOp opname `setitem`.  Returns `None` for non-`setitem`
-/// opnames or non-void-result HLOps.
-///
-/// SETITEM retirement: same per-family pattern as the earlier
-/// families.  Differences vs the prior shapes:
-///   * void Insn (no result Register).
-///   * 3-element ListR (vs 2 for BINARY_OP/COMPARE_OP, 1 for BOOL).
-///   * MayForce flavor (matches the prior dual-write at
-///     codewriter.rs).
+/// The result of `space.setitem` is dropped by the opcode. Returns `None`
+/// for non-`setitem` opnames so the caller can fall through to other
+/// lowering arms.
 pub fn lower_setitem_hlop_to_insn<F, LC>(
     op: &super::flow::SpaceOperation,
     ctx: &LoweringContext,
@@ -5812,12 +5805,24 @@ where
     if op.args.len() != 3 {
         return None;
     }
-    if op.result.is_some() {
-        return None;
-    }
+    let result_reg = match &op.result {
+        Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
+        _ => return None,
+    };
     let obj_operand = flatten_arg_with_lowering(&op.args[0], get_register, lower_constant);
     let key_operand = flatten_arg_with_lowering(&op.args[1], get_register, lower_constant);
     let value_operand = flatten_arg_with_lowering(&op.args[2], get_register, lower_constant);
+    if let Some(insn) = build_orthodox_inline_call_r_r_n(
+        inline_call_targets::SETITEM,
+        vec![
+            obj_operand.clone(),
+            key_operand.clone(),
+            value_operand.clone(),
+        ],
+        result_reg,
+    ) {
+        return Some(insn);
+    }
     Some(build_residual_call_r_v_insn_from_operands(
         ctx.store_subscr_fn_idx,
         vec![obj_operand, key_operand, value_operand],
@@ -6801,6 +6806,8 @@ pub(crate) mod inline_call_targets {
     pub const UNPACK_SEQUENCE_ITEMS: &str = "pyre_interpreter::runtime_ops::unpack_sequence_items";
     /// GET_LEN — `lower_get_len_hlop_to_insn`.
     pub const LEN: &str = "pyre_interpreter::baseobjspace::len";
+    /// STORE_SUBSCR — `lower_setitem_hlop_to_insn`.
+    pub const SETITEM: &str = "pyre_interpreter::baseobjspace::setitem";
     /// DELETE_SUBSCR — `lower_delsubscr_hlop_to_insn`.
     pub const DELITEM: &str = "pyre_interpreter::baseobjspace::delitem";
     /// BUILD_LIST 0 of a sized comprehension — `lower_tuple_build_hlop_to_insn`.
@@ -9663,6 +9670,24 @@ mod tests {
         is_inline_r_i_named(insn, "truth_value") || is_residual_r_i_fn(insn, 17)
     }
 
+    fn is_lowered_setitem_op(insn: &Insn, fn_idx: i64) -> bool {
+        matches!(
+            insn,
+            Insn::Op { opname, args, result: Some(_) }
+                if opname == "inline_call_r_r"
+                    && matches!(
+                        args.first(),
+                        Some(Operand::Descr(descr))
+                            if matches!(&**descr, DescrOperand::JitCode(jc) if jc.name() == "setitem")
+                    )
+        ) || matches!(
+            insn,
+            Insn::Op { opname, args, result: None }
+                if opname == "residual_call_r_v"
+                    && matches!(args.first(), Some(Operand::ConstInt(v)) if *v == fn_idx)
+        )
+    }
+
     #[test]
     fn flatten_graph_with_lowering_lowers_retired_family_hlops() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -9679,6 +9704,7 @@ mod tests {
         let add_res = Variable::new(VariableId(3), Kind::Ref);
         let lt_res = Variable::new(VariableId(4), Kind::Ref);
         let bool_res = Variable::new(VariableId(5), Kind::Int);
+        let set_res = Variable::new(VariableId(6), Kind::Ref);
         let start = Block::shared(vec![lhs.into(), rhs.into(), val.into()]);
         let graph = FunctionGraph::new("retired_families", start.clone(), None);
         super::super::flow::push_op(
@@ -9695,7 +9721,12 @@ mod tests {
         );
         super::super::flow::push_op(
             &start,
-            SpaceOperation::new("setitem", vec![lhs.into(), rhs.into(), val.into()], None, 3),
+            SpaceOperation::new(
+                "setitem",
+                vec![lhs.into(), rhs.into(), val.into()],
+                Some(set_res.into()),
+                3,
+            ),
         );
         start.closeblock(vec![
             super::super::flow::Link::new(
@@ -9747,18 +9778,15 @@ mod tests {
             ssarepr.insns
         );
 
-        // SETITEM `setitem` → residual_call_r_v with fn_idx=19.
-        let setitem = ssarepr.insns.iter().find(|insn| {
-            matches!(
-                insn,
-                Insn::Op { opname, args, .. }
-                    if opname == "residual_call_r_v"
-                        && matches!(args.first(), Some(Operand::ConstInt(19)))
-            )
-        });
+        // SETITEM `setitem` → inline_call_r_r when the body is bound,
+        // otherwise residual_call_r_v with fn_idx=19.
+        let setitem = ssarepr
+            .insns
+            .iter()
+            .find(|insn| is_lowered_setitem_op(insn, 19));
         assert!(
             setitem.is_some(),
-            "expected SETITEM residual_call: {:?}",
+            "expected SETITEM inline_call or residual_call: {:?}",
             ssarepr.insns
         );
 
@@ -10956,25 +10984,19 @@ mod tests {
     }
 
     #[test]
-    fn lower_setitem_hlop_to_insn_emits_residual_call_r_v() {
+    fn lower_setitem_hlop_emits_inline_call_or_residual_fallback() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // Lowering a `setitem(obj, key,
-        // value)` HLOp (no result — `emit_frontend_setitem` records
-        // the SpaceOperation with `result = None` per
-        // `emit_frontend_setitem` in codewriter.rs) must produce the same
-        // Insn shape that `build_store_subscr_fn_residual_call_r_v_insn` produces inline at the
-        // StoreSubscr callsite (codewriter.rs's `Instruction::StoreSubscr`
-        // arm):
-        // `residual_call_r_v` with args `[ConstInt(fn_idx),
-        // ListR([obj, key, value]), Descr]` and **no** result
-        // Register.
+        // `space.setitem` returns a value that STORE_SUBSCR drops: the
+        // inline call writes it to the unused result register, the residual
+        // fallback is void.
         let obj = Variable::new(VariableId(0), Kind::Ref);
         let key = Variable::new(VariableId(1), Kind::Ref);
         let value = Variable::new(VariableId(2), Kind::Ref);
+        let result = Variable::new(VariableId(3), Kind::Ref);
         let op = SpaceOperation::new(
             "setitem",
             vec![obj.into(), key.into(), value.into()],
-            None,
+            Some(result.into()),
             11,
         );
         let ctx = LoweringContext {
@@ -10986,42 +11008,23 @@ mod tests {
 
         let insn = lower_setitem_hlop_to_insn(&op, &ctx, &mut get_register, &mut lower_constant)
             .expect("SETITEM HLOp must lower");
-
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_r_v");
-                assert!(result.is_none(), "void Insn must have no result");
-                assert_eq!(args.len(), 3);
-                match &args[0] {
-                    Operand::ConstInt(v) => assert_eq!(*v, 41),
-                    other => panic!("expected ConstInt(41), got {other:?}"),
-                }
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert_eq!(list.content.len(), 3);
-                    }
-                    other => panic!("expected ListOfKind(Ref, 3), got {other:?}"),
-                }
-                match &args[2] {
-                    Operand::Descr(rc) => match &**rc {
-                        DescrOperand::CallDescrStub(stub) => {
-                            assert_eq!(
-                                call_descr_arg_kinds(stub.as_call_descr().unwrap()),
-                                vec![Kind::Ref, Kind::Ref, Kind::Ref]
-                            );
-                        }
-                        other => panic!("expected CallDescrStub, got {other:?}"),
-                    },
-                    other => panic!("expected Operand::Descr, got {other:?}"),
-                }
-            }
-            other => panic!("expected Insn::Op, got {other:?}"),
-        }
+        assert!(is_lowered_setitem_op(&insn, 41), "{insn:?}");
+        let bound = bound_inline_call_target(super::inline_call_targets::SETITEM);
+        let Insn::Op {
+            opname,
+            args,
+            result,
+        } = insn
+        else {
+            panic!("lowered SETITEM must be an Op insn");
+        };
+        assert_eq!(opname == "inline_call_r_r", bound);
+        assert_eq!(result, bound.then_some(Register::new(Kind::Ref, 3)));
+        let Operand::ListOfKind(list) = &args[1] else {
+            panic!("expected ListR([obj, key, value]), got {:?}", args[1]);
+        };
+        assert_eq!(list.kind, Kind::Ref);
+        assert_eq!(list.content.len(), 3);
     }
 
     #[test]
@@ -11103,18 +11106,13 @@ mod tests {
         assert!(
             lower_setitem_hlop_to_insn(&op, &ctx, &mut get_register, &mut lower_constant).is_none()
         );
-        // Right opname but with a result — must still return None
-        // since `emit_frontend_setitem` always emits void.
-        let r = Variable::new(VariableId(3), Kind::Ref);
-        let op_with_result = SpaceOperation::new(
-            "setitem",
-            vec![v.into(), v.into(), v.into()],
-            Some(r.into()),
-            0,
-        );
+        // Right opname without a result — must still return None since
+        // `emit_frontend_setitem` always records one.
+        let op_without_result =
+            SpaceOperation::new("setitem", vec![v.into(), v.into(), v.into()], None, 0);
         assert!(
             lower_setitem_hlop_to_insn(
-                &op_with_result,
+                &op_without_result,
                 &ctx,
                 &mut get_register,
                 &mut lower_constant
@@ -11124,33 +11122,11 @@ mod tests {
     }
 
     #[test]
-    fn build_store_subscr_fn_residual_call_r_v_insn_matches_lower_helper() {
+    fn build_store_subscr_fn_residual_call_r_v_insn_carries_the_helper_kind() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let obj = Variable::new(VariableId(0), Kind::Ref);
-        let key = Variable::new(VariableId(1), Kind::Ref);
-        let value = Variable::new(VariableId(2), Kind::Ref);
-        let ctx = LoweringContext {
-            store_subscr_fn_idx: 53,
-            ..Default::default()
-        };
-        let hlop = SpaceOperation::new(
-            "setitem",
-            vec![obj.into(), key.into(), value.into()],
-            None,
-            0,
-        );
-        let mut get_register = identity_register_mapper();
-        let mut lower_constant = test_constant_lowering();
-        let lowered =
-            lower_setitem_hlop_to_insn(&hlop, &ctx, &mut get_register, &mut lower_constant)
-                .expect("SETITEM HLOp must lower");
-        let prod = build_store_subscr_fn_residual_call_r_v_insn(53, 0, 1, 2);
-        assert_eq!(format!("{lowered:?}"), format!("{prod:?}"));
-        // Both paths share `build_residual_call_r_v_insn_from_operands`,
-        // so shape equality alone cannot catch the tag regressing to
-        // `RuntimeHelperKind::None` — pin the value itself.
-        let Insn::Op { args, .. } = &lowered else {
-            panic!("lowered SETITEM must be an Op insn");
+        let Insn::Op { args, .. } = build_store_subscr_fn_residual_call_r_v_insn(53, 0, 1, 2)
+        else {
+            panic!("the SETITEM residual must be an Op insn");
         };
         let stub = args
             .iter()
@@ -11161,7 +11137,7 @@ mod tests {
                 },
                 _ => None,
             })
-            .expect("lowered SETITEM must carry a CallDescrStub descr");
+            .expect("the SETITEM residual must carry a CallDescrStub descr");
         assert_eq!(
             stub.as_call_descr()
                 .unwrap()
@@ -11239,17 +11215,16 @@ mod tests {
     #[test]
     fn flatten_op_to_insn_with_lowering_dispatches_setitem_hlop() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // dispatcher routes void-result `setitem(obj,
-        // key, value)` through `lower_setitem_hlop_to_insn`.  The
-        // void-result arm exercises the dispatcher's no-result path,
-        // distinct from the value-producing arms above.
+        // dispatcher routes `setitem(obj, key, value)` through
+        // `lower_setitem_hlop_to_insn`.
         let obj = Variable::new(VariableId(0), Kind::Ref);
         let key = Variable::new(VariableId(1), Kind::Ref);
         let value = Variable::new(VariableId(2), Kind::Ref);
+        let result = Variable::new(VariableId(3), Kind::Ref);
         let op = SpaceOperation::new(
             "setitem",
             vec![obj.into(), key.into(), value.into()],
-            None,
+            Some(result.into()),
             0,
         );
         let ctx = LoweringContext {

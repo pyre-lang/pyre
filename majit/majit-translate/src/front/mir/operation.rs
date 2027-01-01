@@ -3571,6 +3571,39 @@ impl<'a> Lowering<'a> {
             let value_ty = self.value_type_of(dest_ty);
             return self.pair_setitem(mir_bb, seq, &index_payload.clone(), value, &value_ty);
         }
+        // `data[i] = value` over the bytes of a native `Vec<u8>`.
+        if let ProjectionElem::Tagged(v) = &elem
+            && let Some(index_payload) = v.get("Index")
+            && index_payload
+                .get("from_end")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            && let Some(data) = self.native_mut_u8_items(mir_bb, &inner)?
+        {
+            let index = self.index_offset_var(mir_bb, &index_payload.clone())?;
+            let value = match value {
+                LinkArg::Value(value) => value,
+                constant @ LinkArg::Const(_) => {
+                    let op = link_arg_as_alias_op(&constant, &self.value_type_of(dest_ty))
+                        .ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "bb{mir_bb}: byte item constant is not materialisable"
+                            ))
+                        })?;
+                    let value = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+                    let bb_id = self.emit_bb(mir_bb);
+                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                        result: Some(value.clone()),
+                        kind: op,
+                    });
+                    value
+                }
+            };
+            self.emit_window_raw_store(mir_bb, data, index, value);
+            return Ok(());
+        }
         if let Some((owner, flat_name, owner_id)) =
             self.flatten_inlined_struct_field(&inner, &elem)?
         {
@@ -17000,6 +17033,9 @@ impl<'a> Lowering<'a> {
                         )));
                     }
                     let mut idx_var = self.index_offset_var(mir_bb, index_payload)?;
+                    if let Some(data) = self.native_mut_u8_items(mir_bb, inner.as_ref())? {
+                        return Ok(self.emit_window_raw_load(mir_bb, data, idx_var));
+                    }
                     let copied_bytes = self.graph.name.ends_with("::copied_byte_vec");
                     let string_byte_view = copied_bytes
                         || self.place_const_byte_str_alias(inner.as_ref()).is_some()

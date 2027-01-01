@@ -14,6 +14,10 @@
 #
 # The read arms are covered here as well so that the list, tuple and store
 # arms cannot drift apart -- all three take the same shared bounds guard.
+#
+# A bytearray store takes the same index path into one-byte items.  A store
+# whose index is out of range in some iterations of a compiled `for` must
+# raise in each of them, not only until the failing path is compiled.
 WARM = 6000  # past the loop threshold (1039) many times over
 NEG = 5  # enough re-entries to reach the compiled store, not just the prologue
 
@@ -22,6 +26,17 @@ def store_hot(n, seq, idx, mkval):
     for i in range(n):
         seq[idx] = mkval(i)
     return seq
+
+
+def store_error_hot(n, seq):
+    stored = raised = 0
+    for i in range(n):
+        try:
+            seq[i % 5] = i & 127
+            stored += 1
+        except IndexError:
+            raised += 1
+    return stored, raised
 
 
 def read_hot(n, seq, idx):
@@ -36,6 +51,7 @@ CASES = (
     ('object', lambda: ['a', 'b', 'c', 'd'], lambda i: str(i), False),
     ('int', lambda: [0, 0, 0, 0], lambda i: i, True),
     ('float', lambda: [0.0, 0.0, 0.0, 0.0], lambda i: i * 1.0, True),
+    ('bytearray', lambda: bytearray(4), lambda i: i & 255, True),
 )
 
 
@@ -74,6 +90,18 @@ def check_store(name, fresh, mkval, failures):
             failures.append('%s: lst[%d] = v did not raise IndexError' % (name, bad))
 
 
+def check_store_error(name, fresh, failures):
+    seq = fresh()
+    got = store_error_hot(WARM, seq)
+    want = (WARM - WARM // 5, WARM // 5)
+    if got != want:
+        failures.append('%s: (stored, raised) is %r, expected %r'
+                        % (name, got, want))
+    if len(seq) != 4:
+        failures.append('%s: len is %d after the failing stores, expected 4'
+                        % (name, len(seq)))
+
+
 def check_read(name, fresh, mkval, failures):
     seq = fresh()
     for i in range(4):
@@ -93,6 +121,7 @@ def main():
     failures = []
     for name, fresh, mkval, readable in CASES:
         check_store(name, fresh, mkval, failures)
+        check_store_error(name, fresh, failures)
         if readable:
             check_read(name, fresh, mkval, failures)
     if failures:

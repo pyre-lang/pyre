@@ -6429,15 +6429,42 @@ fn residual_frees_raw_buffer_allocated_after<Sym: WalkSym>(
     RAW_FREE_FNADDRS.contains(&func_ptr)
         && allboxes.get(1).is_some_and(|&buffer| {
             entry_index.is_none_or(|entry| opref_allocated_after(buffer, entry))
-                && ctx
-                    .trace_ctx
-                    .call_funcbox_of(buffer)
-                    .and_then(|funcbox| ctx.trace_ctx.box_value(funcbox))
-                    .is_some_and(|value| {
-                        matches!(value, majit_ir::Value::Int(addr)
-                            if RAW_MALLOC_FNADDRS.contains(&addr))
-                    })
+                && is_raw_allocation(ctx, buffer)
         })
+}
+
+fn is_raw_allocation<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>, buffer: OpRef) -> bool {
+    ctx.trace_ctx
+        .call_funcbox_of(buffer)
+        .and_then(|funcbox| ctx.trace_ctx.box_value(funcbox))
+        .is_some_and(|value| {
+            matches!(value, majit_ir::Value::Int(addr) if RAW_MALLOC_FNADDRS.contains(&addr))
+        })
+}
+
+/// pyjitpl.py execute_and_record writes once. As in OptVirtualize.optimize_RAW_STORE,
+/// the allocation box identifies a private buffer. Replaying its allocator
+/// produces fresh storage, just as for raw_free. Never journal a native address
+/// for undo: an intervening resize or free can invalidate it.
+pub(super) fn account_raw_store<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>, base: OpRef) {
+    let allocated = is_raw_allocation(ctx, base);
+    if !allocated
+        || !ctx
+            .fbw_mode
+            .subwalk_floor
+            .is_some_and(|floor| opref_allocated_after(base, floor._box_id))
+    {
+        fbw_bump_executed_effect("raw_store");
+        if allocated {
+            ctx.session.borrow_mut().raw_effects_below_floor.push(base);
+        }
+    }
+    if !allocated
+        || outermost_helper_entry_trace_index(ctx)
+            .is_some_and(|entry| !opref_allocated_after(base, entry))
+    {
+        fbw_bump_heap_writing_effect("raw_store");
+    }
 }
 
 /// The `raw_memset` / `raw_memclear` operations (`lloperation.py`): their only
@@ -6470,23 +6497,23 @@ fn residual_fills_block_allocated_after<Sym: WalkSym>(
             .is_some_and(|block| residual_ref_is_fresh_after_entry(ctx, block, entry_index, true))
 }
 
-/// Take back the effect count of raw frees once the subwalk that executed
+/// Take back the effect count of raw stores and frees once the subwalk that executed
 /// them has completed into a caller whose region begins at `floor`.
 ///
 /// Only the caller's region can run again from then on, and that allocates
 /// its buffers anew. A buffer older than `floor` stays counted until an outer
 /// caller is reached.
-pub(crate) fn settle_raw_frees_of_completed_subwalk(
+pub(crate) fn settle_raw_effects_of_completed_subwalk(
     session: &std::cell::RefCell<WalkSession>,
     floor: Option<majit_metainterp::recorder::TracePosition>,
 ) {
     let settled = {
-        let frees = &mut session.borrow_mut().raw_frees_below_floor;
-        let executed = frees.len();
-        frees.retain(|&buffer| {
+        let effects = &mut session.borrow_mut().raw_effects_below_floor;
+        let executed = effects.len();
+        effects.retain(|&buffer| {
             floor.is_some_and(|floor| !opref_allocated_after(buffer, floor._box_id))
         });
-        executed - frees.len()
+        executed - effects.len()
     };
     fbw_unbump_executed_effects(settled);
 }
@@ -8969,7 +8996,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             {
                 ctx.session
                     .borrow_mut()
-                    .raw_frees_below_floor
+                    .raw_effects_below_floor
                     .push(allboxes[1]);
             }
         }
@@ -9123,11 +9150,11 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                     };
                     eprintln!(
                         "[fbw-foriter] capture item=0x{:x} intval={intval:?} foriter_pc={} body={body:?} \
-                         store_journal_len={} append_journal_len={} unjournaled={}",
+                         cell_store_journal_len={} append_journal_len={} unjournaled={}",
                         result_i64 as usize,
                         ctx.entry_py_pc(),
-                        fbw_store_journal_len(),
-                        fbw_journaled_effect_lens().1,
+                        fbw_cell_store_journal_len(),
+                        fbw_journaled_effect_lens().0,
                         fbw_has_unjournaled_effect(),
                     );
                 }
@@ -10772,9 +10799,8 @@ fn journal_walker_namespace_write<Sym: WalkSym>(
     if !ctx.is_authoritative_executor {
         return None;
     }
-    // `dict[str] = value` that `try_walker_orthodox_store_subscr` declined
-    // (exact list + int index only).  The generic residual still writes the
-    // live dict.  Snapshot the displaced item on the namespace journal so a
+    // `dict[str] = value` whose `space.setitem` walk declined.  The residual
+    // still writes the live dict.  Snapshot the displaced item on the namespace journal so a
     // non-commit epilogue puts it back and the entry replay applies the store
     // once.  A dict or str subclass may override `__setitem__`, so only the
     // exact builtin pair is reversible through `w_dict_setitem_wtf8_no_proxy`.
@@ -12763,11 +12789,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Err(e);
     }
 
-    // Optional diagnostic for iRd-shape residual calls.  The STORE_SUBSCR
-    // specialization keys on a fn-pointer match against `bh_store_subscr_fn`
-    // plus `r_args.len() == 3` with `dst_bank == 'v'`; logging raw addresses
-    // here makes mismatches visible without affecting production when the
-    // env var is unset.
+    // Optional diagnostic for iRd-shape residual calls: the raw addresses.
     if crate::probe_subscr_enabled() {
         let funcptr_addr = ctx.trace_ctx.box_value(funcptr).and_then(|v| match v {
             majit_ir::Value::Int(n) => Some(n as u64),
@@ -12942,37 +12964,6 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     {
         if let Some(outcome) = try_walker_orthodox_binary_slice(ctx, op, &r_args, dst, dst_bank)? {
             return Ok((outcome, op.next_pc));
-        }
-    }
-
-    // STORE_SUBSCR `list[int] = value` walks `setitem_list_index`,
-    // eliding the `CALL_MAY_FORCE` that would force the virtualizable every
-    // iteration.  Falls through to the generic residual otherwise (SAFE).
-    // Full-body walks only: the eager store rides `FBW_STORE_JOURNAL`,
-    // whose commit/rollback epilogues run on FBW walk ends.
-    if ctx.is_authoritative_executor
-        && dst_bank == 'v'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::StoreSubscr
-    {
-        if try_walker_orthodox_store_subscr(ctx, op.pc, &r_args)?.is_some() {
-            return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-        }
-        if let Some(outcome) = try_walker_orthodox_setitem(ctx, op.pc, &r_args, dst, dst_bank)? {
-            fbw_mark_foriter_body_effect_since_consume();
-            fbw_bump_executed_effect("store_subscr_descent");
-            return Ok((outcome, op.next_pc));
-        }
-        if let Some(outcome) = try_walker_orthodox_setslice(ctx, op.pc, &r_args, dst, dst_bank)? {
-            fbw_mark_foriter_body_effect_since_consume();
-            fbw_bump_executed_effect("setslice_descent");
-            return Ok((outcome, op.next_pc));
-        }
-        if ctx.trace_ctx.is_bridge_trace && fbw_debug_abort_enabled() {
-            eprintln!(
-                "[fbw-store-fallthrough] bridge STORE_SUBSCR fell to GENERIC residual at pc={} \
-                 (specialization declined — unjournaled concrete store)",
-                op.pc
-            );
         }
     }
 
@@ -14503,7 +14494,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 )? {
                     return Ok(inlined);
                 }
-                // Full-body walks only: the eager store rides `FBW_STORE_JOURNAL`,
+                // Full-body walks only: the eager store rides `FBW_CELL_STORE_JOURNAL`,
                 // whose commit/rollback epilogues run on FBW walk ends.
                 fbw_binop_rewind_refuse_commit(ctx, op.pc, Some(obj_opref))?;
                 if let Some(outcome) =
