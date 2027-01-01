@@ -34672,11 +34672,7 @@ fn setlike_descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     if unsafe { pyre_object::is_exact_type(args[0], &pyre_object::setobject::FROZENSET_TYPE) } {
         return Ok(args[0]);
     }
-    let copied = set_copy_real(args[0]);
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && copied.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
-    Ok(copied)
+    set_copy_real(args[0])
 }
 
 macro_rules! setlike_wrapper_gateways {
@@ -35339,10 +35335,7 @@ pub fn set_method_union(
     // run a user `__hash__` answers a pre-move address.
     let _roots = pyre_object::gc_roots::push_roots();
     let operand_base = pyre_object::gc_roots::pin_roots(args);
-    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(operand_base));
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && result.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
+    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(operand_base))?;
     let result_slot = pyre_object::gc_roots::publish_roots(&[result]);
     pyre_object::gc_roots::normalize_roots(operand_base, args.len() + 1);
     for index in 1..args.len() {
@@ -35356,34 +35349,15 @@ pub fn set_method_union(
 
 /// A clone of the set, keeping the digest each element was stored under.
 ///
-/// `setobject.py W_BaseSetObject.copy_real` — "returns a clone of the
-/// set; frozensets storages are also copied". The clone keeps self's class, so
+/// `setobject.py W_BaseSetObject.copy_real` — clones storage before allocating
+/// the destination set (`AbstractUnwrappedSetStrategy.copy_real` /
+/// `EmptySetStrategy.copy_real`). The clone keeps self's base type, so
 /// `frozenset.union` stays a frozenset.
-fn set_copy_real(w_set: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let src_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_set);
-    unsafe {
-        let result = if pyre_object::is_frozenset(pyre_object::gc_roots::shadow_stack_get(src_slot))
-        {
-            pyre_object::w_frozenset_new()
-        } else {
-            pyre_object::w_set_new()
-        };
-        if result.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return pyre_object::PY_NULL;
-        }
-        let result_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(result);
-        pyre_object::w_set_copy_storage_from(
-            pyre_object::gc_roots::shadow_stack_get(result_slot),
-            pyre_object::gc_roots::shadow_stack_get(src_slot),
-        );
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return pyre_object::PY_NULL;
-        }
-        pyre_object::gc_roots::shadow_stack_get(result_slot)
-    }
+fn set_copy_real(
+    w_set: pyre_object::PyObjectRef,
+) -> Result<pyre_object::PyObjectRef, crate::PyError> {
+    unsafe { pyre_object::w_set_copy_real(w_set) }
+        .map_err(crate::baseobjspace::map_set_update_error)
 }
 
 /// Build a set holding `w_iterable`'s elements.
@@ -35601,10 +35575,7 @@ pub fn set_method_difference(
     // copy cannot move a tail argument.
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(args);
-    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(base));
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && result.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
+    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(base))?;
     let result_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(result);
     let mut first_slot = base + 1;
