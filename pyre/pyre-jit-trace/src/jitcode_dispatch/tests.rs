@@ -4228,9 +4228,10 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
 
 /// `descroperation.py _make_binop_impl` / `call.py get_jitcode` store
 /// `getfunctionptr` so `blackhole.py bhimpl_inline_call_r_r` native-calls
-/// the helper. The not-taken arm of `sub`'s `is_not_implemented`
-/// `goto_if_not` is `sub_impl`; remaining from that live marker must not
-/// fold `sub_impl`'s body blockers.
+/// the helper. `WarmRunnerDesc.prejit_optimizations` splices `shortcut_sub`
+/// and inlines `is_not_implemented` (just like `add`); remaining from the
+/// `live` marker right before `sub_impl` must not fold `sub_impl`'s body
+/// blockers.
 #[test]
 fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -4277,18 +4278,25 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
         crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::sub")
             .expect("sub");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
-    let not_impl = ops
+    // `WarmRunnerDesc.prejit_optimizations` splices the try-inline shortcut
+    // and inlines `is_not_implemented`. Resume before the surviving fallback call.
+    assert!(
+        ops.iter()
+            .all(|op| inline_call_callee_name(&sub.code, op) != Some("shortcut_sub"))
+    );
+    let sub_impl = ops
         .iter()
-        .find(|op| inline_call_callee_name(&sub.code, op) == Some("is_not_implemented"))
-        .expect("sub inline_call of is_not_implemented");
+        .find(|op| inline_call_callee_name(&sub.code, op) == Some("sub_impl"))
+        .expect("sub inline_call of sub_impl");
     let resume_pc = ops
         .iter()
-        .find(|op| op.opname == "live" && op.pc > not_impl.pc)
+        .rev()
+        .find(|op| op.opname == "live" && op.pc < sub_impl.pc)
         .map(|op| op.pc)
-        .expect("live marker after is_not_implemented");
+        .expect("live marker before sub_impl");
     assert!(
         !super::inline_call::helper_resume_reaches_blocker(sub.index(), resume_pc, None),
-        "sub resume at the live marker after is_not_implemented must not reach a blocker"
+        "sub remaining at its fallback must not fold sub_impl body blockers"
     );
 
     let crl = crate::jitcode_runtime::named_jitcode("compute_range_length")
