@@ -13,6 +13,11 @@ two-phase-annotate-skipped	list_extend_portal_portal
 two-phase-annotate-skipped	majit_rlib::rposix_environ::byname
 two-phase-annotate-skipped	majit_rlib::rposix_environ::byname::<Impl>::call_once
 two-phase-annotate-skipped	majit_rlib::rposix_environ::getenv_llimpl
+two-phase-annotate-skipped	module::_csv::reader_class::type_object::closure::closure::____next___impl
+two-phase-annotate-skipped	module::_csv::reader_class::type_object::closure::closure::__fastfunc___next__
+two-phase-annotate-skipped	module::_csv::reader_class::type_object::closure::closure::__run___next__
+two-phase-annotate-skipped	module::_csv::reader_next_impl
+two-phase-annotate-skipped	module::_csv::reader_next_impl::<Impl>::call_once
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_432f9a978308aeed
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_c12c3907b919d7d6
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_c63d01475cadc446
@@ -38,6 +43,7 @@ two-phase-annotate-skipped	module::_io::interp_bufferedio::W_BufferedReader::wit
 two-phase-annotate-skipped	module::_io::interp_bufferedio::W_BufferedReader::with_lock__spec_bool_closure_b5d86e06dfc8feaa
 two-phase-annotate-skipped	module::_io::interp_bufferedio::W_BufferedReader::with_lock__spec_i64_closure_fb7679d5220792c0
 two-phase-annotate-skipped	module::_json::add_json_note__spec_String_ca2289648631c7d7
+two-phase-annotate-skipped	module::_json::encode_child
 two-phase-annotate-skipped	module::_json::with_marker__spec_closure_1_093e8fe65c62b0d6
 two-phase-annotate-skipped	module::_json::with_marker__spec_closure_2_be051343f8cc84d0
 two-phase-annotate-skipped	module::_json::with_marker__spec_closure_c6c1c277beec8e45
