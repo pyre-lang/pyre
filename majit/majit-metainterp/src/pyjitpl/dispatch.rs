@@ -15172,22 +15172,48 @@ mod tests {
         let done = builder.new_label();
         builder.move_i(1, 0);
         builder.live(&mut asm, &[0, 1], &[], &[]);
+        let switch_pc = builder.current_pos();
         builder.switch(0, &[(7, second)]);
         builder.mark_label(second);
         builder.live(&mut asm, &[1], &[], &[]);
         builder.switch(1, &[(7, done)]);
         builder.mark_label(done);
+        let jitcode = builder.finish();
+        jitcode.set_index(0);
 
-        let ops = traced_opcodes_with_liveness(
-            &[Type::Int],
-            &builder.finish(),
-            &[(JitArgKind::Int, OpRef::input_arg_int(0), 7)],
-            &asm,
+        let input = OpRef::input_arg_int(0);
+        let mut ctx = context_with_liveness(&[Type::Int], &asm);
+        let action = trace_jitcode_with_args(
+            &mut ctx,
+            &mut DummySym,
+            &jitcode,
+            0,
+            |_pc| 0,
+            &[(JitArgKind::Int, input, 7)],
         );
+        assert!(matches!(action, TraceAction::Continue));
         // MIFrame.opimpl_switch promotes the box shared by both registers.
+        let mut guards = ctx
+            .ops()
+            .iter()
+            .filter(|op| op.opcode == OpCode::GuardValue);
+        let resume = guards
+            .next()
+            .expect("first switch guard")
+            .rd_resume_position();
+        assert!(guards.next().is_none(), "the alias is already constant");
+
+        // MetaInterp.capture_resumedata precedes replace_box. A failing
+        // guard must repeat the first switch with the actual input in both slots.
+        let snapshot = crate::recorder::Snapshot::by_resume_position(ctx.snapshots(), resume)
+            .expect("switch guard snapshot");
+        let [frame] = snapshot.frames.as_slice() else {
+            panic!("expected one switch frame");
+        };
+        assert_eq!(frame.pc, switch_pc as u32);
         assert_eq!(
-            ops.iter().filter(|&&op| op == OpCode::GuardValue).count(),
-            1
+            frame.boxes,
+            vec![crate::recorder::SnapshotTagged::Box(input, Type::Int); 2]
         );
     }
 
