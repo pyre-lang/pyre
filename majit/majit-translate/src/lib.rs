@@ -4430,8 +4430,7 @@ mod ty_shape_tests {
     /// word instead of reading an address out of it.
     #[test]
     fn a_hasher_receiver_is_its_payload_word() {
-        let llbc =
-            majit_charon_reader::Llbc::load(crate::runtime_names::artifacts::OBJECT_ULLBC).unwrap();
+        let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
         let no_gc = std::collections::HashSet::new();
         let copy_owners = std::collections::BTreeSet::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -4443,7 +4442,7 @@ mod ty_shape_tests {
             else {
                 continue;
             };
-            let decl = super::symbolic_target_decl_from(fd, &llbc, &copy_owners, &no_gc);
+            let decl = super::symbolic_target_decl_from(fd, llbc, &copy_owners, &no_gc);
             let TyShape::BorrowedScalarAdt { mutable, path } = &decl.inputs[0] else {
                 panic!("{path}: {:?}", decl.inputs[0]);
             };

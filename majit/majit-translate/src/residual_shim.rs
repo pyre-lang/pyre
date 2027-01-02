@@ -3493,9 +3493,14 @@ mod tests {
     }
 
     #[test]
-    fn catalog_marks_results_without_an_instance_word() {
+    fn object_catalog_entries() {
         let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
         let catalog = catalog_from_llbc(llbc);
+        check_catalog_marks_results_without_an_instance_word(&catalog);
+        check_catalog_marks_a_borrow_that_is_its_word(&catalog);
+    }
+
+    fn check_catalog_marks_results_without_an_instance_word(catalog: &[LlbcFnCatalogEntry]) {
         let packs = |leaf: &str| {
             catalog
                 .iter()
@@ -3519,12 +3524,7 @@ mod tests {
     /// `rint.py` `IntegerRepr` has no field: the graph of a `Hasher` method
     /// receives the hash value, and `write_i64` returns the new one. The Rust
     /// body would read an address out of that value.
-    #[test]
-    fn catalog_marks_a_borrow_that_is_its_word() {
-        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-        let llbc = majit_charon_reader::Llbc::load(path)
-            .unwrap_or_else(|err| panic!("load {path}: {err}"));
-        let catalog = catalog_from_llbc(&llbc);
+    fn check_catalog_marks_a_borrow_that_is_its_word(catalog: &[LlbcFnCatalogEntry]) {
         let borrows = |callable: &str| {
             catalog
                 .iter()

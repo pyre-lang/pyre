@@ -918,6 +918,7 @@ fn borrowed_segments(segments: &[String]) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
     use crate::test_support::mir_json;
     use std::collections::{HashMap, HashSet};
 
@@ -3742,15 +3743,6 @@ mod tests {
         file.to_string()
     }
 
-    const OBJECT_LLBC: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-object.ullbc"
-    );
-    const INTERP_LLBC: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-
     fn load_llbc(path: &str) -> Llbc {
         Llbc::load(path).unwrap_or_else(|err| {
             panic!("{path} is missing or unreadable; run `python3 scripts/extract-llbc.py`: {err}")
@@ -3765,8 +3757,13 @@ mod tests {
         use crate::parse::CallPath;
         use majit_charon_reader::TypeDeclSrc;
 
-        let mut object = load_llbc(OBJECT_LLBC);
-        let interpreter = load_llbc(INTERP_LLBC);
+        // The provider retypes and owns both artefacts. Parse them independently
+        // before publishing the interpreter's trait implementations on the object crate.
+        let (mut object, interpreter) = std::thread::scope(|scope| {
+            let object = scope.spawn(|| load_llbc(OBJECT_ULLBC));
+            let interpreter = load_llbc(INTERPRETER_ULLBC);
+            (object.join().unwrap(), interpreter)
+        });
         let impls = crate::front::mir::harvest_published_trait_impls(&interpreter);
         crate::front::mir::apply_published_trait_impls(&mut object, &impls);
 
@@ -4191,10 +4188,11 @@ mod tests {
 
     #[test]
     fn dict_strategy_typed_field_families_include_cross_crate_overrides() {
-        let Some(object) = crate::test_support::load_ullbc_if_present(OBJECT_LLBC) else {
+        let Some(object) = crate::test_support::load_ullbc_if_present(OBJECT_ULLBC) else {
             return;
         };
-        let Some(interpreter) = crate::test_support::load_ullbc_if_present(INTERP_LLBC) else {
+        let Some(interpreter) = crate::test_support::load_ullbc_if_present(INTERPRETER_ULLBC)
+        else {
             return;
         };
         let mut rows = crate::front::mir::discover_fnptr_field_families(object);
