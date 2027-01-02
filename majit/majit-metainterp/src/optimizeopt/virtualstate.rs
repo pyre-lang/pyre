@@ -2789,13 +2789,16 @@ fn export_single_operand(
 
     let info = export_single_value_inner(&box_, ctx, cache);
     // virtualstate.py NotVirtualStateInfoPtr.__init__: retain the
-    // widened ArrayPtrInfo / StrPtrInfo length bound on the per-instance
-    // pointer leaf. Virtual pointer infos have their own state variants and
-    // do not populate NotVirtualStateInfoPtr.lenbound.
-    let lenbound = if matches!(
+    // widened ArrayPtrInfo / StrPtrInfo / ConstPtrInfo length bound on the
+    // per-instance pointer leaf. Virtual pointer infos have their own state
+    // variants and do not populate NotVirtualStateInfoPtr.lenbound.
+    let lenbound = if matches!(&info, VirtualStateInfo::Constant(Value::Ref(_))) {
+        // info.py ConstPtrInfo.getlenbound(None): returns IntBound.nonnegative()
+        // when the constant is not a known-length string/unicode.
+        Some(IntBound::nonnegative())
+    } else if matches!(
         &info,
-        VirtualStateInfo::Constant(Value::Ref(_))
-            | VirtualStateInfo::KnownClass { .. }
+        VirtualStateInfo::KnownClass { .. }
             | VirtualStateInfo::NonNull
             | VirtualStateInfo::Unknown(Type::Ref)
     ) {
@@ -3690,6 +3693,28 @@ mod tests {
                 assert_eq!((b.lower, b.upper), (4, 4));
             }
             other => panic!("expected PtrInfo::Str, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_export_const_ptr_sets_nonnegative_lenbound() {
+        let ctx = OptContext::new(8);
+        let const_nonnull =
+            Operand::const_in(majit_ir::Const::from_gcref(GcRef(0x1234)), &ctx.arena);
+        let const_null = Operand::const_in(majit_ir::Const::from_gcref(GcRef::NULL), &ctx.arena);
+
+        let state = export_state_operands(&[const_nonnull, const_null], &ctx);
+        for (idx, node) in state.state.iter().enumerate() {
+            assert!(
+                matches!(node.info, VirtualStateInfo::Constant(Value::Ref(_))),
+                "slot {idx} should export as Constant(Ref), got {:?}",
+                node.info
+            );
+            assert_eq!(
+                node.lenbound,
+                Some(IntBound::nonnegative()),
+                "slot {idx} ConstPtrInfo.getlenbound(None) must export nonnegative lenbound"
+            );
         }
     }
 

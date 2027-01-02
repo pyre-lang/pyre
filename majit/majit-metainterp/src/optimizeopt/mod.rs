@@ -8679,6 +8679,84 @@ impl OptContext {
         EnsuredPtrInfo::Forwarded(arg0_box)
     }
 
+    /// optimizer.py `ensure_ptr_info_arg0_array(op)` — line-by-line port.
+    /// Like `ensure_ptr_info_arg0`, but ensures `arg0` is an `ArrayPtrInfo`
+    /// subclass (`Array`, `VirtualArray`, `VirtualArrayStruct`) and returns
+    /// `InvalidLoop` when a struct/instance/virtualizable is used as an array.
+    pub fn ensure_ptr_info_arg0_array(
+        &mut self,
+        op: &Op,
+    ) -> Result<EnsuredPtrInfo, crate::optimize::InvalidLoop> {
+        // optimizer.py `ensure_ptr_info_arg0_array`: arg0 = self.get_box_replacement(op.getarg(0))
+        let resolved = op.arg_ref(0).resolve_with_forwarded(false);
+        let arg0_box = resolved.operand;
+        if arg0_box.is_constant() {
+            let gcref = match arg0_box.const_value() {
+                Some(Value::Ref(g)) => g,
+                Some(Value::Int(bits)) => majit_ir::GcRef(bits as usize),
+                _ => majit_ir::GcRef(0),
+            };
+            let resolver = self.string_length_resolver.clone();
+            let cpu = std::sync::Arc::clone(&self.cpu);
+            return Ok(EnsuredPtrInfo::Constant {
+                gcref,
+                string_length_resolver: resolver,
+                cpu,
+            });
+        }
+        if resolved.is_fwd_ptr_info() {
+            let outcome = resolved.with_ptr_info(|opt| match opt {
+                Some(
+                    PtrInfo::Array(_) | PtrInfo::VirtualArray(_) | PtrInfo::VirtualArrayStruct(_),
+                ) => Ok(true),
+                Some(
+                    PtrInfo::Instance(_)
+                    | PtrInfo::Virtual(_)
+                    | PtrInfo::Struct(_)
+                    | PtrInfo::VirtualStruct(_)
+                    | PtrInfo::Virtualizable(_),
+                ) => Err(crate::optimize::InvalidLoop(
+                    "trying to use a struct in place of an array",
+                )),
+                other => {
+                    debug_assert!(
+                        matches!(other, None | Some(PtrInfo::NonNull { .. })),
+                        "ensure_ptr_info_arg0_array: existing non-array PtrInfo must be NonNullPtrInfo before upgrade, got {:?}",
+                        other
+                    );
+                    Ok(false)
+                }
+            });
+            match outcome {
+                Ok(true) => return Ok(EnsuredPtrInfo::Forwarded(arg0_box)),
+                Err(e) => return Err(e),
+                Ok(false) => {}
+            }
+        }
+        let new_info = if op.opcode.is_getarrayitem()
+            || op.opcode == OpCode::SetarrayitemGc
+            || op.opcode == OpCode::ArraylenGc
+        {
+            let descr = op
+                .getdescr()
+                .expect("ensure_ptr_info_arg0_array: array op without descr");
+            PtrInfo::array(descr, None)
+        } else {
+            panic!(
+                "ensure_ptr_info_arg0_array: opcode {:?} unsupported",
+                op.opcode
+            );
+        };
+        use crate::optimizeopt::info::OpInfo;
+        let arg0_box = if arg0_box.bound_op().is_some() || arg0_box.bound_inputarg().is_some() {
+            arg0_box
+        } else {
+            self.materialize_write_host(arg0_box)
+        };
+        arg0_box.set_forwarded_info(OpInfo::ptr(new_info));
+        Ok(EnsuredPtrInfo::Forwarded(arg0_box))
+    }
+
     /// optimizer.py: make_nonnull_str(op, mode) line-by-line port.
     ///
     /// ```python
