@@ -361,19 +361,13 @@ impl OptIntBoundsState {
         // check, no IntBound synthesis, so read const_value() not the
         // synthesizing get_constant_int_box.
         let (inv_const, other) = if let Some(Value::Int(c)) = arg0.const_value() {
-            if c == i64::MIN {
-                return;
-            }
             (c, arg1)
         } else if let Some(Value::Int(c)) = arg1.const_value() {
-            if c == i64::MIN {
-                return;
-            }
             (c, arg0)
         } else {
             return;
         };
-        let neg = self.get_or_make_const(-inv_const, &ctx.arena);
+        let neg = self.get_or_make_const(inv_const.wrapping_neg(), &ctx.arena);
         // intbounds.py:143-146:
         //   self.optimizer.pure_from_args2(rop.INT_SUB, arg1, inv_arg0, op)
         //   self.optimizer.pure_from_args2(rop.INT_SUB, arg1, op, inv_arg0)
@@ -385,10 +379,12 @@ impl OptIntBoundsState {
         ctx.register_pure_from_args2(OpCode::IntAdd, &other, &neg, result);
     }
 
-    /// intbounds.py: INT_SUB postprocess with constant inversion synthesis.
+    /// intbounds.py postprocess_INT_SUB
     fn postprocess_int_sub(&mut self, op: &Op, result: &Operand, ctx: &mut OptContext) {
         let arg0 = self.resolve_box(op.arg_ref(0), ctx);
         let arg1 = self.resolve_box(op.arg_ref(1), ctx);
+        // real.rules sub_const_canonicalize already rewrote x - C to x + (-C).
+        debug_assert!(!matches!(arg1.const_value(), Some(Value::Int(_))));
         let b0 = self.getintbound_b(&arg0, ctx);
         let b1 = self.getintbound_b(&arg1, ctx);
         let b = b0.sub_bound(&b1);
@@ -396,17 +392,6 @@ impl OptIntBoundsState {
         // Synthesis: INT_SUB(a,b)=res → INT_ADD(res,b)=a, INT_SUB(a,res)=b
         ctx.register_pure_from_args2(OpCode::IntAdd, &arg0, result, &arg1);
         ctx.register_pure_from_args2(OpCode::IntSub, &arg1, &arg0, result);
-        // intbounds.py: constant inversion for INT_SUB — `isinstance(arg1,
-        // ConstInt)` raw Const check (no IntBound synthesis).
-        if let Some(Value::Int(c1)) = arg1.const_value()
-            && c1 != i64::MIN
-        {
-            let neg = self.get_or_make_const(-c1, &ctx.arena);
-            ctx.register_pure_from_args2(OpCode::IntAdd, result, &arg0, &neg);
-            ctx.register_pure_from_args2(OpCode::IntAdd, result, &neg, &arg0);
-            ctx.register_pure_from_args2(OpCode::IntSub, &arg0, result, &neg);
-            ctx.register_pure_from_args2(OpCode::IntSub, &neg, result, &arg0);
-        }
     }
 
     fn postprocess_int_mul(&mut self, op: &Op, res_box: &Operand, ctx: &mut OptContext) {
@@ -745,18 +730,16 @@ impl OptIntBoundsState {
             let result = Operand::from_bound_op(lastop);
             match lastop.opcode {
                 OpCode::IntAddOvf => {
-                    ctx.register_pure_from_args2(
-                        OpCode::IntSub,
-                        lastop.arg_ref(0),
-                        &result,
-                        lastop.arg_ref(1),
-                    );
-                    ctx.register_pure_from_args2(
-                        OpCode::IntSub,
-                        lastop.arg_ref(1),
-                        &result,
-                        lastop.arg_ref(0),
-                    );
+                    // OptIntBounds.optimize_GUARD_NO_OVERFLOW: cache the
+                    // form that sub_const_canonicalize will actually look up.
+                    let (a, b) = (lastop.arg_ref(0), lastop.arg_ref(1));
+                    for (arg, other) in [(b, a), (a, b)] {
+                        if let Some(Value::Int(c)) = arg.const_value() {
+                            self.pure_add_negated_const(&result, c, other, ctx);
+                        } else {
+                            ctx.register_pure_from_args2(OpCode::IntSub, other, &result, arg);
+                        }
+                    }
                 }
                 OpCode::IntSubOvf => {
                     ctx.register_pure_from_args2(
@@ -777,6 +760,19 @@ impl OptIntBoundsState {
         }
         // intbounds.py:229: return self.emit(op)
         OptimizationResult::PassOn
+    }
+
+    /// intbounds.py _pure_add_negated_const. Rust's wrapping_neg implements
+    /// safe_signed_negation even for the minimum signed word.
+    fn pure_add_negated_const(
+        &self,
+        result: &Operand,
+        c: i64,
+        other: &Operand,
+        ctx: &mut OptContext,
+    ) {
+        let neg = self.get_or_make_const(c.wrapping_neg(), &ctx.arena);
+        ctx.register_pure_from_args2(OpCode::IntAdd, other, result, &neg);
     }
 
     /// intbounds.py optimize_GUARD_OVERFLOW
@@ -2305,6 +2301,45 @@ mod tests {
             !result.iter().any(|op| op.opcode == OpCode::GuardNoOverflow),
             "GUARD_NO_OVERFLOW should be removed"
         );
+    }
+
+    /// intbounds.py OptIntBounds.optimize_GUARD_NO_OVERFLOW and
+    /// real.rules sub_const_canonicalize must agree on the inverse's key.
+    #[test]
+    fn checked_add_reuses_input_after_constant_subtraction() {
+        for c in [10, -7, i64::MIN] {
+            for reverse in [false, true] {
+                let mut b = crate::history::test_support::TraceBuilder::new();
+                let x = b.input(Type::Int, 0);
+                let k = b.const_int(c);
+                let mut args = [x.clone(), k.clone()];
+                if reverse {
+                    args.swap(0, 1);
+                }
+                let sum = b.op(OpCode::IntAddOvf, &args);
+                b.op(OpCode::GuardNoOverflow, &[]);
+                let diff = b.op(OpCode::IntSub, &[sum, k]);
+                b.op(OpCode::Jump, &[diff]);
+                let (ops, inputs, _arena) = b.build();
+                let mut opt = Optimizer::default_pipeline();
+                opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
+                let scratch: Vec<_> = ops.iter().map(|op| (**op).clone()).collect();
+                let (seeded, snapshots) = super::super::seed_empty_guard_snapshots(&scratch);
+                opt.snapshot_boxes = snapshots;
+                let result = opt.optimize_with_constants_and_inputs(
+                    &seeded,
+                    &mut majit_ir::ConstMap::default(),
+                    inputs.len(),
+                );
+                let codes: Vec<_> = result.iter().map(|op| op.opcode).collect();
+                assert_eq!(
+                    codes,
+                    [OpCode::IntAddOvf, OpCode::GuardNoOverflow, OpCode::Jump],
+                    "c={c}, reverse={reverse}"
+                );
+                assert!(result[2].arg_ref(0).same_box(&x));
+            }
+        }
     }
 
     #[test]
