@@ -3704,6 +3704,18 @@ impl TraceCtx {
         self.recorder.opcode_of(opref)
     }
 
+    /// `virtualize.py optimize_CALL_N` reads the oopspec from the call
+    /// descriptor, independent of the callee address.
+    pub fn call_oopspec_of(&self, value: OpRef) -> Option<majit_ir::OopSpecIndex> {
+        if !matches!(value, OpRef::IntOp(_) | OpRef::RefOp(_) | OpRef::FloatOp(_))
+            || !self.opcode_of(value)?.is_call()
+        {
+            return None;
+        }
+        let descr = self.recorder.value_descr(value)?;
+        Some(descr.as_call_descr()?.get_extra_info().oopspecindex)
+    }
+
     /// Funcbox of the recorded call that produced `opref`, or `None` when
     /// `opref` is not the result of a recorded call.
     pub fn call_funcbox_of(&self, opref: OpRef) -> Option<OpRef> {

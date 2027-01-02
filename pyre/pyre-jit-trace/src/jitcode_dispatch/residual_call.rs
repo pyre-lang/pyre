@@ -6477,12 +6477,13 @@ fn is_raw_allocation<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>, buffer: OpRef
         })
 }
 
-/// pyjitpl.py execute_and_record writes once. As in OptVirtualize.optimize_RAW_STORE,
-/// the allocation box identifies a private buffer. Replaying its allocator
-/// produces fresh storage, just as for raw_free. Never journal a native address
-/// for undo: an intervening resize or free can invalidate it.
+/// `pyjitpl.py execute_raw_store` has executed the write. As in
+/// `virtualize.py optimize_CALL_N`, read OS_RAW_MALLOC_VARSIZE_CHAR
+/// from the descriptor. The walker still has to protect writes to
+/// storage that predates the subwalk until its caller takes over.
 pub(super) fn account_raw_store<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>, base: OpRef) {
-    let allocated = is_raw_allocation(ctx, base);
+    let allocated =
+        ctx.trace_ctx.call_oopspec_of(base) == Some(majit_ir::OopSpecIndex::RawMallocVarsizeChar);
     if !allocated
         || !ctx
             .fbw_mode
