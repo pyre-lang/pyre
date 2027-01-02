@@ -30494,6 +30494,7 @@ mod tests {
         unsafe {
             assert_eq!(w_list_strategy(list), ListStrategy::Object);
             assert_eq!(w_list_len(list), 5);
+            assert_eq!(w_int_get_value(w_list_getitem(list, 0).unwrap()), 0);
             assert_eq!(w_list_getitem(list, 1).unwrap(), w_none());
             assert_eq!(w_list_getitem(list, 2).unwrap(), w_none());
             assert_eq!(w_int_get_value(w_list_getitem(list, 3).unwrap()), 2);
