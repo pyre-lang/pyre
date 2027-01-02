@@ -29749,6 +29749,23 @@ mod tests {
     }
 
     #[test]
+    fn setslice_switches_strategy_only_for_a_nonempty_incompatible_source() {
+        let list = int_list(&[1, 2, 3]);
+        setslice(list, 1, 2, w_list_new(Vec::new()));
+        assert_eq!(unsafe { w_list_strategy(list) }, ListStrategy::Integer);
+        assert_eq!(list_as_floats(list), [1.0, 3.0]);
+
+        setslice(list, 1, 1, w_list_new(vec![w_none()]));
+        unsafe {
+            assert_eq!(w_list_strategy(list), ListStrategy::Object);
+            assert_eq!(w_list_len(list), 3);
+            assert_eq!(w_int_get_value(w_list_getitem(list, 0).unwrap()), 1);
+            assert_eq!(w_list_getitem(list, 1).unwrap(), w_none());
+            assert_eq!(w_int_get_value(w_list_getitem(list, 2).unwrap()), 3);
+        }
+    }
+
+    #[test]
     fn int_or_float_setslice_accepts_integer_and_float_strategies() {
         let list = w_list_new(vec![w_int_new(1), w_float_new(4.0)]);
         setslice(list, 1, 1, int_list(&[2, 3]));
