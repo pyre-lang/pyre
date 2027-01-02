@@ -16,6 +16,10 @@ fn find_end(start: i64, size: i64, total: i64) -> i64 {
 }
 
 /// `interp_stringio.py` `UnicodeIO`. `data` is a list of `r_int32` code points.
+/// The storage box and its only field share an address. A borrow of the
+/// vector is a pointer cast (jtransform.py rewrite_op_cast_pointer), so
+/// resize never needs an interior pointer into a GC object.
+#[repr(transparent)]
 pub struct UnicodeIO {
     data: Vec<i32>,
 }
