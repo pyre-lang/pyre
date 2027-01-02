@@ -1,3 +1,7 @@
+# pyre-check: trace-shape=entry-bridge:wrapped:present=CallAssemblerR
+# Virtualizing bound Methods reduced guard failures by 48 on all three
+# backends. Pin the assembler call in wrapped directly as well as the
+# 17 loops and 47 bridges, so losing the recursive call cannot pass silently.
 # pyre-check: max-pypy-ratio=17
 # Cranelift CI reads 8.2x (dynasm 5.9-7.6x, a local macOS dynasm 5.7-6.2x)
 # with traces unchanged from the 10.7-11.7x readings after #2600. The ceiling
@@ -7,10 +11,8 @@
 # = jit.promote(self.map); class identity is terminator.w_cls). Map nodes are
 # interned + immortal, so that GUARD_VALUE is a stable word; wasm agrees.
 # pyre-check: jitstats-band=fbw_blackhole_adopted_single_frame=1,fbw_blackhole_adopted_multi_frame=1
-# The `Pickler.save` walk that inlines `save_dict` stops at the 6000-op trace
-# limit, and the blackhole adopts that abort from whichever frame is current at
-# op 6001: darwin and ubuntu-24.04 read 0/1 (single/multi), windows-latest 1/0.
-# loops and bridges stay exact.
+# The blackhole adopts a trace abort from the frame active at the cut.
+# The single/multi-frame split has varied by host. Keep loops and bridges exact.
 # A guard-failure bridge resumes `pickle._Unpickler.load` in the middle of its
 # `while True` loop, inlines the dispatched opcode handler and reaches the loop
 # header again.  It finishes that frame there and runs the rest of the loop with
@@ -31,6 +33,16 @@
 # fixture from reaching the path.  With those guards capturing the finished
 # callee, the first `EOFError` came at iteration 34; 50 iterations leave room.
 import pickle, io, sys
+
+# With the str/bytes gateway traced, the default cut loses the save_reduce
+# and readline entries. Samples from 6200 through 6700 on dynasm retain
+# both and all 47 bridges. The same 6400 cut works on cranelift and wasm.
+try:
+    import pypyjit
+    pypyjit.set_param("trace_limit=6400")
+except ImportError:
+    pass
+
 out = io.StringIO()
 
 vals = [b'', b'xyz', b'abc' * 100, 'str', 1, (1, 2), [1, 'a'], {'k': b'v'}, None, 2**70, 1.5]

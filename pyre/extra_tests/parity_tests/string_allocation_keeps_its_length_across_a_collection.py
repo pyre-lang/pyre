@@ -19,6 +19,7 @@ try:
 except ImportError:
     pypyjit = None
 
+import _codecs
 import sys
 
 mod = type(sys)("mod")
@@ -38,6 +39,19 @@ if pypyjit is not None:
 
 assert len(store_names(3000)) == 3000
 
+
+# The helper builds its result piece by piece, so the string a traced call
+# gets back is a fresh one, not the empty string the building started from.
+# PyPy 3.11 has no `_codecs._normalize_encoding`.
+def normalize_names(count):
+    keep = []
+    for i in range(count):
+        keep.append(_codecs._normalize_encoding("Latin-1!x"))
+    return keep
+
+
+names = normalize_names(3000) if hasattr(_codecs, "_normalize_encoding") else []
+
 # The imports of the interpreter shutdown must not be what this file tests.
 if pypyjit is not None:
     pypyjit.set_param("off")
@@ -45,5 +59,6 @@ if pypyjit is not None:
 # Enough objects for a major collection to visit a damaged header.
 hold = [[object() for _ in range(16)] for _ in range(4000)]
 assert mod.a_long_attribute_name == 2999
+assert all(name == "Latin_1_x" for name in names)
 assert all(type(o) is object for row in hold for o in row)
 print("OK")

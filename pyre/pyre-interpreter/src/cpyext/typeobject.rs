@@ -2127,7 +2127,7 @@ fn install_slot(
     access: SlotAccess,
     function: *const c_void,
 ) {
-    let found = unsafe { crate::baseobjspace::lookup_where(w_type, method) };
+    let found = unsafe { crate::baseobjspace::lookup_where(w_type, Wtf8::new(method)) };
     let owned = match heaptype {
         true => found.is_some_and(|(owner, _)| owner == w_type),
         false => found.is_some(),
@@ -2254,7 +2254,7 @@ fn fill_interpreter_slots(mirror: *mut CPyTypeObject, w_type: PyObjectRef) {
     // which is the only one of the two a heap type can satisfy, so a heap
     // type that defines no `__buffer__` keeps whatever its base handed down.
     let exports_buffer = match heaptype {
-        true => unsafe { crate::baseobjspace::lookup_where(w_type, "__buffer__") }
+        true => unsafe { crate::baseobjspace::lookup_where(w_type, Wtf8::new("__buffer__")) }
             .is_some_and(|(owner, _)| owner == w_type),
         false => super::buffer::declares_buffer(w_type),
     };

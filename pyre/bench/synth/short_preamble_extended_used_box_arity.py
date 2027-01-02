@@ -2,6 +2,7 @@
 # A core cranelift build has no `pyre-module`, so it has no `math`.
 # Skip that build by the missing module. A build that links `math` still runs.
 # pyre-check: jitstats-band=guard_failures=12
+# pyre-check: trace-shape=run:present=FloatAbs,present=0.425,present=FloatAdd
 # CI run 53062147630 measured 715 guard failures on both macOS backends,
 # 735 on Linux Dynasm, 734 on Wasm and 753 on Windows Dynasm. Preserve
 # the existing 12-count band within each build instead of widening it.

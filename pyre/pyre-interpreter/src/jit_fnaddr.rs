@@ -203,6 +203,13 @@ extern "C" fn majit_stringbuilder_build_jit_abi(builder: i64) -> i64 {
     )
 }
 
+/// Residual ABI for the `__majit_stringbuilder_getlength` marker when rtyper
+/// did not lower it to `ll_getlength`. One receiver, the builder word.
+extern "C" fn majit_stringbuilder_getlength_jit_abi(builder: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::majit_stringbuilder_getlength_jit_abi");
+    pyre_object::rbuilder::rbuilder_runtime::ll_getlength(builder)
+}
+
 /// Residual ABI for the `__majit_stringbuilder_append` marker when rtyper did
 /// not lower it to `getattr` + `append`. Receiver and piece are builder/str
 /// words (`flowspace_adapter` `__majit_stringbuilder_append`).
@@ -235,7 +242,7 @@ extern "C" fn handle_alloc_error_word_jit_abi(layout: i64) {
 /// word), not a fat `&Wtf8`. Unique look-inside of `space.getattr`
 /// (`pyopcode.py LOAD_ATTR` `space.getattr`) executes this live; the fat
 /// pointer would read a second word the residual slot never wrote and
-/// send identifier names down `getattr_surrogate`.
+/// send identifier names down a second residual that rebuilds a fat `&Wtf8`.
 unsafe fn wtf8_key_is_utf8_str(
     name: *const pyre_object::unicodeobject::UnicodeValueStorage,
 ) -> bool {
@@ -895,7 +902,9 @@ pub(crate) extern "C" fn wtf8_surrogate_key_str_object_word(key: i64) -> i64 {
 #[inline(never)]
 pub(crate) extern "C" fn getdictvalue_via_dict_word(obj: i64, name: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::getdictvalue_via_dict_word");
-    let name = unsafe { str_from_rstr_word(name) };
+    let name = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(name))
+    };
     match crate::baseobjspace::getdictvalue_via_dict(obj as usize as pyre_object::PyObjectRef, name)
     {
         Ok(Some(v)) => v as usize as i64,
@@ -924,7 +933,9 @@ pub(crate) extern "C" fn finditem_str_named_word(
     nameindex: i64,
 ) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::finditem_str_named_word");
-    let key = unsafe { str_from_rstr_word(key) };
+    let key = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(key))
+    };
     match crate::baseobjspace::finditem_str_named(
         obj as usize as pyre_object::PyObjectRef,
         key,
@@ -4021,7 +4032,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::setattr_str",
         crate::opcode_ops::jit_baseobjspace_setattr_str,
     );
-    cpa3!(
+    cpa4!(
         &mut entries,
         "pyre_interpreter::baseobjspace::object_setattr",
         "pyre_interpreter::object_setattr",
@@ -8323,6 +8334,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::jit_ll_build",
         pyre_object::rbuilder::rbuilder_runtime::jit_ll_build,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_object::rbuilder::jit_ll_getlength",
+        "pyre_object::jit_ll_getlength",
+        pyre_object::rbuilder::rbuilder_runtime::jit_ll_getlength,
+    );
     cpa2!(
         &mut entries,
         "pyre_object::rbuilder::ll_append_res0",
@@ -8330,12 +8347,17 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::rbuilder::rbuilder_runtime::jit_ll_append_res0,
     );
     // Front markers the rtyper lowers to `newstringbuilder` / `ll_new` /
-    // `ll_append` / `ll_build`. A residual that still names a marker needs
-    // this address.
+    // `ll_append` / `ll_getlength` / `ll_build`. A residual that still names
+    // a marker needs this address.
     cp2!(
         &mut entries,
         "__majit_stringbuilder_append",
         majit_stringbuilder_append_jit_abi,
+    );
+    cp1!(
+        &mut entries,
+        "__majit_stringbuilder_getlength",
+        majit_stringbuilder_getlength_jit_abi,
     );
     cp1!(
         &mut entries,
@@ -14796,8 +14818,8 @@ mod tests {
             (
                 "pyresult-getattr-miss-error",
                 "pyre_interpreter::baseobjspace::getattr_miss_error",
-                2,
-                "getattr_miss_error must be registered at arity 2",
+                3,
+                "getattr_miss_error must be registered at arity 3",
             ),
             (
                 "pyresult-getattr-special",
@@ -14861,13 +14883,16 @@ mod tests {
         );
     }
 
-    /// The driver tracer enters `getattr_impl`, `funccall_valuestack` and the
-    /// code name getters only while each cold call in them has an address.
+    /// The driver tracer enters `getattr_impl`, `object_setattr`,
+    /// `object_delattr`, `funccall_valuestack` and the code name getters only
+    /// while each cold call in them has an address.
     #[test]
     fn cold_callees_of_entered_bodies_are_published() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
         for path in [
             "pyre_interpreter::baseobjspace::getattr_miss_error",
+            "pyre_interpreter::baseobjspace::object_getattribute_miss_error",
+            "pyre_interpreter::baseobjspace::raiseattrerror",
             "pyre_interpreter::module::sys::vm::exc_info_direct",
             "pyre_interpreter::pycode::newtext_code_name",
             "pyre_interpreter::pycode::newtext_code_qualname",
@@ -16300,6 +16325,8 @@ mod tests {
         assert_eq!(bindings["__majit_stringbuilder_new"], sb_new);
         let sb_build = majit_stringbuilder_build_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["__majit_stringbuilder_build"], sb_build);
+        let sb_getlength = majit_stringbuilder_getlength_jit_abi as *const () as usize as i64;
+        assert_eq!(bindings["__majit_stringbuilder_getlength"], sb_getlength);
         let sb_append = majit_stringbuilder_append_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["__majit_stringbuilder_append"], sb_append);
         let first_non_ascii =

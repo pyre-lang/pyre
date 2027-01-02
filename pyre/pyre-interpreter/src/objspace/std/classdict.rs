@@ -497,7 +497,7 @@ pub(crate) unsafe fn type_setdictvalue_wtf8(
                 // free; it would also leave the store cache answering for the
                 // old hook, which is the wrong answer this exists to remove.
                 if matches!(name.as_str(), Ok("__getattribute__" | "__setattr__")) {
-                    crate::baseobjspace::mutated_wtf8(w_type, name);
+                    crate::baseobjspace::mutated(w_type, name);
                 }
                 return Ok(());
             }
@@ -509,7 +509,7 @@ pub(crate) unsafe fn type_setdictvalue_wtf8(
     let _ = pyre_object::gc_roots::pin_root(w_type);
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_value);
-    crate::baseobjspace::mutated_wtf8(pyre_object::gc_roots::shadow_stack_get(type_slot), name);
+    crate::baseobjspace::mutated(pyre_object::gc_roots::shadow_stack_get(type_slot), name);
     crate::type_dict_store_wtf8(
         pyre_object::gc_roots::shadow_stack_get(type_slot),
         name,
@@ -532,7 +532,7 @@ unsafe fn type_deldictvalue_wtf8(w_type: PyObjectRef, name: &Wtf8) -> Result<boo
     let removed =
         crate::type_dict_delete_wtf8(pyre_object::gc_roots::shadow_stack_get(type_slot), name);
     if removed {
-        crate::baseobjspace::mutated_wtf8(pyre_object::gc_roots::shadow_stack_get(type_slot), name);
+        crate::baseobjspace::mutated(pyre_object::gc_roots::shadow_stack_get(type_slot), name);
     }
     Ok(removed)
 }

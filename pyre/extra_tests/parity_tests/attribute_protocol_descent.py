@@ -354,4 +354,26 @@ def meta():
 
 
 meta()
+
+
+# A metaclass data descriptor wins even over an explicit class entry.
+# The default type getset still owns a separate lazy cache for each class.
+class Annotated(metaclass=M):
+    __annotations__ = {"x": int}
+
+
+class Plain:
+    __annotations__ = {"x": int}
+
+
+class Child(Plain):
+    pass
+
+
+assert Annotated.__annotations__ == "meta"
+assert getattr(Annotated, "__annotations__") == "meta"
+assert type.__getattribute__(Annotated, "__annotations__") == "meta"
+assert Plain.__annotations__ == {"x": int}
+assert Child.__annotations__ == {}
+assert Child.__annotations__ is Child.__annotations__
 print("OK")

@@ -2277,7 +2277,7 @@ fn non_result_adt_ne_is_unchanged() {
     );
 }
 
-/// Anchor the `&str != &str` fold to the comparison in PyPy's
+/// Anchor the `&Wtf8 != &str` fold to the comparison in PyPy's
 /// `W_Super.getattribute`. Charon resolves that Rust expression to the
 /// generic `core::cmp::impls::<Impl>::ne`, but the translated graph must
 /// contain RPython's string inequality operation rather than a residual
@@ -2290,9 +2290,9 @@ fn str_ne_fold_real_super_getattribute() {
     let llbc = crate::test_support::load_ullbc(path);
     let graph = crate::test_support::lower_function(
         llbc,
-        "pyre_interpreter::baseobjspace::super_getattribute_str",
+        "pyre_interpreter::baseobjspace::super_getattribute_name",
     )
-    .expect("lower super_getattribute_str");
+    .expect("lower super_getattribute_name");
     let ops = || {
         graph
             .blocks

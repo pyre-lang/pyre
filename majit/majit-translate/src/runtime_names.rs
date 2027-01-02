@@ -149,6 +149,7 @@ pub(crate) mod shims {
     /// constant when the source constructor gives no size.
     pub(crate) const STRINGBUILDER_INIT_SIZE: i64 = 100;
     pub(crate) const STRINGBUILDER_APPEND: &str = "__majit_stringbuilder_append";
+    pub(crate) const STRINGBUILDER_GETLENGTH: &str = "__majit_stringbuilder_getlength";
     pub(crate) const STRINGBUILDER_BUILD: &str = "__majit_stringbuilder_build";
     /// `__majit_cast_signed_to_unsigned(SRC, DST, x)`, an attribute of
     /// `rpython.rlib.rarithmetic`: `x` holds a value of the signed type `SRC`,

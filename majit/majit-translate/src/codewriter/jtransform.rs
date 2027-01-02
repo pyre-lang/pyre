@@ -15206,15 +15206,21 @@ impl<'a> Transformer<'a> {
         // `rgc.ll_shrink_array` retargets to `jit_ll_shrink_array`. The
         // runtime `ll_build` FunDecl is `(i64, usize)`; the marker is one
         // GC builder Ref. Keep the marker name unbound.
+        // `__majit_stringbuilder_getlength(builder)` (`rtype_method_getlength`)
+        // has the same one-Ref shape and retargets to `jit_ll_getlength`.
         if let CallTarget::FunctionPath { segments, .. } = target
-            && segments.len() == 1
-            && segments[0] == crate::runtime_names::shims::STRINGBUILDER_BUILD
+            && let [marker] = segments.as_slice()
+            && let Some(helper) = match marker.as_str() {
+                crate::runtime_names::shims::STRINGBUILDER_BUILD => Some("jit_ll_build"),
+                crate::runtime_names::shims::STRINGBUILDER_GETLENGTH => Some("jit_ll_getlength"),
+                _ => None,
+            }
             && args.len() == 1
         {
             let helper_call = SpaceOperation {
                 result: op.result.clone(),
                 kind: OpKind::Call {
-                    target: CallTarget::function_path(["jit_ll_build"]),
+                    target: CallTarget::function_path([helper]),
                     args: crate::model::call_args(args.iter().cloned()),
                     result_ty: result_ty.clone(),
                 },
@@ -50400,58 +50406,69 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn stringbuilder_build_marker_retargets_to_ll_build() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("sb_build");
-        let builder = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let target = CallTarget::function_path([crate::runtime_names::shims::STRINGBUILDER_BUILD]);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::Call {
-                target: target.clone(),
-                args: crate::model::call_args(vec![builder.clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-        };
-        match transformer.rewrite_op_direct_call(
-            &op,
-            &target,
-            std::slice::from_ref(&builder),
-            &ValueType::Ref(None),
-            "sb_build",
-            &mut graph,
-        ) {
-            RewriteResult::Replace(ops) => {
-                assert!(
-                    ops.iter().any(|op| matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            target: CallTarget::FunctionPath { segments, .. },
-                            ..
-                        } if segments.as_slice() == ["jit_ll_build"]
-                    )),
-                    "build marker must become jit_ll_build; ops={ops:?}"
-                );
-                assert!(
-                    !ops.iter().any(|op| matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            target: CallTarget::FunctionPath { segments, .. },
-                            ..
-                        } if segments.first().map(String::as_str)
-                            == Some(crate::runtime_names::shims::STRINGBUILDER_BUILD)
-                    )),
-                    "the unbound build marker must not survive; ops={ops:?}"
-                );
-            }
-            RewriteResult::Keep => panic!("expected Replace onto jit_ll_build, got Keep"),
-            RewriteResult::Identity(_) => {
-                panic!("expected Replace onto jit_ll_build, got Identity")
-            }
-            RewriteResult::Constant(_) => {
-                panic!("expected Replace onto jit_ll_build, got Constant")
+    fn stringbuilder_one_arg_markers_retarget_to_their_residual_stub() {
+        for (marker, helper) in [
+            (
+                crate::runtime_names::shims::STRINGBUILDER_BUILD,
+                "jit_ll_build",
+            ),
+            (
+                crate::runtime_names::shims::STRINGBUILDER_GETLENGTH,
+                "jit_ll_getlength",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config);
+            let mut graph = FunctionGraph::new("sb_build");
+            let builder = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let result = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let target = CallTarget::function_path([marker]);
+            let op = SpaceOperation {
+                result: Some(result),
+                kind: OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(vec![builder.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+            };
+            match transformer.rewrite_op_direct_call(
+                &op,
+                &target,
+                std::slice::from_ref(&builder),
+                &ValueType::Ref(None),
+                "sb_build",
+                &mut graph,
+            ) {
+                RewriteResult::Replace(ops) => {
+                    assert!(
+                        ops.iter().any(|op| matches!(
+                            &op.kind,
+                            OpKind::Call {
+                                target: CallTarget::FunctionPath { segments, .. },
+                                ..
+                            } if segments.as_slice() == [helper]
+                        )),
+                        "{marker} must become {helper}; ops={ops:?}"
+                    );
+                    assert!(
+                        !ops.iter().any(|op| matches!(
+                            &op.kind,
+                            OpKind::Call {
+                                target: CallTarget::FunctionPath { segments, .. },
+                                ..
+                            } if segments.first().map(String::as_str)
+                                == Some(marker)
+                        )),
+                        "the unbound marker must not survive; ops={ops:?}"
+                    );
+                }
+                RewriteResult::Keep => panic!("expected Replace onto {helper}, got Keep"),
+                RewriteResult::Identity(_) => {
+                    panic!("expected Replace onto {helper}, got Identity")
+                }
+                RewriteResult::Constant(_) => {
+                    panic!("expected Replace onto {helper}, got Constant")
+                }
             }
         }
     }

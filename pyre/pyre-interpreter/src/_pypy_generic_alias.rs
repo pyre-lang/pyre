@@ -333,13 +333,13 @@ fn ga_call_origin(
 /// `GenericAlias.__getattribute__` (`_pypy_generic_alias.py`).
 fn ga_getattribute(args: &[PyObjectRef]) -> crate::PyResult {
     let mut self_ = self_alias(args)?;
-    let name_obj = args.get(1).copied().unwrap_or_else(w_none);
-    let name = pyre_object::with_roots!(self_ => crate::baseobjspace::text_w(name_obj))?;
+    let mut name_obj = args.get(1).copied().unwrap_or_else(w_none);
+    let name = pyre_object::with_roots!(self_, name_obj => crate::baseobjspace::text_w(name_obj))?;
     if !is_attr_exception(name) && !is_attr_blocked(name) {
         let origin = unsafe { w_generic_alias_get_origin(self_) };
-        crate::baseobjspace::getattr_str(origin, name)
+        crate::baseobjspace::getattr(origin, name_obj)
     } else {
-        crate::baseobjspace::object_getattribute(self_, name)
+        crate::baseobjspace::object_getattribute(self_, name_obj, rustpython_wtf8::Wtf8::new(name))
     }
 }
 

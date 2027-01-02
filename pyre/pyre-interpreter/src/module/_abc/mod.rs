@@ -302,7 +302,7 @@ fn abc_init(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyErr
             unsafe {
                 pyre_interpreter::baseobjspace::mutated(
                     flag_roots.get(flag_cls_slot),
-                    "__abc_tpflags__",
+                    Wtf8::new("__abc_tpflags__"),
                 )
             };
             let w_flags = flag_roots.get(flags_slot);

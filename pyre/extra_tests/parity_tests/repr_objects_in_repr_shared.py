@@ -176,4 +176,9 @@ class Clearer:
 assert repr([Clearer()]) == "[C]"
 assert len(__pypy__.objects_in_repr()) == 0
 
+# `object.__repr__` names the type of a receiver whose own type overrides it.
+for value in (3, 1.5, "s", (1,), [1], None):
+    prefix = f"<{type(value).__name__} object at 0x"
+    assert object.__repr__(value).startswith(prefix), object.__repr__(value)
+
 print("OK")

@@ -1569,9 +1569,11 @@ impl<'a> Lowering<'a> {
         // whether the SSA value already has StringRepr, without a callee-name
         // or source-container special case.
         for (index, formal) in call_formals.iter().enumerate() {
-            let formal_is_str =
-                tyref_strips_to_str(formal, self.llbc) || tyref_is_string_value(formal, self.llbc);
-            if formal_is_str
+            // Only a str formal accepts String's implicit deref. Other
+            // StringRepr formals (such as &Wtf8) already receive an rstr
+            // word, even when FrameState.copy has renamed the producer.
+            // HighLevelOp.convertvar keeps that word when the reprs agree.
+            if tyref_strips_to_str(formal, self.llbc)
                 && let Some(actual) = args.get(index)
                 && self.var_is_str_repr(actual)
                 && !self.var_producer_has_str_value_type(actual)
@@ -3614,11 +3616,14 @@ impl<'a> Lowering<'a> {
                 // accumulator to `__str_const ""` makes the terminal
                 // `build` getattr a SomeString (`name_utf8_mirror`,
                 // `PyError::stop_iteration`).
+                // A buffer some residual call writes in place is not that
+                // constant either ([`str_buffer_is_mutated_in_place`]).
                 if args.is_empty()
                     && self.is_string_family_default(&reg, &call.dest.ty)
                     && !(self.builder_mode
                         && str_builder_ctor_leaf(self.llbc, &reg).is_some()
                         && self.accumulator_is_builder_mode(dest_local))
+                    && !str_buffer_is_mutated_in_place(self.body, self.llbc, dest_local)
                     && let Some(empty) = self.emit_default_of_ty(bb_id, &call.dest.ty)
                 {
                     self.local_var[dest_local] = Some(LocalValue::One(empty));
@@ -5731,6 +5736,58 @@ impl<'a> Lowering<'a> {
                         self.local_var[buf_local] = Some(LocalValue::One(concat));
                     }
                     self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // `buf.len()` / `buf.is_empty()` between the appends: the
+                // length of what the accumulator holds now, so it reads the
+                // current binding, not the value the borrow resolved to.  On
+                // a builder that is `b.getlength()`
+                // (`AbstractStringBuilderRepr.rtype_method_getlength`).
+                if let Some(leaf) = str_builder_length_leaf(self.llbc, &reg)
+                    && let Some(buf_local) = arg_locals
+                        .first()
+                        .copied()
+                        .flatten()
+                        .and_then(|rt| self.accum.length_accumulator.get(rt).copied().flatten())
+                {
+                    let buf = self.local_var[buf_local]
+                        .as_ref()
+                        .and_then(|value| value.one().ok())
+                        .unwrap_or_else(|| args[0].clone());
+                    let length_path =
+                        if self.builder_mode && self.accumulator_is_builder_mode(buf_local) {
+                            crate::runtime_names::shims::STRINGBUILDER_GETLENGTH
+                        } else {
+                            "__len"
+                        };
+                    let mut push_op = |kind: OpKind| {
+                        let res = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(res.clone()),
+                            kind,
+                        });
+                        res
+                    };
+                    let mut res = push_op(OpKind::Call {
+                        target: CallTarget::function_path([length_path]),
+                        args: crate::model::call_args(vec![buf]),
+                        result_ty: ValueType::Int,
+                    });
+                    if leaf == "is_empty" {
+                        let zero = push_op(OpKind::ConstInt(0));
+                        res = push_op(OpKind::BinOp {
+                            op: "eq".to_string(),
+                            lhs: res,
+                            rhs: zero,
+                            result_ty: ValueType::Int,
+                        });
+                    }
+                    self.local_var[dest_local] = Some(LocalValue::One(res));
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
                     self.graph.set_goto(bb_id, target_bb, link_args);

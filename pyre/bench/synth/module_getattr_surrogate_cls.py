@@ -1,3 +1,6 @@
+# Module.descr_getattribute calls modhook inside the main trace. The
+# hook used to compile separately across the opaque module_getattr_hook
+# call. Only main should now compile, with one guard failure at loop exit.
 # module.py Module.descr_getattribute for a lone-surrogate attribute name: a
 # module miss consults the module dict's PEP 562 __getattr__ first, then the
 # class-level __getattr__ on the module's type (descroperation.py:242-245),

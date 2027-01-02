@@ -416,14 +416,12 @@ fn structure_setattr(args: &[PyObjectRef]) -> PyResult {
         ));
     }
     let obj = args[0];
-    let Some(name) = (unsafe { pyre_object::w_str_get_value_opt(args[1]) }) else {
-        // A lone surrogate names no field. `object_setattr_surrogate` stores
+    let w_name = args[1];
+    let Some(name) = (unsafe { pyre_object::w_str_get_value_opt(w_name) }) else {
+        // A lone surrogate names no field. `object_setattr` stores
         // it the way `object.__setattr__` stores any other name.
-        let w_name = args[1];
         let text = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-        return unsafe {
-            pyre_interpreter::baseobjspace::object_setattr_surrogate(obj, w_name, text, args[2])
-        };
+        return pyre_interpreter::baseobjspace::object_setattr(obj, w_name, text, args[2]);
     };
     let cls = unsafe { pyre_object::w_instance_get_type(obj) };
     let slots_empty = pyre_interpreter::type_dict_lookup(cls, "__slots__").is_some_and(|slots| {
@@ -439,7 +437,12 @@ fn structure_setattr(args: &[PyObjectRef]) -> PyResult {
             name,
         )));
     }
-    pyre_interpreter::baseobjspace::object_setattr(obj, name, args[2])
+    pyre_interpreter::baseobjspace::object_setattr(
+        obj,
+        w_name,
+        rustpython_wtf8::Wtf8::new(name),
+        args[2],
+    )
 }
 
 #[pyre_macros::gc_roots]
@@ -2340,7 +2343,7 @@ fn set_type_attr(mut cls: PyObjectRef, key: &str, mut value: PyObjectRef) {
     pyre_object::with_roots!(cls, value => {
         if pyre_interpreter::type_dict_store(cls, key, value) {
             pyre_object::gc_hook::try_gc_write_barrier(cls as pyre_object::gc_hook::GCREF);
-            unsafe { pyre_interpreter::baseobjspace::mutated(cls, key) };
+            unsafe { pyre_interpreter::baseobjspace::mutated(cls, rustpython_wtf8::Wtf8::new(key)) };
         }
     });
 }

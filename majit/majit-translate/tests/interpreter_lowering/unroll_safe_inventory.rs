@@ -119,10 +119,7 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // on every counter, and the corpus gates unchanged against its baselines
     // with `fbw_rolled_back_with_effects` zero — a `JITSTATS_BADNESS_FIELDS`
     // member in `check.py`, gated corpus-wide, so a rise anywhere is a red.
-    (
-        "super_getattribute_wtf8",
-        "typeobject.py lookup_starting_at",
-    ),
+    ("super_mro_getattribute", "typeobject.py lookup_starting_at"),
     // No upstream counterpart by name; the loop is a bounded scan of a
     // fixed-size argument slice.
     ("leading_non_null_count", "flat builtin-keyword ABI scan"),

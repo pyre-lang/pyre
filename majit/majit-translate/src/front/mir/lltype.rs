@@ -24402,8 +24402,9 @@ fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass
 /// return place, followed through copies/moves/temporaries and across
 /// blocks (`annrpython.py` `RPythonAnnotator.recursivecall` /
 /// `addpendingblock` / `reflowpendingblock` / `flowin`). A rust-heap
-/// `String` source (`format!`, `String::new`/`from`, `push_str`, an
-/// opaque `String` call) makes the union `NotStr`. Recursion starts at
+/// `String` source (a buffer a residual call writes in place, an opaque
+/// `String` call) makes the union `NotStr`; a buffer lowered to a
+/// `StringBuilder` is `Str` ([`str_buffer_ctor_is_rstr`]). Recursion starts at
 /// `Uninit` (ImpossibleValue), never at `Str`: a cycle with no
 /// non-recursive STR source stays `Uninit` and is not identity; a
 /// recursive function whose every non-recursive source is STR joins to
@@ -25016,6 +25017,14 @@ fn string_return_class_in_body(
     visited[0] = true;
     let mut return_class = StrReturnClass::Uninit;
     let mut call_actuals = Vec::new();
+    let scan = std::cell::OnceCell::new();
+    let scan = || {
+        scan.get_or_init(|| {
+            let cache = ScanCache::new(n_locals);
+            cache.precompute_fresh(&body, llbc);
+            cache
+        })
+    };
     while let Some(bb) = work.pop() {
         queued[bb] = false;
         if !forward.get(bb).copied().unwrap_or(false) || body.body()[bb].is_cleanup {
@@ -25039,6 +25048,15 @@ fn string_return_class_in_body(
                         state[i] = StrReturnClass::Uninit;
                     }
                 }
+                // An append rebinds the accumulator, so its `&mut` borrow
+                // leaves the class of the string alone.
+                StmtKind::Assign(place, Rvalue::Ref { place: source, .. })
+                    if matches!(source.kind, PlaceKind::Local(c)
+                        if tyref_is_rust_heap_string(&source.ty, llbc)
+                            && is_rebound_accumulator(scan(), &body, llbc, c as usize)) =>
+                {
+                    assign_str_class(place, StrReturnClass::NotStr, &mut state);
+                }
                 StmtKind::Assign(place, rvalue) => {
                     let class = rvalue_str_class(llbc, &place.ty, rvalue, &mut state);
                     assign_str_class(place, class, &mut state);
@@ -25059,7 +25077,17 @@ fn string_return_class_in_body(
                         call_actuals.push((callee, i + 1, class));
                     }
                 }
-                let class = call_str_class(llbc, call, classes, &state);
+                let is_rstr_buffer = matches!((&call.func, &call.dest.kind),
+                (CallFunc::Regular(reg), PlaceKind::Local(c))
+                    if tyref_is_rust_heap_string(&call.dest.ty, llbc)
+                        && str_buffer_ctor_is_rstr(
+                            scan(), &body, llbc, reg, &call.dest.ty, *c as usize,
+                        ));
+                let class = if is_rstr_buffer {
+                    StrReturnClass::Str
+                } else {
+                    call_str_class(llbc, call, classes, &state)
+                };
                 assign_str_class(&call.dest, class, &mut state);
             }
             TermKind::Return => {
@@ -25223,6 +25251,15 @@ fn call_str_class(
     if let Some(class) = question_mark_str_class(llbc, call, state) {
         return class;
     }
+    // `format!` is `rstr.py` `do_stringformat`, whose result is a STR, and
+    // `must_use` returns its argument (`AccumulatorFacts::format_str`).
+    match format_str_call_def(call, llbc) {
+        Some(FormatStrDef::Format) => return StrReturnClass::Str,
+        Some(FormatStrDef::Alias(local)) => {
+            return state.get(local).copied().unwrap_or(StrReturnClass::Uninit);
+        }
+        None => {}
+    }
     if to_string_input_is_rstr_ll_str(llbc, &call.dest.ty) {
         return StrReturnClass::Str;
     }
@@ -25239,8 +25276,9 @@ fn call_str_class(
     classes.get(&id).copied().unwrap_or(StrReturnClass::NotStr)
 }
 
-/// `ToString::to_string` of an already-STR word: the call-site lowering
-/// emits `UnaryOp "str"` (`Repr.rtype_str` / `AbstractStringRepr.ll_str`).
+/// `ToString::to_string` of an already-STR word or of an integer: the
+/// call-site lowering emits `UnaryOp "str"` (`Repr.rtype_str` /
+/// `AbstractStringRepr.ll_str` / `IntegerRepr.ll_str`).
 fn call_is_rstr_to_string(llbc: &Llbc, call: &CallPayload) -> bool {
     let CallFunc::Regular(reg) = &call.func else {
         return false;
@@ -25261,7 +25299,13 @@ fn call_is_rstr_to_string(llbc: &Llbc, call: &CallPayload) -> bool {
             })
         })
         .or_else(|| callee.signature.inputs.first().cloned());
-    input_ty.is_some_and(|ty| to_string_input_is_rstr_ll_str(llbc, &ty))
+    input_ty.is_some_and(|ty| {
+        to_string_input_is_rstr_ll_str(llbc, &ty)
+            || matches!(
+                tyref_scalar_pointee_value_type(&ty, llbc),
+                Some(ValueType::Int | ValueType::Unsigned | ValueType::Bool)
+            )
+    })
 }
 
 /// `<str as ToOwned>::to_owned` of an already-STR word: the call-site

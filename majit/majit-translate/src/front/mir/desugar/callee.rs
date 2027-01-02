@@ -4130,6 +4130,9 @@ pub(in crate::front::mir) struct AccumulatorFacts {
     /// local; the identity arm emits `ll_build` then aliases the dest
     /// (`AbstractStringBuilderRepr.rtype_method_build`).
     pub(in crate::front::mir) identity_accumulator: Vec<Option<usize>>,
+    /// Receiver temp of a length read → the accumulator it borrows, for a
+    /// builder-mode accumulator or one an append rebinds.
+    pub(in crate::front::mir) length_accumulator: Vec<Option<usize>>,
     pub(in crate::front::mir) has_builder: bool,
     /// `alloc::fmt::format` dests, their `must_use` / move aliases, and the
     /// shared-ref temps of those: one `Ptr(STR)` (`rstr.py` `do_stringformat`;
@@ -4152,6 +4155,8 @@ impl AccumulatorFacts {
         }
         let owned_dests = owned_builder_dest_locals(body, llbc);
         let mut append_accumulator = vec![None; n];
+        let mut length_accumulator = vec![None; n];
+        let forward_blocks = forward_reachable_mask(llbc, body);
         for c in owned_dests.iter().copied() {
             let fresh = c < n && cache.fresh.borrow()[c] == Some(true);
             if !fresh {
@@ -4160,6 +4165,7 @@ impl AccumulatorFacts {
             let Some(receivers) = clean_accumulator_ref_temps(&cache, body, llbc, c) else {
                 continue;
             };
+            let rebound = !receivers.is_empty();
             for rt in receivers {
                 if let Some(slot) = append_accumulator.get_mut(rt)
                     && slot.is_none()
@@ -4167,10 +4173,28 @@ impl AccumulatorFacts {
                     *slot = Some(c);
                 }
             }
+            if !rebound && !builder_mode[c] {
+                continue;
+            }
+            for (bb_idx, block) in body.body().iter().enumerate() {
+                if !forward_blocks[bb_idx] {
+                    continue;
+                }
+                for stmt in &block.statements {
+                    if let Ok(StmtKind::Assign(place, Rvalue::Ref { place: source, .. })) =
+                        stmt.stmt_kind_ref()
+                        && matches!(source.kind, PlaceKind::Local(i) if i as usize == c)
+                        && let PlaceKind::Local(rt) = place.kind
+                        && ref_temp_is_sole_length_arg(body, llbc, rt as usize)
+                        && let Some(slot) = length_accumulator.get_mut(rt as usize)
+                    {
+                        *slot = Some(c);
+                    }
+                }
+            }
         }
         let mut append_piece_accumulator = vec![None; n];
         let mut identity_accumulator = vec![None; n];
-        let forward_blocks = forward_reachable_mask(llbc, body);
         for c in owned_dests {
             if c >= n || !builder_mode[c] {
                 continue;
@@ -4213,6 +4237,7 @@ impl AccumulatorFacts {
             append_accumulator,
             append_piece_accumulator,
             identity_accumulator,
+            length_accumulator,
             has_builder,
             format_str,
         }
@@ -4458,7 +4483,8 @@ pub(in crate::front::mir) fn ref_temp_is_sole_append_arg(
 /// `as_str`, [`identity_view_of_borrow`]) — a terminal `ll_build` read
 /// (`AbstractStringBuilderRepr.rtype_method_build`); a `mem::take(&mut c)`
 /// borrow ([`take_receiver_of_borrow`], including the two-phase reborrow
-/// `take` uses) — `old = place; place = empty`; or a bare `move c`
+/// `take` uses) — `old = place; place = empty`; a borrow read only for its
+/// length ([`ref_temp_is_sole_length_arg`]); or a bare `move c`
 /// (ownership transfer of the complete accumulated string).  Any other use — a
 /// `copy`, a projection read/write (`c.field` / `*c`), `&c.field`, `Len`/
 /// `Discriminant`, an opaque `escape(&c)`, or `c` in an assert / switch — is an
@@ -4596,11 +4622,110 @@ pub(in crate::front::mir) fn clean_accumulator_ref_temps_scan(
         } else if append_piece_of_borrow(cache, body, llbc, rt).is_none()
             && identity_view_of_borrow(cache, body, llbc, rt).is_none()
             && take_receiver_of_borrow(body, llbc, rt).is_none()
+            && !ref_temp_is_sole_length_arg(body, llbc, rt)
         {
             return None;
         }
     }
     Some(receivers)
+}
+
+/// Whether a call left residual may change the buffer of owned string local
+/// `c` in place: a non-Shared borrow of `c`, or of a local the whole value
+/// moves into, that neither the append model
+/// ([`append_accumulator_of_arg_temp`]) nor `mem::take` rebinds.  Such a
+/// buffer has no `rstr.py` counterpart, `STR` being immutable, so its
+/// constructor is not the constant `""`: the callee writes behind the
+/// constant and every later read would still fold to it.
+pub(in crate::front::mir) fn str_buffer_is_mutated_in_place(
+    body: &Unstructured,
+    llbc: &Llbc,
+    c: usize,
+) -> bool {
+    let cache = ScanCache::new(body.locals.locals.len());
+    cache.precompute_fresh(body, llbc);
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    let mut pending = vec![c];
+    let mut seen = vec![false; body.locals.locals.len()];
+    while let Some(local) = pending.pop() {
+        if std::mem::replace(&mut seen[local], true) {
+            continue;
+        }
+        let rebound = is_rebound_accumulator(&cache, body, llbc, local);
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for st in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() else {
+                    continue;
+                };
+                match rvalue {
+                    Rvalue::Ref {
+                        place: source,
+                        kind,
+                        ..
+                    } => {
+                        let taken = matches!(place.kind, PlaceKind::Local(rt)
+                            if take_receiver_of_borrow(body, llbc, rt as usize).is_some());
+                        if place_references_local(source, local)
+                            && kind.as_str() != Some("Shared")
+                            && !rebound
+                            && !taken
+                        {
+                            return true;
+                        }
+                    }
+                    Rvalue::RawPtr { place: source, .. } => {
+                        if place_references_local(source, local) && !rebound {
+                            return true;
+                        }
+                    }
+                    Rvalue::Use(op, _) => {
+                        if c_operand_kind(op, local) == Some(true)
+                            && let PlaceKind::Local(dest) = place.kind
+                        {
+                            pending.push(dest as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether lowering rebinds string local `c` at every append instead of
+/// handing its address to a residual call: a fresh accumulator whose borrows
+/// are all modelled ([`clean_accumulator_ref_temps`]).
+pub(in crate::front::mir) fn is_rebound_accumulator(
+    cache: &ScanCache,
+    body: &Unstructured,
+    llbc: &Llbc,
+    c: usize,
+) -> bool {
+    is_fresh_str_builder(cache, body, llbc, c)
+        && clean_accumulator_ref_temps(cache, body, llbc, c).is_some()
+}
+
+/// Whether the constructor `reg` defining owned string local `c` leaves a
+/// `Ptr(STR)` in every read of `c`: a builder, whose reads are `ll_build`
+/// (`rbuilder.py` `AbstractStringBuilderRepr.rtype_method_build`), or an
+/// empty string no residual call writes in place, which is born as `""`.
+/// Call lowering takes the same two arms.
+pub(in crate::front::mir) fn str_buffer_ctor_is_rstr(
+    cache: &ScanCache,
+    body: &Unstructured,
+    llbc: &Llbc,
+    reg: &RegularCall,
+    dest_ty: &TyRef,
+    c: usize,
+) -> bool {
+    (str_builder_ctor_leaf(llbc, reg).is_some()
+        && is_builder_mode_accumulator(cache, body, llbc, c))
+        || (regular_call_is_string_family_default(llbc, reg, dest_ty)
+            && !str_buffer_is_mutated_in_place(body, llbc, c))
 }
 
 /// Whether `call` is `core::mem::take` / `std::mem::take` of one argument.
@@ -4625,61 +4750,7 @@ pub(in crate::front::mir) fn ref_temp_is_sole_take_arg(
     llbc: &Llbc,
     rt: usize,
 ) -> bool {
-    let mut selected = 0usize;
-    let mut other = 0usize;
-    let forward_blocks = forward_reachable_mask(llbc, body);
-    for (bb_idx, bb) in body.body().iter().enumerate() {
-        if !forward_blocks[bb_idx] {
-            continue;
-        }
-        for st in &bb.statements {
-            match st.stmt_kind_ref() {
-                Ok(StmtKind::Assign(place, rvalue)) => {
-                    let (mut derefs, mut others) = (0usize, 0usize);
-                    scan_rvalue_dest_ref(rvalue, rt, &mut derefs, &mut others);
-                    other += derefs + others;
-                    if matches!(&place.kind, PlaceKind::Projection(..))
-                        && place_references_local(place, rt)
-                    {
-                        other += 1;
-                    }
-                }
-                Ok(StmtKind::Assert(a)) if operand_reads_local(&a.cond, rt) => {
-                    other += 1;
-                }
-                _ => {}
-            }
-        }
-        match bb.term_ref(llbc) {
-            Ok(TermKind::Call { call, .. }) => {
-                if let CallFunc::Dynamic(op, _) = &call.func
-                    && operand_reads_local(op, rt)
-                {
-                    other += 1;
-                }
-                let take = is_mem_take_call(llbc, call);
-                for (i, arg) in call.args.iter().enumerate() {
-                    if operand_reads_local(arg, rt) {
-                        if take && i == 0 {
-                            selected += 1;
-                        } else {
-                            other += 1;
-                        }
-                    }
-                }
-            }
-            Ok(TermKind::Switch { discr, .. }) => {
-                if operand_reads_local(discr, rt) {
-                    other += 1;
-                }
-            }
-            Ok(TermKind::Assert { assert, .. }) if operand_reads_local(&assert.cond, rt) => {
-                other += 1;
-            }
-            _ => {}
-        }
-    }
-    selected == 1 && other == 0
+    ref_temp_is_sole_first_arg(body, llbc, rt, |call| is_mem_take_call(llbc, call))
 }
 
 /// Resolve a direct `&(mut) acc` borrow temp `rt` to the temp actually
@@ -4807,13 +4878,13 @@ pub(in crate::front::mir) fn is_string_identity_call(llbc: &Llbc, call: &CallPay
     }
 }
 
-/// Whether borrow temp `rt` is used exactly once as the sole argument of a
-/// string-family identity call ([`is_string_identity_call`]) and nowhere else.
-pub(in crate::front::mir) fn ref_temp_is_sole_identity_arg(
-    _cache: &ScanCache,
+/// Whether borrow temp `rt` is used exactly once as the first argument of a
+/// call `selects` accepts and nowhere else.
+pub(in crate::front::mir) fn ref_temp_is_sole_first_arg(
     body: &Unstructured,
     llbc: &Llbc,
     rt: usize,
+    selects: impl Fn(&CallPayload) -> bool,
 ) -> bool {
     let mut selected = 0usize;
     let mut other = 0usize;
@@ -4847,10 +4918,10 @@ pub(in crate::front::mir) fn ref_temp_is_sole_identity_arg(
                 {
                     other += 1;
                 }
-                let identity = is_string_identity_call(llbc, call);
+                let selected_call = selects(call);
                 for (i, arg) in call.args.iter().enumerate() {
                     if operand_reads_local(arg, rt) {
-                        if identity && i == 0 {
+                        if selected_call && i == 0 {
                             selected += 1;
                         } else {
                             other += 1;
@@ -4870,6 +4941,38 @@ pub(in crate::front::mir) fn ref_temp_is_sole_identity_arg(
         }
     }
     selected == 1 && other == 0
+}
+
+/// The leaf of a `String` / `Wtf8Buf` length read: `len`, or `is_empty`,
+/// which is `len == 0`.  On a builder it is `StringBuilder.getlength()`
+/// (`rstring.py`), which does not end the building.
+pub(in crate::front::mir) fn str_builder_length_leaf(
+    llbc: &Llbc,
+    reg: &RegularCall,
+) -> Option<&'static str> {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return None;
+    };
+    let fd = llbc.fn_by_id(*id)?;
+    let leaf = match fd.item_meta.name_path_str().rsplit("::").next()? {
+        "len" => "len",
+        "is_empty" => "is_empty",
+        _ => return None,
+    };
+    is_str_builder_owner(deref_impl_owner_leaf(llbc, fd).as_deref()).then_some(leaf)
+}
+
+/// Whether borrow temp `rt` is the receiver of one length read
+/// ([`str_builder_length_leaf`]) and nothing else.
+pub(in crate::front::mir) fn ref_temp_is_sole_length_arg(
+    body: &Unstructured,
+    llbc: &Llbc,
+    rt: usize,
+) -> bool {
+    ref_temp_is_sole_first_arg(body, llbc, rt, |call| {
+        matches!(&call.func, CallFunc::Regular(reg)
+            if str_builder_length_leaf(llbc, reg).is_some())
+    })
 }
 
 /// Resolve a Shared/`&` borrow of an owned `Wtf8Buf` / `String` to the temp
@@ -4893,7 +4996,9 @@ pub(in crate::front::mir) fn identity_view_of_borrow(
     let result = (|| {
         let mut current = rt;
         for _ in 0..ALIAS_WALK_HOPS {
-            if ref_temp_is_sole_identity_arg(cache, body, llbc, current) {
+            if ref_temp_is_sole_first_arg(body, llbc, current, |call| {
+                is_string_identity_call(llbc, call)
+            }) {
                 return Some(current);
             }
             current = sole_string_alias_successor(cache, body, llbc, current)?;
@@ -5323,8 +5428,8 @@ pub(in crate::front::mir) fn identity_accumulator_of_arg_temp(
 
 /// Count the terminal consumptions of a fresh accumulator local `c`.
 /// [`clean_accumulator_ref_temps`] already proves every other use of `c`
-/// is the ctor def, an append borrow, a string-family identity view, or a
-/// `mem::take`, so each `move c`, each inner-builder append piece, each
+/// is the ctor def, an append borrow, a string-family identity view, a
+/// length read (`getlength`, no materialisation), or a `mem::take`, so each `move c`, each inner-builder append piece, each
 /// identity-view borrow (`as_bytes` / `deref` / `as_str`), and each
 /// `mem::take` is a terminal materialisation of the finished string — the
 /// point where a real builder must run `ll_build`
@@ -5448,8 +5553,8 @@ pub(in crate::front::mir) fn single_def_str_builder_ctor(
 /// * at least one append when that constructor carries the initial string
 ///   (`from_string` / `to_wtf8_buf`): with none, the value is that string
 ///   (`space.newtext(s)` wraps `s`), and no builder exists,
-/// * every borrow of `c` an append, a string-family identity view, or a
-///   `mem::take` ([`clean_accumulator_ref_temps`]), and
+/// * every borrow of `c` an append, a string-family identity view, a length
+///   read, or a `mem::take` ([`clean_accumulator_ref_temps`]), and
 /// * at least one terminal consumption
 ///   ([`accumulator_materialization_site_count`]) — a by-value move, an
 ///   inner-builder append piece, an identity-view `as_bytes` / `deref` /

@@ -13419,7 +13419,9 @@ mod views;
 
 use self::address::*;
 use self::consteval::*;
-pub(in crate::front::mir) use self::desugar::std_call::regular_call_is_fn_family;
+pub(in crate::front::mir) use self::desugar::std_call::{
+    regular_call_is_fn_family, regular_call_is_string_family_default,
+};
 use self::desugar::*;
 pub(crate) use self::flowcontext::KEEPALIVE_UNTIL_HERE_PATH;
 use self::flowcontext::*;

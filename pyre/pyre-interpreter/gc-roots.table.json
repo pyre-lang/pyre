@@ -489,9 +489,9 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
-      "func": "pyre_interpreter::baseobjspace::super_getattribute_wtf8",
-      "func_key": "pyre_interpreter::baseobjspace::super_getattribute_wtf8",
-      "fn_ident": "super_getattribute_wtf8",
+      "func": "pyre_interpreter::baseobjspace::super_mro_getattribute",
+      "func_key": "pyre_interpreter::baseobjspace::super_mro_getattribute",
+      "fn_ident": "super_mro_getattribute",
       "impl_self": null,
       "segment": "w_type_getdictvalue",
       "ordinal": 0,
@@ -503,56 +503,6 @@
       ],
       "line": 8287,
       "col": 36
-    },
-    {
-      "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
-      "func": "pyre_interpreter::baseobjspace::object_getattribute_surrogate",
-      "func_key": "pyre_interpreter::baseobjspace::object_getattribute_surrogate",
-      "fn_ident": "object_getattribute_surrogate",
-      "impl_self": null,
-      "segment": "lookup_in_type_where_wtf8",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "metatype",
-        "obj"
-      ],
-      "line": 8734,
-      "col": 16
-    },
-    {
-      "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
-      "func": "pyre_interpreter::baseobjspace::object_getattribute_surrogate",
-      "func_key": "pyre_interpreter::baseobjspace::object_getattribute_surrogate",
-      "fn_ident": "object_getattribute_surrogate",
-      "impl_self": null,
-      "segment": "lookup_in_type_wtf8_uncached",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "obj",
-        "w_name",
-        "w_type"
-      ],
-      "line": 8787,
-      "col": 12
-    },
-    {
-      "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
-      "func": "pyre_interpreter::baseobjspace::object_getattribute_surrogate",
-      "func_key": "pyre_interpreter::baseobjspace::object_getattribute_surrogate",
-      "fn_ident": "object_getattribute_surrogate",
-      "impl_self": null,
-      "segment": "and_then",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "obj",
-        "w_name",
-        "w_type"
-      ],
-      "line": 8787,
-      "col": 12
     },
     {
       "file": "pyre/pyre-interpreter/src/baseobjspace.rs",

@@ -2230,9 +2230,9 @@ pub mod unpack_iter {
     ) -> Result<PyObjectRef, crate::PyError> {
         // `args` is the gateway's native copy; `text_w` can collect.
         let mut w_obj = args[0];
-        let w_name = args.get(1).copied().unwrap_or_else(w_none);
-        let name = pyre_object::with_roots!(w_obj => crate::baseobjspace::text_w(w_name))?;
-        crate::baseobjspace::object_getattribute(w_obj, name)
+        let mut w_name = args.get(1).copied().unwrap_or_else(w_none);
+        let name = pyre_object::with_roots!(w_obj, w_name => crate::baseobjspace::text_w(w_name))?;
+        crate::baseobjspace::object_getattribute(w_obj, w_name, rustpython_wtf8::Wtf8::new(name))
     }
 
     // `_struct_exec` creates unpackiter_type from its immutable heap spec.

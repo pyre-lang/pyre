@@ -39662,13 +39662,18 @@ fn string_return_dataflow_llbc_globals(
     )
 }
 
-fn format_opaque(def_id: u64, string_ty: &serde_json::Value) -> serde_json::Value {
+fn string_opaque(def_id: u64, path: &[&str], string_ty: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "def_id": def_id,
-        "item_meta": interior_meta(&["alloc", "fmt", "format"], false),
+        "item_meta": interior_meta(path, false),
         "signature": mir_json::signature(serde_json::json!([]), &string_ty),
         "body": "Opaque",
     })
+}
+
+/// A body-less function whose residual call answers a rust-heap `String`.
+fn native_string_opaque(def_id: u64, string_ty: &serde_json::Value) -> serde_json::Value {
+    string_opaque(def_id, &["fixture", "native_string"], string_ty)
 }
 
 fn look_inside_false_marker(leaf: &str) -> serde_json::Value {
@@ -40154,9 +40159,9 @@ fn string_return_identity_two_str_blocks_is_str() {
     );
 }
 
-/// (c) one STR return and one `format!` return is not STR.
+/// (c) one STR return and one native `String` return is not STR.
 #[test]
-fn string_return_identity_mixed_format_is_not_str() {
+fn string_return_identity_mixed_native_is_not_str() {
     let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let fun = string_identity_fun(
@@ -40193,8 +40198,8 @@ fn string_return_identity_mixed_format_is_not_str() {
             interior_bb(vec![], interior_unwind()),
         ],
     );
-    let format = format_opaque(3, &string_ty);
-    let llbc = string_return_dataflow_llbc(vec![fun, format]);
+    let native = native_string_opaque(3, &string_ty);
+    let llbc = string_return_dataflow_llbc(vec![fun, native]);
     let fd = fn_by_name(&llbc, "mixed");
     assert!(
         !super::fun_decl_string_return_is_ll_str_identity(
@@ -40204,7 +40209,7 @@ fn string_return_identity_mixed_format_is_not_str() {
             &Default::default(),
             None
         ),
-        "a format! arm is a rust-heap String source"
+        "an opaque native arm is a rust-heap String source"
     );
 }
 
@@ -40269,8 +40274,8 @@ fn string_return_class_is_computed_once_per_function() {
             interior_bb(vec![], interior_unwind()),
         ],
     );
-    let format = format_opaque(3, &string_ty);
-    let llbc_false = string_return_dataflow_llbc(vec![mixed, format]);
+    let native = native_string_opaque(3, &string_ty);
+    let llbc_false = string_return_dataflow_llbc(vec![mixed, native]);
     let fd_false = fn_by_name(&llbc_false, "mixed");
 
     let check = |llbc: &Llbc, fd: &majit_charon_reader::ullbc::FunDecl, expected: bool| {
@@ -40320,6 +40325,49 @@ fn string_return_class_is_computed_once_per_function() {
     check(&llbc_false, fd_false, false);
 }
 
+/// `format!` is `rstr.py` `do_stringformat`: `format(args)` answers STR and
+/// `must_use` hands it on, so the function returns STR from its jitcode.
+#[test]
+fn string_return_identity_of_format_through_must_use_is_str() {
+    let (_, string_ty, _, _, _, _, _) = string_to_string_scaffold();
+    let local = |i| interior_place(i, &string_ty);
+    let fun = string_identity_fun(
+        2,
+        "formatted",
+        0,
+        vec![],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("res"), &string_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(3, vec![], local(1), 1, 3, vec![]),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(4, vec![interior_copy(local(1))], local(0), 2, 3, vec![]),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc(vec![
+        fun,
+        string_opaque(3, &["alloc", "fmt", "format"], &string_ty),
+        string_opaque(4, &["core", "hint", "must_use"], &string_ty),
+    ]);
+    assert!(super::fun_decl_string_return_is_ll_str_identity(
+        &llbc,
+        fn_by_name(&llbc, "formatted"),
+        crate::ErrorCarrierSpec::default(),
+        &Default::default(),
+        None
+    ));
+}
+
 /// A `dont_look_inside` function that builds its `String` is only ever called
 /// as a residual call, which answers `STR`. A caller that returns it on one arm
 /// and `s.to_string()` on the other returns `STR` on both.
@@ -40327,7 +40375,7 @@ fn string_return_class_is_computed_once_per_function() {
 fn string_return_identity_of_a_residual_builder_is_str() {
     let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
-    let format = format_opaque(3, &string_ty);
+    let native = native_string_opaque(3, &string_ty);
     let builder = string_identity_fun(
         4,
         "builder",
@@ -40379,7 +40427,7 @@ fn string_return_identity_of_a_residual_builder_is_str() {
         ],
     );
     let llbc = string_return_dataflow_llbc_globals(
-        vec![caller, format, builder],
+        vec![caller, native, builder],
         vec![look_inside_false_marker("builder")],
     );
     let residual = std::collections::HashSet::from(["builder".to_string()]);
@@ -40602,7 +40650,7 @@ fn string_return_identity_reads_the_ok_payload_of_a_raising_result() {
             &["core", "result", "<Impl>", "from_residual"],
             &result_ty,
         ),
-        format_opaque(9, &string_ty),
+        native_string_opaque(9, &string_ty),
     ];
     let llbc = llbc_with_types_traits_globals(
         "fixture",
@@ -40988,10 +41036,10 @@ fn string_forwarder_one_not_str_caller_is_not_str() {
     let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
     let forward = set_fun_public(string_forwarder(2, "forward", &string_ty), false);
     let caller = str_to_forward_caller(3, "only_str", 2, &recv, &str_ty, &string_ty);
-    let format = format_opaque(4, &string_ty);
-    let from_format = string_identity_fun(
+    let native = native_string_opaque(4, &string_ty);
+    let from_native = string_identity_fun(
         5,
-        "from_format",
+        "from_native",
         0,
         vec![],
         string_ty.clone(),
@@ -41019,7 +41067,7 @@ fn string_forwarder_one_not_str_caller_is_not_str() {
             interior_bb(vec![], interior_unwind()),
         ],
     );
-    let llbc = string_return_dataflow_llbc(vec![forward, caller, format, from_format]);
+    let llbc = string_return_dataflow_llbc(vec![forward, caller, native, from_native]);
     let fd = fn_by_name(&llbc, "forward");
     assert!(
         !super::fun_decl_string_return_is_ll_str_identity(
@@ -41029,7 +41077,7 @@ fn string_forwarder_one_not_str_caller_is_not_str() {
             &Default::default(),
             None
         ),
-        "a format! caller is a rust-heap String actual"
+        "an opaque native caller is a rust-heap String actual"
     );
 }
 
@@ -41423,8 +41471,8 @@ fn string_return_solver_first_visit_schedules_uninit_successors() {
             interior_bb(vec![], interior_unwind()),
         ],
     );
-    let format = format_opaque(3, &string_ty);
-    let llbc_conflict = string_return_dataflow_llbc(vec![conflict, format]);
+    let native = native_string_opaque(3, &string_ty);
+    let llbc_conflict = string_return_dataflow_llbc(vec![conflict, native]);
     let conflict = fn_by_name(&llbc_conflict, "dead_conflict");
     assert!(
         !super::fun_decl_string_return_is_ll_str_identity(
@@ -41434,7 +41482,7 @@ fn string_return_solver_first_visit_schedules_uninit_successors() {
             &Default::default(),
             None
         ),
-        "StorageDead-cleared path still reaches the rust-heap format! return"
+        "StorageDead-cleared path still reaches the rust-heap native return"
     );
 }
 
@@ -41545,6 +41593,21 @@ fn string_return_identity_production_is_superset_of_syntactic() {
             .iter()
             .any(|n| n.ends_with("::type_name_of") || n == "type_name_of"),
         "type_name_of must stay ll_str identity; after={after:?}"
+    );
+    // `ll_int2dec` / `StringBuilder.build` return a STR as well.
+    for leaf in ["attrkind_name", "int_str_text", "ascii_escape_wtf8"] {
+        assert!(
+            after.iter().any(|n| n.rsplit("::").next() == Some(leaf)),
+            "{leaf} returns STR; after={after:?}"
+        );
+    }
+    // The codec builds text too, but wraps it before returning. Its
+    // PyObjectRef must retain the wrapper across the gateway.
+    assert!(
+        !after
+            .iter()
+            .any(|name| name.ends_with("::_codecs::normalize_encoding_keep_case")),
+        "a wrapped Unicode object is not a bare STR"
     );
     if let Ok(dir) = std::env::var("RB95_CENSUS") {
         let added: Vec<&String> = after.iter().filter(|n| !before.contains(n)).collect();

@@ -1,10 +1,8 @@
 # pyre-check: max-pypy-ratio=17
-# pyre-check: trace-shape=main:absent=CallMayForceR
-# PyPy traces through builtin getattr for lone-surrogate names just as it does
-# for ordinary names.  The pyre fold keeps the WTF-8 name intact, virtualizes
-# the bound Method into its CALL, and inlines the property's Python getter.
-# Losing either path leaves a per-iteration CALL_MAY_FORCE and crosses this
-# ceiling; the folded dynasm path is about 6x faster than that residual path.
+# pyre-check: trace-shape=main:absent=CallMayForceR,absent=CallR
+# PyPy traces both descriptors through getattr. The bound Method should
+# disappear into its call, and the property getter should inline. A residual
+# w_method_new is a CallR even when there is no CallMayForceR in the loop.
 N = 14400000
 
 METH = '\udc81'   # lone surrogate naming a method on the class

@@ -339,8 +339,6 @@ macro_rules! spec_folds {
 spec_folds! {
     // variant                    label                       site             parent
     MakeFunction         => ("make_function",            "residual_call", "-"),
-    BuiltinTypeGetattr   => ("builtin_type_getattr",     "residual_call", "-"),
-    BuiltinGetattr       => ("builtin_getattr",          "residual_call", "-"),
     BuiltinLocals        => ("builtin_locals",           "residual_call", "-"),
     SysGetframe          => ("sys_getframe",             "residual_call", "-"),
     SysExcInfo           => ("sys_exc_info",             "residual_call", "-"),
