@@ -1,3 +1,6 @@
+# Module.descr_getattribute calls modgetattr inside the main trace. The
+# hook used to compile separately across the opaque module_getattr_hook
+# call. Only main should now compile, with one guard failure at loop exit.
 # module.py Module.descr_getattribute (PEP 562): an AttributeError raised by
 # the normal module lookup — including a module-type data / non-data
 # descriptor's __get__ (objspace.py:694-699) — is caught and routed to the

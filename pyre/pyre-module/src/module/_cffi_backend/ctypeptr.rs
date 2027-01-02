@@ -992,7 +992,7 @@ fn prepare_file_argument(w_fileobj: PyObjectRef) -> Result<*mut c_void, PyError>
     let _ = roots.pin_root(pyre_object::w_int_new(address as i64));
     pyre_interpreter::baseobjspace::setdictvalue(
         roots.get(file_slot),
-        CFFI_FILEOBJ_SLOT,
+        rustpython_wtf8::Wtf8::new(CFFI_FILEOBJ_SLOT),
         roots.get(handle_slot),
     )?;
     // rffi.cast(rffi.CCHARP, ...llf): the FILE leaves as a plain data pointer.
@@ -1007,7 +1007,7 @@ pub fn close_cffi_fileobj(mut w_fileobj: PyObjectRef) {
     open_files_remove(address);
     let _ = pyre_interpreter::baseobjspace::setdictvalue(
         w_fileobj,
-        CFFI_FILEOBJ_SLOT,
+        rustpython_wtf8::Wtf8::new(CFFI_FILEOBJ_SLOT),
         pyre_object::w_none(),
     );
     unsafe { rffi_fclose(address as FILEP) };

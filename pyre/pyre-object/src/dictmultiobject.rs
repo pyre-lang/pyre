@@ -5403,8 +5403,20 @@ pub unsafe fn w_dict_getitem_str_hashed(
     key: &str,
     hash: i64,
 ) -> Option<PyObjectRef> {
+    w_dict_getitem_wtf8_hashed(obj, rustpython_wtf8::Wtf8::new(key), hash)
+}
+
+/// [`w_dict_getitem_str_hashed`] for a WTF-8 key.
+///
+/// # Safety
+/// Same as [`w_dict_getitem_str`].
+pub unsafe fn w_dict_getitem_wtf8_hashed(
+    obj: PyObjectRef,
+    key: &rustpython_wtf8::Wtf8,
+    hash: i64,
+) -> Option<PyObjectRef> {
     let _dict_guard = unsafe { DictOperationGuard::new(obj, &[]) };
-    let key = crate::unicodeobject::prebuilt_str_storage(key);
+    let key = crate::unicodeobject::prebuilt_wtf8_storage(key);
     let obj = _dict_guard.root(0);
     nullable_to_option(w_dict_get_strategy(obj).getitem_str_hashed(obj, key, hash))
 }
@@ -5990,10 +6002,18 @@ pub unsafe fn w_dict_delitem_wtf8_no_proxy(obj: PyObjectRef, key: &rustpython_wt
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_dict_delitem_str(obj: PyObjectRef, key: &str) -> bool {
+    w_dict_delitem_wtf8(obj, rustpython_wtf8::Wtf8::new(key))
+}
+
+/// [`w_dict_delitem_str`] for a WTF-8 key.
+///
+/// # Safety
+/// Same as [`w_dict_delitem_str`].
+pub unsafe fn w_dict_delitem_wtf8(obj: PyObjectRef, key: &rustpython_wtf8::Wtf8) -> bool {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(obj);
-    let w_key = crate::w_str_new(key);
+    let w_key = crate::w_str_from_wtf8_managed_borrowed(key);
     w_dict_delitem(crate::gc_roots::shadow_stack_get(obj_slot), w_key)
 }
 

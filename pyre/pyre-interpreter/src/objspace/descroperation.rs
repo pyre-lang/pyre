@@ -3797,7 +3797,7 @@ unsafe fn subclass_compare_function(
     let w_type = crate::typedef::r#type(roots.get(obj_slot))?.as_ptr();
     let type_slot = roots.pin_roots(&[w_type]);
     let (owner, method) =
-        crate::baseobjspace::lookup_where_with_method_cache(roots.get(type_slot), name)?;
+        crate::baseobjspace::lookup_where_with_method_cache(roots.get(type_slot), Wtf8::new(name))?;
     std::ptr::eq(owner, crate::typedef::w_object()).then(|| (method, roots.get(type_slot)))
 }
 
@@ -4063,7 +4063,7 @@ unsafe fn try_lookup_unaryop(a: PyObjectRef, dunder: &str) -> Result<Option<PyOb
 /// an inherited (non-overridden) lookup resolves back to `tp`.
 unsafe fn dunder_overridden(obj: PyObjectRef, dunder: &str, tp: PyObjectRef) -> bool {
     match crate::typedef::r#type(obj)
-        .and_then(|t| lookup_where_with_method_cache(t.as_ptr(), dunder))
+        .and_then(|t| lookup_where_with_method_cache(t.as_ptr(), Wtf8::new(dunder)))
     {
         Some((src, _)) => !std::ptr::eq(src, tp),
         None => false,
@@ -5814,7 +5814,7 @@ pub fn try_dispatch_binary_special(
         // address.  The caller roots its own copies across the call.
         let _roots = pyre_object::gc_roots::push_roots();
         let operands = pyre_object::gc_roots::pin_roots(&[lhs, rhs]);
-        let w_left = lookup_where_with_method_cache(w_typ1.as_ptr(), w_left_name);
+        let w_left = lookup_where_with_method_cache(w_typ1.as_ptr(), Wtf8::new(w_left_name));
         let mut w_left_impl = w_left.map(|(_, imp)| imp);
         // Which slot the forward call's first operand is read from.  Upstream
         // swaps the two values; swapping the *index* keeps the pinned copies
@@ -5824,7 +5824,7 @@ pub fn try_dispatch_binary_special(
         // descroperation.py:652 — same type means the reflected method is
         // never considered. `NonNull::ne` is a symbolic residual.
         if !std::ptr::eq(w_typ1.as_ptr(), w_typ2.as_ptr()) {
-            let w_right = lookup_where_with_method_cache(w_typ2.as_ptr(), w_right_name);
+            let w_right = lookup_where_with_method_cache(w_typ2.as_ptr(), Wtf8::new(w_right_name));
             w_right_impl = w_right.map(|(_, imp)| imp);
             // descroperation.py:662 — both `__op__` and `__rop__` are
             // found, in different MRO classes.
@@ -5932,12 +5932,12 @@ fn try_dispatch_ternary_pow_special(
         let operands = pyre_object::gc_roots::pin_roots(&[*base, *exp, *modulus]);
         let operand = |i: usize| pyre_object::gc_roots::shadow_stack_get(operands + i);
         let (w_base_src, w_base_impl) =
-            match lookup_where_with_method_cache(w_base_type.as_ptr(), "__pow__") {
+            match lookup_where_with_method_cache(w_base_type.as_ptr(), Wtf8::new("__pow__")) {
                 Some((src, imp)) => (Some(src), Some(imp)),
                 None => (None, None),
             };
         let (w_exp_src, w_exp_impl) = if w_base_type != w_exp_type {
-            match lookup_where_with_method_cache(w_exp_type.as_ptr(), "__rpow__") {
+            match lookup_where_with_method_cache(w_exp_type.as_ptr(), Wtf8::new("__rpow__")) {
                 Some((src, imp)) => (Some(src), Some(imp)),
                 None => (None, None),
             }

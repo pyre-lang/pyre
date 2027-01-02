@@ -6297,7 +6297,10 @@ class Check:
                     self._append_comparison(b, name, t_cpython, t_pypy, "FAIL")
             return False
         env = pyre_env()
-        env["MAJIT_LOG"] = "1"
+        # Only the optimized loop sections feed optimized_loop_traces.
+        # Logging every blackhole instruction can exhaust the script's
+        # timeout before the requested entry bridge is compiled.
+        env["MAJIT_LOG"] = "jit-log-opt-loop"
         env["PYRE_LOOP_CENSUS"] = "1"
         _, _, code, err = run_timed(
             [self._pyre(backend), path],

@@ -287,12 +287,9 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(
         return std::ptr::null_mut();
     };
     let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    result(match name.as_str() {
-        Ok(name) => crate::baseobjspace::object_getattribute(object, name),
-        Err(_) => unsafe {
-            crate::baseobjspace::object_getattribute_surrogate(object, w_name, name)
-        },
-    })
+    result(crate::baseobjspace::object_getattribute(
+        object, w_name, name,
+    ))
 }
 
 /// `PyObject_GenericSetAttr(object, name, value)` — a NULL `value` is the
@@ -309,15 +306,10 @@ pub unsafe extern "C" fn PyObject_GenericSetAttr(
     };
     let value = unsafe { pyobject::from_ref(value) };
     let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    let outcome = match (name.as_str(), value.is_null()) {
-        (Ok(name), false) => crate::baseobjspace::object_setattr(object, name, value),
-        (Ok(name), true) => crate::baseobjspace::object_delattr(object, name),
-        (Err(_), false) => unsafe {
-            crate::baseobjspace::object_setattr_surrogate(object, w_name, name, value)
-        },
-        (Err(_), true) => unsafe {
-            crate::baseobjspace::object_delattr_surrogate(object, w_name, name)
-        },
+    let outcome = if value.is_null() {
+        crate::baseobjspace::object_delattr(object, w_name, name)
+    } else {
+        crate::baseobjspace::object_setattr(object, w_name, name, value)
     };
     if trap(outcome).is_none() { -1 } else { 0 }
 }

@@ -16,7 +16,7 @@ pub fn flush_std_files(_space: &crate::baseobjspace::ObjSpace) -> i32 {
     for name in ["stdout", "stderr"] {
         let w_file = match crate::baseobjspace::getdictvalue(
             pyre_object::gc_roots::shadow_stack_get(sys_slot),
-            name,
+            rustpython_wtf8::Wtf8::new(name),
         ) {
             Ok(Some(w_file)) => w_file,
             _ => continue,
@@ -70,7 +70,7 @@ pub fn get_flag(name: &str) -> Result<i64, crate::PyError> {
     let _ = pyre_object::gc_roots::pin_root(w_sys);
     let w_flags = match crate::baseobjspace::getdictvalue(
         pyre_object::gc_roots::shadow_stack_get(sys_slot),
-        "flags",
+        rustpython_wtf8::Wtf8::new("flags"),
     )? {
         Some(w_flags) if !w_flags.is_null() => w_flags,
         _ => return Ok(0),

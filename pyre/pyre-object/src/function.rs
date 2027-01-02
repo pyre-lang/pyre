@@ -37,126 +37,32 @@ pub const METHOD_W_CLASS_OFFSET: usize = std::mem::offset_of!(Method, w_class);
 pub const METHOD_W_MODULE_OFFSET: usize = std::mem::offset_of!(Method, w_module);
 pub const METHOD_LIFELINE_OFFSET: usize = std::mem::offset_of!(Method, lifeline);
 
+/// `gateway.descr_function_get` constructs `function._Method` directly.
+/// Keep the members rooted through class resolution, then pass the complete
+/// payload to the no-collect allocator. Its spill barrier remembers young
+/// members and `fuse_boxing_alloc` sees one allocation with field stores.
+#[inline(never)]
 pub fn w_method_new(
     w_function: PyObjectRef,
     w_self: PyObjectRef,
     w_class: PyObjectRef,
 ) -> PyObjectRef {
-    // `gct_fv_gc_malloc` bracket pattern (`framework.py`): pin the
-    // three members across the GC malloc and re-read their relocated
-    // addresses afterwards (a minor collection inside the malloc may move
-    // them). A bound method whose `w_function`/`w_self`/`w_class` is
-    // reachable only through it must be GC-traced; a `malloc_typed` method
-    // is invisible to mark-sweep, whereas `register_pyre_class` registers
-    // this layout's `ptr_offsets`, so mark-sweep follows the members. The
-    // write barrier below covers the nursery-full spill, where the shell is
-    // old-gen and its young members need the remembered set to survive a later
-    // minor collection.
     let _roots = crate::gc_roots::push_roots();
     let save_point = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(w_function);
     let _ = crate::gc_roots::pin_root(w_self);
     let _ = crate::gc_roots::pin_root(w_class);
-    // `PyObject` is not `Copy`, and the nursery arm writes the shell twice (a
-    // null-member image, then the real one), so keep the two fields and build
-    // the header at each write.
-    let header_type = &METHOD_TYPE as *const PyType;
-    let header_class = get_instantiate(&METHOD_TYPE);
-    let header = PyObject {
-        ob_type: header_type,
-        w_class: header_class,
-    };
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(W_METHOD_GC_TYPE_ID, W_METHOD_OBJECT_SIZE);
-    let w_module = PY_NULL;
-    if !raw.is_null() {
-        // The allocator hands back uninitialized payload, and
-        // `register_pyre_class` registered this layout's `ptr_offsets`, so from
-        // the moment the shell is reachable a collection reads all four member
-        // slots off it. Publish a null-member image first, the same shape
-        // tupleobject writes with a null items block before it pins its shell.
-        unsafe {
-            std::ptr::write(
-                raw as *mut Method,
-                Method {
-                    ob: PyObject {
-                        ob_type: header_type,
-                        w_class: header_class,
-                    },
-                    w_function: PY_NULL,
-                    w_self: PY_NULL,
-                    w_class: PY_NULL,
-                    w_module,
-                    lifeline: PY_NULL,
-                },
-            );
-        }
-        // The shell is a livevar across the barrier below just as the members
-        // are: that call is a `gc_op`, which leaves RUNNING before taking
-        // `gc_mutex` (`gc_sync.rs`) and roots only its own copy, so a foreign
-        // collector can move the shell there. Pin it and take every address
-        // back out of the shadow stack afterwards. Read the slot index rather
-        // than counting from `save_point`: the allocation above sits between
-        // the two pushes, and a run of it that left an entry behind would
-        // otherwise hand `std::ptr::write` below another object's address.
-        let shell_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(raw as PyObjectRef);
-        // Remember the shell before publishing nursery members: running the
-        // barrier after the stores would leave a movable `w_self` (notably a
-        // list) named by a slot no collection traces until it does. This is
-        // the same pre-store shape as tupleobject's shell plus its young items
-        // block. A nursery shell answers the barrier in its `is_in_nursery`
-        // arm, so the call stands for the spill case alone.
-        crate::gc_hook::try_gc_write_barrier_managed(raw);
-        // The four slots are not one contiguous run — `shell_slot` was read
-        // back rather than derived — so walk them by index instead of joining
-        // two iterators. `chain(once(..))` reaches the JIT as four body-less
-        // `core::iter` adapter callees, and an adapter state machine has no
-        // RPython counterpart to lower it to, which drops this graph and every
-        // graph that calls it to the legacy walker.
-        for i in 0..4 {
-            let slot = if i == 3 { shell_slot } else { save_point + i };
-            let root = crate::gc_roots::shadow_stack_get(slot);
-            let current =
-                crate::gc_hook::try_gc_current_object_address(root as crate::gc_hook::GCREF)
-                    as PyObjectRef;
-            crate::gc_roots::shadow_stack_set(slot, current);
-        }
-        let w_function = crate::gc_roots::shadow_stack_get(save_point);
-        let w_self = crate::gc_roots::shadow_stack_get(save_point + 1);
-        let w_class = crate::gc_roots::shadow_stack_get(save_point + 2);
-        let raw = crate::gc_roots::shadow_stack_get(shell_slot) as *mut u8;
-        unsafe {
-            std::ptr::write(
-                raw as *mut Method,
-                Method {
-                    ob: header,
-                    w_function,
-                    w_self,
-                    w_class,
-                    w_module,
-                    lifeline: PY_NULL,
-                },
-            );
-        }
-        return raw as PyObjectRef;
-    }
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return crate::PY_NULL;
-    }
-    let w_function = crate::gc_roots::shadow_stack_get(save_point);
-    let w_self = crate::gc_roots::shadow_stack_get(save_point + 1);
-    let w_class = crate::gc_roots::shadow_stack_get(save_point + 2);
-    Method::allocate(Method {
+    crate::lltype::malloc_typed_managed(Method {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &METHOD_TYPE as *const PyType,
+            w_class: get_instantiate(&METHOD_TYPE),
         },
-        w_function,
-        w_self,
-        w_class,
-        w_module,
+        w_function: crate::gc_roots::shadow_stack_get(save_point),
+        w_self: crate::gc_roots::shadow_stack_get(save_point + 1),
+        w_class: crate::gc_roots::shadow_stack_get(save_point + 2),
+        w_module: PY_NULL,
         lifeline: PY_NULL,
-    })
+    }) as PyObjectRef
 }
 
 /// Select a CPython-compatible public type for a Method-layout object while

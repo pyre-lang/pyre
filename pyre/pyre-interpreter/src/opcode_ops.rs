@@ -1578,28 +1578,6 @@ unsafe fn str_from_rstr_word(word: PyObjectRef) -> &'static str {
     unsafe { core::str::from_utf8_unchecked(majit_ir::helper_fnaddr::rstr_payload(word as i64)) }
 }
 
-/// Shared one-word C-ABI body for `(Ref, Str, Ref)` setattr graphs
-/// (`call.py get_jitcode_calldescr` / `getfunctionptr`). Native `&str`
-/// is two words and `PyResult` is sret, so blackhole jumps to the
-/// `extern "C"` wrappers below.
-#[inline(always)]
-fn jit_baseobjspace_setattr_via(
-    obj: PyObjectRef,
-    name: PyObjectRef,
-    value: PyObjectRef,
-    op: fn(PyObjectRef, &str, PyObjectRef) -> crate::PyResult,
-) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[obj, value]);
-    let obj = pyre_object::gc_roots::shadow_stack_get(base);
-    let value = pyre_object::gc_roots::shadow_stack_get(base + 1);
-    let name = unsafe { str_from_rstr_word(name) };
-    match op(obj, name, value) {
-        Ok(value) => value,
-        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
-    }
-}
-
 /// One-word C-ABI for the `(Ref, Str, Ref)` graph `setattr_str`
 /// (`descroperation.py setattr`; `call.py getfunctionptr`). Native `&str`
 /// is two words and `PyResult` is sret, so this wrapper is the address
@@ -1611,19 +1589,33 @@ pub extern "C" fn jit_baseobjspace_setattr_str(
     name: PyObjectRef,
     value: PyObjectRef,
 ) -> PyObjectRef {
-    jit_baseobjspace_setattr_via(obj, name, value, crate::setattr_str)
+    let name = unsafe { str_from_rstr_word(name) };
+    match crate::setattr_str(obj, name, value) {
+        Ok(value) => value,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
+    }
 }
 
-/// One-word C-ABI entry for `baseobjspace::object_setattr`
-/// (`call.py get_jitcode_calldescr` / `getfunctionptr`): `name` arrives as
-/// an rstr word and `PyResult` is sret, so blackhole jumps here.
+/// One-word C-ABI entry for the `(Ref, Ref, Str, Ref)` graph
+/// `baseobjspace::object_setattr` (`call.py get_jitcode_calldescr` /
+/// `getfunctionptr`): `name` arrives as an rstr word and `PyResult` is sret,
+/// so blackhole jumps here.
 #[inline(never)]
 pub extern "C" fn jit_baseobjspace_object_setattr(
     obj: PyObjectRef,
+    w_name: PyObjectRef,
     name: PyObjectRef,
     value: PyObjectRef,
 ) -> PyObjectRef {
-    jit_baseobjspace_setattr_via(obj, name, value, crate::baseobjspace::object_setattr)
+    let name = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(
+            name as i64,
+        ))
+    };
+    match crate::baseobjspace::object_setattr(obj, w_name, name, value) {
+        Ok(value) => value,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
+    }
 }
 
 /// One-word C-ABI for a `(Ref, Ref, Str)` descroperation graph

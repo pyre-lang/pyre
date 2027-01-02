@@ -13198,34 +13198,6 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Ok(inlined);
     }
 
-    // `getattr(type, name)` whose class-MRO value is returned unchanged:
-    // pin receiver, name, and the receiver version, then use the green value.
-    // Non-matching shapes fall through to the generic residual.
-    if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && spec_gate(SpecFold::BuiltinTypeGetattr, || {
-            try_walker_specialize_builtin_type_getattr(ctx, code, op, &r_args, dst)
-        })?
-        .is_some()
-    {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
-    }
-
-    // The same call on an ordinary instance: `getattr(obj, "name")` reaches the
-    // one `space.getattr` that `obj.name` does, so it folds to the instance
-    // read instead of an opaque MRO-walk residual.  Runs after the type form,
-    // which answers the receiver the instance-shape read declines.
-    if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && let Some(outcome) = spec_gate(SpecFold::BuiltinGetattr, || {
-            try_walker_specialize_builtin_getattr(ctx, code, op, &r_args, dst)
-        })?
-    {
-        return Ok((outcome, op.next_pc));
-    }
-
     // An exact `range(...)` records `W_Range.descr_new` (`RANGE_NEW_*_DESCENT`)
     // with the raw bound boxes. The leaf applies `space.index` and the
     // zero-step `ValueError`. Not a spec-fold row — HelperDescent, the

@@ -7,7 +7,7 @@ use pyre_interpreter::module::time::timeutils;
 use pyre_object::gc_hook::GCREF;
 use pyre_object::identitydict::{IdentityDictStrategy, IdentityKey};
 use pyre_object::*;
-use rustpython_wtf8::Wtf8Buf;
+use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
 /// `interp_lsprof.py W_Profiler`. The entry trees and the context stack
 /// belong to the wrapper object. A user subclass (`cProfile.Profile`) is
@@ -645,7 +645,7 @@ fn create_spec_for_method(w_function: PyObjectRef, w_type: PyObjectRef) -> PyObj
             && unsafe { pyre_object::is_type(w_type) }
         {
             unsafe {
-                pyre_interpreter::baseobjspace::lookup_where_pair(w_type, name.as_str())
+                pyre_interpreter::baseobjspace::lookup_where_pair(w_type, Wtf8::new(name.as_str()))
             }
             .map(|(w_realclass, _)| unsafe { pyre_object::w_type_get_name(w_realclass) })
             .unwrap_or_else(|| unsafe { pyre_object::w_type_get_name(w_type) })

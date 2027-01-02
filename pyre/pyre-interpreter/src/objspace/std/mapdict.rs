@@ -1852,7 +1852,9 @@ unsafe fn load_attr_slowpath(
         // pyre has no separate `_handle_getattribute`; `space.getattr`
         // re-dispatches the custom `__getattribute__`, the same result.
         if unsafe { crate::baseobjspace::getattribute_if_not_from_object(w_type) }.is_some() {
-            return crate::baseobjspace::getattr_str(w_obj, name);
+            return crate::baseobjspace::getattr(w_obj, unsafe {
+                crate::pycode::w_code_getname_w(pycode, nameindex)
+            });
         }
         // mapdict.py:1500 `version_tag = w_type.version_tag()`.
         let version_tag = unsafe { crate::baseobjspace::w_type_version_tag(w_type) };
@@ -1953,8 +1955,11 @@ unsafe fn load_attr_slowpath(
             }
         }
     }
-    // mapdict.py `return space.getattr(w_obj, w_name)`.
-    crate::baseobjspace::getattr_str(w_obj, name)
+    // mapdict.py `return space.getattr(w_obj, w_name)`, with `w_name` the
+    // `pycode.co_names_w[nameindex]` object.
+    crate::baseobjspace::getattr(w_obj, unsafe {
+        crate::pycode::w_code_getname_w(pycode, nameindex)
+    })
 }
 
 /// The JIT LOAD_ATTR fast-path resolver: the `load_attr_slowpath`
@@ -3408,7 +3413,7 @@ unsafe fn store_attr_slowpath(
     // that special-case instead of being mis-stored as an ordinary instance-dict
     // attribute (which leaves the real type unchanged).
     if name == "__class__" {
-        return crate::baseobjspace::setattr_str(w_obj, name, w_value).map(|_| ());
+        return setattr_name_w(pycode, w_obj, nameindex, w_value).map(|_| ());
     }
     map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
     // mapdict.py `if map is not None:`.
@@ -3491,7 +3496,7 @@ unsafe fn store_attr_slowpath(
         // mapdict.py:1612-1614 — a custom `__setattr__` handles the store. pyre
         // re-dispatches through `space.setattr` (no separate helper).
         if unsafe { crate::baseobjspace::setattr_if_not_from_object(w_type) }.is_some() {
-            return crate::baseobjspace::setattr_str(w_obj, name, w_value).map(|_| ());
+            return setattr_name_w(pycode, w_obj, nameindex, w_value).map(|_| ());
         }
         // mapdict.py:1616 `if version_tag is not None:` (0 = None).
         if version_tag != 0 {
@@ -3559,8 +3564,7 @@ unsafe fn store_attr_slowpath(
                         let map = pyre_object::gc_roots::shadow_stack_get(base + 4) as MapRef;
                         let attr = pyre_object::gc_roots::shadow_stack_get(base + 5) as MapRef;
                         if !written {
-                            return crate::baseobjspace::setattr_str(w_obj, name, w_value)
-                                .map(|_| ());
+                            return setattr_name_w(pycode, w_obj, nameindex, w_value).map(|_| ());
                         }
                         // mapdict.py:1630-1631 — fill only when there is no custom
                         // `__getattribute__` to upset the cache invariant.
@@ -3635,7 +3639,7 @@ unsafe fn store_attr_slowpath(
                             w_type = pyre_object::gc_roots::shadow_stack_get(base + 2);
                             w_value = pyre_object::gc_roots::shadow_stack_get(base + 3);
                             if mapnew.is_null() {
-                                return crate::baseobjspace::setattr_str(w_obj, name, w_value)
+                                return setattr_name_w(pycode, w_obj, nameindex, w_value)
                                     .map(|_| ());
                             }
                             // Reuse the post-`instance_lock` `map` (`STORE_ATTR_slowpath`).
@@ -3672,8 +3676,22 @@ unsafe fn store_attr_slowpath(
             }
         }
     }
-    // mapdict.py `space.setattr(w_obj, w_name, w_value)`.
-    crate::baseobjspace::setattr_str(w_obj, name, w_value).map(|_| ())
+    setattr_name_w(pycode, w_obj, nameindex, w_value).map(|_| ())
+}
+
+/// mapdict.py `space.setattr(w_obj, w_name, w_value)` of `STORE_ATTR_slowpath`,
+/// with `w_name` the `pycode.co_names_w[nameindex]` object.
+///
+/// # Safety
+/// As for [`store_attr_slowpath`].
+unsafe fn setattr_name_w(
+    pycode: PyObjectRef,
+    w_obj: PyObjectRef,
+    nameindex: usize,
+    w_value: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let w_name = unsafe { crate::pycode::w_code_getname_w(pycode, nameindex) };
+    crate::baseobjspace::setattr(w_obj, w_name, w_value)
 }
 
 // ── MapdictStorageMixin (mapdict.py) ───────────────────────────────────
@@ -4369,10 +4387,21 @@ pub unsafe fn node_read_converting(
     attrkind: u16,
 ) -> Result<Option<PyObjectRef>, PyError> {
     match unsafe { find_map_attr(self_node, name, attrkind) } {
-        // mapdict.py `AbstractAttribute.read` after `find_map_attr`. Same
-        // helpers as `node_read_checked`; the non-pure arm is `_direct_read`,
-        // whose unboxed conversion tail lives in `direct_read`.
-        Some(attr) => Ok(Some(unsafe { direct_read(attr, obj) })),
+        // mapdict.py `AbstractAttribute.read` after `find_map_attr`: a
+        // constant, never mutated attribute takes `_pure_direct_read`, which
+        // does not convert; the other arm is `_direct_read`.
+        Some(attr) => {
+            let pure = majit_rlib::jit::isconstant(&attr)
+                && majit_rlib::jit::isconstant(&obj)
+                && !unsafe { (*attr).as_plain().ever_mutated.get() };
+            Ok(Some(if !pure {
+                unsafe { direct_read(attr, obj) }
+            } else if unsafe { (*attr).is_unboxed_plain() } {
+                unsafe { attribute_read_unboxed(attr, obj) }
+            } else {
+                unsafe { attribute_read(attr, obj) }
+            }))
+        }
         None => unsafe { terminator_read_checked((*self_node).terminator, obj, name, attrkind) },
     }
 }

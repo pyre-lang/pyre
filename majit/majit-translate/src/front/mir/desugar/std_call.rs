@@ -10083,17 +10083,7 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         dest_ty: &TyRef,
     ) -> bool {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return false;
-        };
-        let Some(fd) = self.llbc.fn_by_id(*id) else {
-            return false;
-        };
-        let path = fd.item_meta.name_path();
-        (is_core_default_path(path.as_str())
-            || is_alloc_string_default_path(path.as_str())
-            || is_alloc_string_new_path(path.as_str()))
-            && tyref_is_string_family(dest_ty, self.llbc)
+        regular_call_is_string_family_default(self.llbc, reg, dest_ty)
     }
 
     /// `core::tuple::<Impl>::default` whose destination is a non-unit
@@ -17540,3 +17530,22 @@ pub(in crate::front::mir) fn join_atomic_class(
 
 #[cfg(test)]
 mod tests;
+
+/// [`Lowering::is_string_family_default`] of a call no lowering owns.
+pub(in crate::front::mir) fn regular_call_is_string_family_default(
+    llbc: &Llbc,
+    reg: &RegularCall,
+    dest_ty: &TyRef,
+) -> bool {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return false;
+    };
+    let Some(fd) = llbc.fn_by_id(*id) else {
+        return false;
+    };
+    let path = fd.item_meta.name_path();
+    (is_core_default_path(path.as_str())
+        || is_alloc_string_default_path(path.as_str())
+        || is_alloc_string_new_path(path.as_str()))
+        && tyref_is_string_family(dest_ty, llbc)
+}

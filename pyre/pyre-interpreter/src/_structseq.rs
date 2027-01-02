@@ -20,7 +20,7 @@
 //! * `structseq_replace` — the 3.13 `__replace__`.
 
 use pyre_object::PyObjectRef;
-use rustpython_wtf8::Wtf8Buf;
+use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
 use crate::PyError;
 
@@ -462,7 +462,7 @@ pub fn new_instance_with_extra(
     for (index, (key, _)) in extras.iter().enumerate() {
         let stored = crate::baseobjspace::setdictvalue(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            key,
+            Wtf8::new(key),
             pyre_object::gc_roots::shadow_stack_get(extras_slot + index),
         )
         .expect("structseq extras: a name store on a fresh tuple subclass cannot raise");

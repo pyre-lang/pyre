@@ -12600,18 +12600,6 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     {
         return Ok(None);
     }
-    // `getattr_surrogate`, the arm a name with a lone surrogate takes, is
-    // `dont_look_inside`. The attribute reads consulted after this descent
-    // key on the WTF-8 name and record the lookup.
-    if !is_call_kw
-        && pyre_interpreter::builtins::is_builtin_getattr_function(callable_operand)
-        && let Some(&ConcreteValue::Ref(w_name)) = arg_concretes.get(3)
-        && !w_name.is_null()
-        && unsafe { pyre_object::is_exact_type(w_name, &pyre_object::pyobject::STR_TYPE) }
-        && !unsafe { pyre_object::unicodeobject::w_str_is_utf8(w_name) }
-    {
-        return Ok(None);
-    }
     // `try_walker_trace_exception_new` turns `Exc(args)` into a virtual
     // instance the raise fold can chain, which an instance built by a descent
     // of `type.__call__` is not.  A keyword call is not that CallFn
@@ -17264,14 +17252,24 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
     )
 }
 
-/// The interned name object of an attribute read, for
-/// [`AttributeErrorInlineContext`].
+/// `pyopcode.py getname_w(nameindex)` as a constant: the `co_names_w` item
+/// itself, which `space.getattr` / `space.setattr` pass on. `None` when the
+/// index names no slot. The item may be a movable string, so a reader past a
+/// collecting call takes it back from the constant (`live_box_ref`).
 fn attribute_name_const<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    name: &Wtf8,
-) -> (OpRef, pyre_object::PyObjectRef) {
-    let name_obj = pyre_object::unicodeobject::box_str_constant(name) as pyre_object::PyObjectRef;
-    (ctx.trace_ctx.const_ref(name_obj as i64), name_obj)
+    w_code_ptr: usize,
+    name_idx: usize,
+) -> Option<(OpRef, pyre_object::PyObjectRef)> {
+    let w_code = w_code_ptr as pyre_object::PyObjectRef;
+    if !unsafe { pyre_interpreter::pycode::w_code_name_index_covered(w_code, name_idx) } {
+        return None;
+    }
+    let w_name = unsafe { pyre_interpreter::pycode::w_code_getname_w(w_code, name_idx) };
+    if w_name.is_null() {
+        return None;
+    }
+    Some((ctx.trace_ctx.const_ref(w_name as i64), w_name))
 }
 
 /// Seed an inlined callee's parameter boxes into [`CalleeLocalsShadow`].
@@ -21732,12 +21730,17 @@ pub(crate) fn try_walker_inline_property_get<Sym: WalkSym>(
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
+    let Some((attr_name_op, attr_name)) = attribute_name_const(ctx, w_code_ptr, name_idx) else {
+        return Ok(None);
+    };
     try_walker_inline_property_get_named(
         ctx,
         op,
         code,
         obj,
         Wtf8::new(name.as_str()),
+        attr_name_op,
+        attr_name,
         dst,
         dst_bank,
         None,
@@ -21783,15 +21786,19 @@ pub(crate) fn try_walker_inline_builtin_getattr_property<Sym: WalkSym>(
         return Ok(None);
     }
     let name = unsafe { pyre_object::w_str_get_wtf8(concrete_name) };
+    // The caller's own name object.
+    let attr_name_op = ctx.trace_ctx.const_ref(concrete_name as i64);
     try_walker_inline_property_get_named(
         ctx,
         op,
         code,
         r_args[2],
         name,
+        attr_name_op,
+        concrete_name,
         dst,
         'r',
-        Some((r_args[0], callable, r_args[3], concrete_name)),
+        Some((r_args[0], callable, r_args[3])),
     )
 }
 
@@ -21802,14 +21809,11 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     code: &[u8],
     obj: OpRef,
     name: &Wtf8,
+    attr_name_op: OpRef,
+    attr_name: pyre_object::PyObjectRef,
     dst: usize,
     dst_bank: char,
-    builtin_guards: Option<(
-        OpRef,
-        pyre_object::PyObjectRef,
-        OpRef,
-        pyre_object::PyObjectRef,
-    )>,
+    builtin_guards: Option<(OpRef, pyre_object::PyObjectRef, OpRef)>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
@@ -21866,22 +21870,12 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     let callee_pin = residual_call::owner_root_if_gc(callee as usize);
     let call_class_pin =
         instance_call.and_then(|w_class| residual_call::owner_root_if_gc(w_class as usize));
-    let name_pin = builtin_guards
-        .and_then(|(.., concrete_name)| residual_call::owner_root_if_gc(concrete_name as usize));
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
-    let (attr_name_op, attr_name) = match builtin_guards {
-        // The caller's own name object.
-        Some((.., concrete_name)) => {
-            let concrete_name = pinned_obj(&name_pin, concrete_name);
-            (ctx.trace_ctx.const_ref(concrete_name as i64), concrete_name)
-        }
-        None => attribute_name_const(ctx, name),
-    };
     // Everything below emits, and the callee inline has decline paths of its
     // own past this point, so keep a rewind point the way the type-call fold
     // does.
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    if let Some((callable_op, callable, name_op, concrete_name)) = builtin_guards {
+    if let Some((callable_op, callable, name_op)) = builtin_guards {
         if !callable_op.is_constant() {
             let expected = ctx.trace_ctx.const_ref(callable as i64);
             walker_emit_fold_guard_with_snapshot(
@@ -21895,14 +21889,11 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
                 .replace_box(callable_op, expected);
         }
         if !name_op.is_constant() {
-            let expected = ctx
-                .trace_ctx
-                .const_ref(pinned_obj(&name_pin, concrete_name) as i64);
             walker_emit_fold_guard_with_snapshot(
                 ctx,
                 op.pc,
                 OpCode::GuardValue,
-                &[name_op, expected],
+                &[name_op, attr_name_op],
             )?;
         }
     }
@@ -22018,7 +22009,9 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
-    let (attr_name_op, attr_name) = attribute_name_const(ctx, Wtf8::new(name.as_str()));
+    let Some((attr_name_op, attr_name)) = attribute_name_const(ctx, w_code_ptr, name_idx) else {
+        return Ok(None);
+    };
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
@@ -22191,7 +22184,9 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
-    let (attr_name_op, attr_name) = attribute_name_const(ctx, Wtf8::new(name.as_str()));
+    let Some((attr_name_op, attr_name)) = attribute_name_const(ctx, w_code_ptr, name_idx) else {
+        return Ok(None);
+    };
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
         if fbw_inline_diag_enabled() {
             eprintln!(
@@ -22617,7 +22612,7 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
     let Some(mut concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
-    let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
+    let Some((name_const, name_obj)) = attribute_name_const(ctx, w_code_ptr, name_idx) else {
         return Ok(None);
     };
     // Instance map first. A class object has none; `getattr_str` still
@@ -22705,11 +22700,8 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
             walker_pin_descriptor_slot(ctx, op.pc, w_getattribute, field.quasi_descr())?;
         }
 
-        let name_obj =
-            pyre_object::unicodeobject::box_str_constant(rustpython_wtf8::Wtf8::new(name.as_str()))
-                as pyre_object::PyObjectRef;
-        let name_const = ctx.trace_ctx.const_ref(name_obj as i64);
-        // GuardClass / version-tag pin / `box_str_constant` can minor-collect.
+        // GuardClass and the version-tag pin can minor-collect.
+        let name_obj = super::specialize::live_box_ref(ctx, name_const, name_obj);
         let concrete_obj = super::specialize::live_box_ref(ctx, obj, concrete_obj);
         let w_type = walker_concrete_ref_object(ctx, w_type_const).unwrap_or(w_type);
         let w_func = walker_concrete_ref_object(ctx, func_const).unwrap_or(w_func);
@@ -22771,8 +22763,7 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
     // descends.  Pin the type, then walk `[obj, name]`.  The scan is
     // `descent_decline` inside that walk, the same one CALL uses.
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    // GuardClass / map pin / `box_str_constant` / the shared tail's
-    // `NewArrayClear` append to `Trace._ops` and can minor-collect.
+    // GuardClass / map pin / the shared tail's `NewArrayClear` append to `Trace._ops` and can minor-collect.
     let obj_pin = residual_call::owner_root_if_gc(concrete_obj as usize);
     let func_pin = residual_call::owner_root_if_gc(w_func as usize);
     let type_pin = residual_call::owner_root_if_gc(w_type as usize);
@@ -22805,13 +22796,7 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
     if !attr_cell.is_null() {
         super::walker_promote_object_mutable_cell(ctx, op.pc, attr_cell, w_getattribute)?;
     }
-    let name_obj =
-        pyre_object::unicodeobject::box_str_constant(rustpython_wtf8::Wtf8::new(name.as_str()))
-            as pyre_object::PyObjectRef;
-    let name_pin = residual_call::owner_root_if_gc(name_obj as usize);
-    let name_const = ctx
-        .trace_ctx
-        .const_ref(pinned_obj(&name_pin, name_obj) as i64);
+    let name_obj = super::specialize::live_box_ref(ctx, name_const, name_obj);
     let inlined = try_walker_descend_builtin_getattribute(
         ctx,
         op,
@@ -22820,7 +22805,7 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
         &[obj, name_const],
         &[
             ConcreteValue::Ref(pinned_obj(&obj_pin, concrete_obj)),
-            ConcreteValue::Ref(pinned_obj(&name_pin, name_obj)),
+            ConcreteValue::Ref(name_obj),
         ],
         dst,
         pre_fold_pos,
@@ -22849,6 +22834,9 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
         return Ok(None);
     };
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
+        return Ok(None);
+    };
+    let Some((name_const, name_obj)) = attribute_name_const(ctx, w_code_ptr, name_idx) else {
         return Ok(None);
     };
     let Some((mut w_type, _, map, w_getattr, attr_cell)) = (unsafe {
@@ -22885,7 +22873,8 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
             code,
             obj,
             concrete_obj,
-            &name,
+            name_const,
+            name_obj,
             w_type,
             map,
             w_getattr,
@@ -22943,10 +22932,7 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
         walker_pin_descriptor_slot(ctx, op.pc, w_getattr, field.quasi_descr())?;
     }
 
-    let name_obj =
-        pyre_object::unicodeobject::box_str_constant(rustpython_wtf8::Wtf8::new(name.as_str()))
-            as pyre_object::PyObjectRef;
-    let name_const = ctx.trace_ctx.const_ref(name_obj as i64);
+    let name_obj = super::specialize::live_box_ref(ctx, name_const, name_obj);
     let concrete_obj = super::specialize::live_box_ref(ctx, obj, concrete_obj);
     let w_type = walker_concrete_ref_object(ctx, w_type_const).unwrap_or(w_type);
     let w_func = walker_concrete_ref_object(ctx, func_const).unwrap_or(w_func);
@@ -23030,7 +23016,8 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     code: &[u8],
     obj: OpRef,
     concrete_obj: pyre_object::PyObjectRef,
-    name: &str,
+    name_const: OpRef,
+    name_obj: pyre_object::PyObjectRef,
     w_type: pyre_object::PyObjectRef,
     map: pyre_interpreter::objspace::std::mapdict::MapRef,
     w_getattr: pyre_object::PyObjectRef,
@@ -23087,9 +23074,7 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     let _descr_map = shape.map;
     let w_get = walker_concrete_ref_object(ctx, get_const).unwrap_or(w_get);
     let w_type = walker_concrete_ref_object(ctx, owner_const).unwrap_or(w_type);
-    let name_obj = pyre_object::unicodeobject::box_str_constant(rustpython_wtf8::Wtf8::new(name))
-        as pyre_object::PyObjectRef;
-    let name_const = ctx.trace_ctx.const_ref(name_obj as i64);
+    let name_obj = super::specialize::live_box_ref(ctx, name_const, name_obj);
     let concrete_obj = super::specialize::live_box_ref(ctx, obj, concrete_obj);
     let attr_ctx = AttributeErrorInlineContext {
         obj,
@@ -23275,7 +23260,7 @@ pub(crate) fn try_walker_inline_setattr_hook<Sym: WalkSym>(
     let Some(concrete_value) = walker_concrete_ref_object(ctx, value) else {
         return Ok(None);
     };
-    let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
+    let Some((name_const, name_obj)) = attribute_name_const(ctx, w_code_ptr, name_idx) else {
         return Ok(None);
     };
     let Some((w_type, _, w_setattr, attr_cell)) =
@@ -23320,13 +23305,7 @@ pub(crate) fn try_walker_inline_setattr_hook<Sym: WalkSym>(
         let w_setattr = pinned_obj(&setattr_pin, w_setattr);
         walker_pin_descriptor_slot(ctx, op.pc, w_setattr, field.quasi_descr())?;
     }
-    let name_obj =
-        pyre_object::unicodeobject::box_str_constant(rustpython_wtf8::Wtf8::new(name.as_str()))
-            as pyre_object::PyObjectRef;
-    let name_pin = residual_call::owner_root_if_gc(name_obj as usize);
-    let name_const = ctx
-        .trace_ctx
-        .const_ref(pinned_obj(&name_pin, name_obj) as i64);
+    let name_obj = super::specialize::live_box_ref(ctx, name_const, name_obj);
     let inlined = try_walker_descend_function_carrier_wrapper(
         ctx,
         op,
@@ -23335,7 +23314,7 @@ pub(crate) fn try_walker_inline_setattr_hook<Sym: WalkSym>(
         &[obj, name_const, value],
         &[
             ConcreteValue::Ref(pinned_obj(&obj_pin, concrete_obj)),
-            ConcreteValue::Ref(pinned_obj(&name_pin, name_obj)),
+            ConcreteValue::Ref(name_obj),
             ConcreteValue::Ref(pinned_obj(&value_pin, concrete_value)),
         ],
         dst,
@@ -27599,13 +27578,13 @@ fn binop_reflected_runs_first(
         return false;
     };
     let Some((lsrc, _)) =
-        (unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_l, forward) })
+        (unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_l, Wtf8::new(forward)) })
     else {
         return false;
     };
-    let Some((rsrc, _)) =
-        (unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_r, reflected) })
-    else {
+    let Some((rsrc, _)) = (unsafe {
+        pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_r, Wtf8::new(reflected))
+    }) else {
         return false;
     };
     if lsrc.is_null() || rsrc.is_null() || std::ptr::eq(lsrc, rsrc) {

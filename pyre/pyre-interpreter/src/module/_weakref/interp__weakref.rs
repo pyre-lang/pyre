@@ -2693,7 +2693,11 @@ mod tests {
         unsafe {
             for tp in [weakproxy, callable] {
                 for name in ["__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__"] {
-                    let (source, _) = crate::baseobjspace::lookup_where_pair(tp, name).unwrap();
+                    let (source, _) = crate::baseobjspace::lookup_where_pair(
+                        tp,
+                        rustpython_wtf8::Wtf8::new(name),
+                    )
+                    .unwrap();
                     assert!(std::ptr::eq(source, tp));
                 }
                 // Forwarded ops should land on both typedefs.

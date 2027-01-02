@@ -8087,7 +8087,7 @@ pub extern "C" fn bh_load_global_fn(
     if !w_globals.is_null() {
         match pyre_interpreter::baseobjspace::finditem_str_named(
             w_globals,
-            varname,
+            rustpython_wtf8::Wtf8::new(varname),
             code_roots.get(code_slot),
             idx,
         ) {
@@ -8111,7 +8111,7 @@ pub extern "C" fn bh_load_global_fn(
             if !w_dict.is_null() {
                 match pyre_interpreter::baseobjspace::finditem_str_named(
                     w_dict,
-                    varname,
+                    rustpython_wtf8::Wtf8::new(varname),
                     code_roots.get(code_slot),
                     idx,
                 ) {
@@ -8332,7 +8332,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
 /// residual call.
 ///
 /// Mirrors the interpreter `eval.rs` `load_attr` / `load_method` getattr
-/// fallback (`baseobjspace::getattr_str`): returns the (possibly bound)
+/// fallback (`space.getattr`): returns the (possibly bound)
 /// attribute.  For the method form the codewriter pushes the result plus
 /// a `PY_NULL` self-slot; the bound method already carries `self`, so the
 /// following `CALL` (`eval.rs`'s `PyFrame::call`) invokes it with
@@ -8344,13 +8344,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
 /// HLOp's name operand to (`flatten_constant_operand` → `box_str_constant`),
 /// the same interned-name ABI as `_pure_lookup_where_with_method_cache`.
 pub extern "C" fn bh_getattr_fn(obj: PyObjectRef, w_name: PyObjectRef) -> PyObjectRef {
-    // A lone surrogate is not a `&str` key. `getattr` is the existing
-    // object-name path, which already declines to the surrogate lookup.
-    let res = match unsafe { pyre_object::unicodeobject::w_str_get_value_opt(w_name) } {
-        Some(name) => pyre_interpreter::baseobjspace::getattr_str(obj, name),
-        None => pyre_interpreter::baseobjspace::getattr(obj, w_name),
-    };
-    match res {
+    match pyre_interpreter::baseobjspace::getattr(obj, w_name) {
         Ok(w_value) => w_value,
         Err(mut err) => {
             publish_residual_call_error(err);
@@ -8415,7 +8409,7 @@ pub extern "C" fn bh_load_attr_fn(
 /// STORE_ATTR residual (`store_attr` HLOp → `residual_call_ir_v`).  The
 /// symmetric counterpart of [`bh_load_attr_fn`]: resolves the attribute
 /// name from the resume frame's code object via `name_idx` and runs the
-/// generic `setattr_str` (may invoke user `__setattr__` → `MayForce`).
+/// generic `space.setattr` (may invoke user `__setattr__` → `MayForce`).
 /// Void result; an exception is published through
 /// `BH_LAST_EXC_VALUE` for the trailing `GuardNoException`.
 pub extern "C" fn bh_store_attr_fn(
@@ -8451,7 +8445,7 @@ pub extern "C" fn bh_store_attr_fn(
 /// DELETE_ATTR residual (`delete_attr` HLOp → `residual_call_ir_v`).
 /// Resolves the `co_names` name through the jitcode's own code object
 /// (same invariant as `bh_store_attr_fn`) and runs `del obj.name` through
-/// `baseobjspace::delattr_str`.  A user `__delattr__` may run Python
+/// `space.delattr`.  A user `__delattr__` may run Python
 /// (`MayForce`); on error the exception is published through
 /// `BH_LAST_EXC_VALUE` for the trailing `GuardNoException`.
 pub extern "C" fn bh_delete_attr_fn(obj: PyObjectRef, w_code_ptr: PyObjectRef, name_idx: i64) {
@@ -8465,8 +8459,8 @@ pub extern "C" fn bh_delete_attr_fn(obj: PyObjectRef, w_code_ptr: PyObjectRef, n
     if idx >= code.names.len() {
         return;
     }
-    let name = code.names.as_slice()[idx].as_ref();
-    if let Err(mut err) = pyre_interpreter::baseobjspace::delattr_str(obj, name) {
+    let w_name = unsafe { pyre_interpreter::pycode::w_code_getname_w(w_code_ptr, idx) };
+    if let Err(mut err) = pyre_interpreter::baseobjspace::delattr(obj, w_name) {
         publish_residual_call_error(err);
     }
 }

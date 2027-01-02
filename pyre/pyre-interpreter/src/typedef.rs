@@ -5847,16 +5847,7 @@ fn module_descr_getattribute(args: &[PyObjectRef]) -> Result<PyObjectRef, crate:
     // `text_wtf8_w` can collect (`expect_str` / `to_exc_object`);
     // `gct_direct_call` roots the live module and name (`shadowstack.py`).
     let name = crate::baseobjspace::text_wtf8_w(roots.get(base + 1))?;
-    match name.as_str() {
-        Ok(s) => crate::baseobjspace::module_getattribute(roots.get(module_slot), s),
-        Err(_) => unsafe {
-            crate::baseobjspace::module_getattribute_wtf8(
-                roots.get(module_slot),
-                roots.get(base + 1),
-                name,
-            )
-        },
-    }
+    crate::baseobjspace::module_getattribute(roots.get(module_slot), roots.get(base + 1), name)
 }
 
 /// module.py `Module.descr_module__dir__`.
@@ -15339,8 +15330,9 @@ fn union_getattribute_method(args: &[PyObjectRef]) -> crate::PyResult {
             "descriptor '__getattribute__' requires a 'types.UnionType' object",
         ));
     }
-    let name = pyre_object::with_roots!(self_ => crate::baseobjspace::text_w(args.get(1).copied().unwrap_or_else(pyre_object::w_none)))?;
-    crate::baseobjspace::object_getattribute(self_, name)
+    let mut w_name = args.get(1).copied().unwrap_or_else(pyre_object::w_none);
+    let name = pyre_object::with_roots!(self_, w_name => crate::baseobjspace::text_w(w_name))?;
+    crate::baseobjspace::object_getattribute(self_, w_name, Wtf8::new(name))
 }
 
 /// `typing.Union.__name__` / `__qualname__` — the shared 3.14 runtime
@@ -17086,12 +17078,7 @@ fn init_type_type(ns: PyObjectRef) {
                         return Err(crate::PyError::type_error("attribute name must be string"));
                     }
                     let name = pyre_object::w_str_get_wtf8(args[1]);
-                    match name.as_str() {
-                        Ok(s) => crate::baseobjspace::object_setattr(args[0], s, args[2]),
-                        Err(_) => crate::baseobjspace::object_setattr_surrogate(
-                            args[0], args[1], name, args[2],
-                        ),
-                    }
+                    crate::baseobjspace::object_setattr(args[0], args[1], name, args[2])
                 },
                 3,
             )
@@ -17119,12 +17106,7 @@ fn init_type_type(ns: PyObjectRef) {
                         )));
                     }
                     let name = pyre_object::w_str_get_wtf8(args[1]);
-                    match name.as_str() {
-                        Ok(s) => crate::baseobjspace::object_delattr(args[0], s),
-                        Err(_) => {
-                            crate::baseobjspace::object_delattr_surrogate(args[0], args[1], name)
-                        }
-                    }
+                    crate::baseobjspace::object_delattr(args[0], args[1], name)
                 },
                 2,
             )
@@ -17193,12 +17175,7 @@ fn init_type_type(ns: PyObjectRef) {
                         return Err(crate::PyError::type_error("attribute name must be string"));
                     }
                     let name = pyre_object::w_str_get_wtf8(args[1]);
-                    match name.as_str() {
-                        Ok(name) => crate::baseobjspace::type_getattribute(w_type, name),
-                        Err(_) => crate::baseobjspace::object_getattribute_surrogate(
-                            w_type, args[1], name,
-                        ),
-                    }
+                    crate::baseobjspace::type_getattribute(w_type, args[1], name)
                 },
                 2,
             )
@@ -17429,7 +17406,10 @@ fn init_type_type(ns: PyObjectRef) {
                 let w_type = pyre_object::gc_roots::shadow_stack_get(base);
                 pyre_object::gc_hook::try_gc_write_barrier(w_type as pyre_object::gc_hook::GCREF);
                 pyre_object::w_type_set_abstract(w_type, abstract_);
-                crate::baseobjspace::mutated(w_type, "__abstractmethods__");
+                crate::baseobjspace::mutated(
+                    w_type,
+                    rustpython_wtf8::Wtf8::new("__abstractmethods__"),
+                );
             }
             Ok(pyre_object::w_none())
         },
@@ -17454,7 +17434,10 @@ fn init_type_type(ns: PyObjectRef) {
             {
                 unsafe {
                     pyre_object::w_type_set_abstract(w_type, false);
-                    crate::baseobjspace::mutated(w_type, "__abstractmethods__");
+                    crate::baseobjspace::mutated(
+                        w_type,
+                        rustpython_wtf8::Wtf8::new("__abstractmethods__"),
+                    );
                 }
                 return Ok(pyre_object::w_none());
             }
@@ -17925,7 +17908,7 @@ fn init_type_type(ns: PyObjectRef) {
                     // CPython 3.14 type_set_module clears the compiler's
                     // source-location metadata when the owning module changes.
                     pyre_object::with_roots!(cls => crate::type_dict_delete(cls, "__firstlineno__"));
-                    crate::baseobjspace::mutated(cls, "__module__");
+                    crate::baseobjspace::mutated(cls, rustpython_wtf8::Wtf8::new("__module__"));
                 }
             }
             Ok(pyre_object::w_none())
@@ -18023,7 +18006,7 @@ fn init_type_type(ns: PyObjectRef) {
             }
             unsafe {
                 pyre_object::w_type_set_qualname(w_type, value);
-                crate::baseobjspace::mutated(w_type, "__qualname__");
+                crate::baseobjspace::mutated(w_type, rustpython_wtf8::Wtf8::new("__qualname__"));
             }
             Ok(pyre_object::w_none())
         },
@@ -22535,7 +22518,8 @@ fn init_member_descriptor_type(ns: PyObjectRef) {
                     // adds that on the store path only.
                     None => Err(crate::baseobjspace::raiseattrerror(
                         pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                        slot_name,
+                        PY_NULL,
+                        Wtf8::new(slot_name),
                         pyre_object::PY_NULL,
                         crate::baseobjspace::AttrErrorSite::Get,
                     )),
@@ -28166,28 +28150,17 @@ fn init_object_type(ns: PyObjectRef) {
                     let _roots = pyre_object::gc_roots::push_roots();
                     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(obj);
-                    unsafe {
-                        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                        if pyre_object::is_instance(obj) {
-                            // `w_obj.getrepr(space, '%s object' % fulltypename)`.
-                            let name = crate::baseobjspace::getfulltypename(obj);
-                            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                            let addr = crate::display::repr_gc_addr(obj);
-                            return Ok(pyre_object::w_str_from_wtf8_managed(
-                                crate::display::wtf8_format!(
-                                    "<",
-                                    name,
-                                    format!(" object at {addr}>")
-                                ),
-                            ));
-                        }
-                    }
-                    // For non-instances, delegate to display
+                    // `w_obj.getrepr(space, '%s object' % fulltypename)`.
+                    let name = unsafe {
+                        crate::baseobjspace::getfulltypename(
+                            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                        )
+                    };
                     let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                    Ok(pyre_object::w_str_new_managed(&format!(
-                        "<object at {}>",
-                        crate::display::repr_gc_addr(obj)
-                    )))
+                    let addr = crate::display::repr_gc_addr(obj);
+                    Ok(pyre_object::w_str_from_wtf8_managed(
+                        crate::display::wtf8_format!("<", name, format!(" object at {addr}>")),
+                    ))
                 },
                 1,
                 "($self, /)",
@@ -28422,14 +28395,7 @@ fn init_object_type(ns: PyObjectRef) {
                     // that writes directly to the instance dict, bypassing
                     // any user __setattr__ override.
                     let name = unsafe { pyre_object::w_str_get_wtf8(args[1]) };
-                    match name.as_str() {
-                        Ok(s) => crate::baseobjspace::object_setattr(args[0], s, args[2]),
-                        Err(_) => unsafe {
-                            crate::baseobjspace::object_setattr_surrogate(
-                                args[0], args[1], name, args[2],
-                            )
-                        },
-                    }
+                    crate::baseobjspace::object_setattr(args[0], args[1], name, args[2])
                 },
                 3,
                 "($self, name, value, /)",
@@ -28459,12 +28425,7 @@ fn init_object_type(ns: PyObjectRef) {
                         return Err(crate::PyError::type_error("attribute name must be string"));
                     }
                     let name = unsafe { pyre_object::w_str_get_wtf8(args[1]) };
-                    match name.as_str() {
-                        Ok(s) => crate::baseobjspace::object_delattr(args[0], s),
-                        Err(_) => unsafe {
-                            crate::baseobjspace::object_delattr_surrogate(args[0], args[1], name)
-                        },
-                    }
+                    crate::baseobjspace::object_delattr(args[0], args[1], name)
                 },
                 2,
                 "($self, name, /)",
@@ -28488,14 +28449,7 @@ fn init_object_type(ns: PyObjectRef) {
                         return Err(crate::PyError::type_error("attribute name must be string"));
                     }
                     let name = unsafe { pyre_object::w_str_get_wtf8(args[1]) };
-                    match name.as_str() {
-                        Ok(s) => crate::baseobjspace::object_getattribute(args[0], s),
-                        Err(_) => unsafe {
-                            crate::baseobjspace::object_getattribute_surrogate(
-                                args[0], args[1], name,
-                            )
-                        },
-                    }
+                    crate::baseobjspace::object_getattribute(args[0], args[1], name)
                 },
                 2,
                 "($self, name, /)",
@@ -38778,12 +38732,7 @@ fn count_descr_getattribute(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
         return Err(crate::PyError::type_error("attribute name must be string"));
     }
     let name = unsafe { pyre_object::w_str_get_wtf8(name_obj) };
-    match name.as_str() {
-        Ok(name) => crate::baseobjspace::object_getattribute(obj, name),
-        Err(_) => unsafe {
-            crate::baseobjspace::object_getattribute_surrogate(obj, name_obj, name)
-        },
-    }
+    crate::baseobjspace::object_getattribute(obj, name_obj, name)
 }
 
 fn init_count_type(ns: PyObjectRef) {

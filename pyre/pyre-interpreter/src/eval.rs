@@ -3509,7 +3509,7 @@ impl NamespaceOpcodeHandler for PyFrame {
             if let Some(value) = pyre_object::with_roots!(w_locals =>
                 crate::baseobjspace::finditem_str_named(
                     w_locals,
-                    name,
+                    Wtf8::new(name),
                     self.getcode_w(),
                     nameindex,
                 )
@@ -3718,7 +3718,7 @@ impl NamespaceOpcodeHandler for PyFrame {
             && let Some(value) = pyre_object::with_roots!(w_globals =>
                 crate::baseobjspace::finditem_str_named(
                     w_globals,
-                    varname,
+                    Wtf8::new(varname),
                     unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getcode_w(),
                     nameindex,
                 )
@@ -3739,7 +3739,7 @@ impl NamespaceOpcodeHandler for PyFrame {
                 && let Some(value) = pyre_object::with_roots!(w_dict =>
                     crate::baseobjspace::finditem_str_named(
                         w_dict,
-                        varname,
+                        Wtf8::new(varname),
                         unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getcode_w(),
                         nameindex,
                     )
@@ -6719,7 +6719,9 @@ impl OpcodeStepExecutor for PyFrame {
     // For non-instances (modules etc.), pushes [attr, NULL].
     // The default trait impl always pushes [attr, NULL], which is what
     // the JIT tracer uses — no runtime branch in the shared path.
-    fn load_method(&mut self, name: &str) -> Result<(), PyError> {
+    fn load_method_cached(&mut self, name: &str, nameindex: usize) -> Result<(), PyError> {
+        // callmethod.py LOAD_METHOD `w_name = f.getname_w(nameindex)`.
+        let w_name = unsafe { crate::pycode::w_code_getname_w(self.getcode_w(), nameindex) };
         let obj = self.pop();
         // callmethod.py:60-78 fast method path: a plain method descriptor in
         // the class, nothing shadowing it in the instance, on a type that uses
@@ -6734,6 +6736,8 @@ impl OpcodeStepExecutor for PyFrame {
         let roots = pyre_object::gc_roots::push_roots();
         let obj_slot = roots.base();
         let _ = roots.pin_root(obj);
+        let name_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_name);
         let anchor = FrameAnchor::new(self);
         if let Some((_, _, w_descr)) =
             unsafe { crate::baseobjspace::load_method_fast_path(roots.get(obj_slot), name) }
@@ -6743,7 +6747,10 @@ impl OpcodeStepExecutor for PyFrame {
             live.push(roots.get(obj_slot));
             return Ok(());
         }
-        let attr = crate::baseobjspace::getattr_str(roots.get(obj_slot), name)?;
+        let attr = crate::baseobjspace::getattr(
+            roots.get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(name_slot),
+        )?;
         let attr_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(attr);
         // LOOKUP_METHOD pushes (attr, null_or_self): the resolved attribute
@@ -6758,10 +6765,6 @@ impl OpcodeStepExecutor for PyFrame {
         live.push(pyre_object::gc_roots::shadow_stack_get(attr_slot));
         live.push(bound);
         Ok(())
-    }
-
-    fn load_method_cached(&mut self, name: &str, _nameindex: usize) -> Result<(), PyError> {
-        OpcodeStepExecutor::load_method(self, name)
     }
 
     fn load_special(&mut self, name: &str) -> Result<(), PyError> {
@@ -6833,7 +6836,13 @@ impl OpcodeStepExecutor for PyFrame {
     fn store_attr_cached(&mut self, name: &str, nameindex: usize) -> Result<(), PyError> {
         // pyopcode.py:920 `if not jit.we_are_jitted():` — positive form.
         if majit_metainterp::jit::we_are_jitted() {
-            return OpcodeStepExecutor::store_attr(self, name);
+            let w_name = unsafe { crate::pycode::w_code_getname_w(self.getcode_w(), nameindex) };
+            let mut obj = self.pop_value()?;
+            let mut value = self.pop_value()?;
+            pyre_object::with_roots!(
+                obj, value => crate::baseobjspace::setattr(obj, w_name, value)
+            )?;
+            return Ok(());
         }
         // pyopcode.py:918-919 — obj is the top of stack, value below it.
         // Graceful underflow like `opcode_store_attr` (`shared_opcode.rs`)
@@ -7124,8 +7133,13 @@ impl OpcodeStepExecutor for PyFrame {
         Ok(())
     }
 
-    fn delete_attr_cached(&mut self, name: &str, _nameindex: usize) -> Result<(), PyError> {
-        OpcodeStepExecutor::delete_attr(self, name)
+    /// pyopcode.py `DELETE_ATTR`: `space.delattr(w_obj, w_attributename)` with
+    /// the `getname_w` object.
+    fn delete_attr_cached(&mut self, _name: &str, nameindex: usize) -> Result<(), PyError> {
+        let w_name = unsafe { crate::pycode::w_code_getname_w(self.getcode_w(), nameindex) };
+        let mut obj = self.pop();
+        pyre_object::with_roots!(obj => crate::baseobjspace::delattr(obj, w_name))?;
+        Ok(())
     }
 
     // ── set_update ──

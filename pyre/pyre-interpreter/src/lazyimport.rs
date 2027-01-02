@@ -2,6 +2,7 @@
 //! `import.c` `_PyImport_LazyImportModuleLevelObject`).
 
 use pyre_object::*;
+use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
 use crate::pyframe::PyFrame;
 use crate::typedef::make_new_descr;
@@ -823,7 +824,7 @@ pub fn maybe_reify_str(
 /// gh-144957: give module `__getattr__` a chance before resolving.
 pub fn module_getattro_lazy(
     module: PyObjectRef,
-    name: &str,
+    name: &Wtf8,
     mut placeholder: PyObjectRef,
     mut dict: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -836,7 +837,7 @@ pub fn module_getattro_lazy(
             maybe_reify_str(getattr, "__getattr__", dict)
         })?;
         match pyre_object::with_roots!(dict, placeholder => {
-            crate::call::call_function_impl_result(getattr, &[w_str_new(name)])
+            crate::call::call_function_impl_result(getattr, &[w_str_from_wtf8_managed_borrowed(name)])
         }) {
             Ok(result) => return Ok(result),
             Err(e) if e.kind == crate::PyErrorKind::AttributeError => {}
@@ -844,11 +845,12 @@ pub fn module_getattro_lazy(
         }
     }
     if is_resolving(placeholder) {
-        return Err(crate::PyError::attribute_error(format!(
-            "module has no attribute '{name}'"
-        )));
+        let mut message = Wtf8Buf::from_string("module has no attribute '".to_string());
+        message.push_wtf8(name);
+        message.push_wtf8(Wtf8::new("'"));
+        return Err(crate::PyError::attribute_error(message));
     }
-    reify(placeholder, w_str_new(name), dict)
+    reify(placeholder, w_str_from_wtf8_managed_borrowed(name), dict)
 }
 
 /// `lazyimportobject.c _PyLazyImport_LoadChild`.
@@ -933,7 +935,7 @@ pub fn load_lazy_import_child(
 #[majit_macros::dont_look_inside]
 pub fn try_load_lazy_submodule(
     mut module: PyObjectRef,
-    attr_name: &str,
+    attr_name: &Wtf8,
     suppress: bool,
 ) -> Result<Option<PyObjectRef>, crate::PyError> {
     if unsafe { !is_module(module) } {
@@ -973,7 +975,7 @@ pub fn try_load_lazy_submodule(
     };
     let pending_set_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(pending_set);
-    let Some(source) = crate::baseobjspace::finditem_str(
+    let Some(source) = crate::baseobjspace::finditem_str_wtf8(
         pyre_object::gc_roots::shadow_stack_get(pending_set_slot),
         &attr_s,
     )?
@@ -982,8 +984,10 @@ pub fn try_load_lazy_submodule(
     };
     let source_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(source);
-    let full_s = format!("{mod_name_s}.{attr_s}");
-    let mut full_name = w_str_new(&full_s);
+    let mut full_s = Wtf8Buf::from_string(mod_name_s.clone());
+    full_s.push_char('.');
+    full_s.push_wtf8(attr_name);
+    let mut full_name = w_str_from_wtf8_managed(full_s.clone());
     let full_name_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(full_name);
     dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
@@ -992,27 +996,31 @@ pub fn try_load_lazy_submodule(
     let load_child =
         !unsafe { is_none(source) } && !suppress && (is_lazy_import_active(source) || no_getattr);
     full_name = pyre_object::gc_roots::shadow_stack_get(full_name_slot);
-    let load_result = if load_child {
-        let source = pyre_object::gc_roots::shadow_stack_get(source_slot);
-        load_lazy_import_child(source, full_name)
-    } else {
-        match crate::importing::sys_modules_entry(&full_s) {
-            Some(loaded) if unsafe { !is_none(loaded) } => Ok(loaded),
-            _ => {
-                full_name = pyre_object::gc_roots::shadow_stack_get(full_name_slot);
-                find_and_load_lazy_submodule(full_name)
+    let load_result =
+        if load_child {
+            let source = pyre_object::gc_roots::shadow_stack_get(source_slot);
+            load_lazy_import_child(source, full_name)
+        } else {
+            match attr_name.as_str().ok().and_then(|attr| {
+                crate::importing::sys_modules_entry(&format!("{mod_name_s}.{attr}"))
+            }) {
+                Some(loaded) if unsafe { !is_none(loaded) } => Ok(loaded),
+                _ => {
+                    full_name = pyre_object::gc_roots::shadow_stack_get(full_name_slot);
+                    find_and_load_lazy_submodule(full_name)
+                }
             }
-        }
-    };
+        };
     match load_result {
         Err(mut e) => {
             let e_slot = e.pin(&roots);
-            if let Some(loaded) = crate::importing::sys_modules_entry(&full_s)
-                && unsafe { !is_none(loaded) }
+            if let Some(loaded) = attr_name.as_str().ok().and_then(|attr| {
+                crate::importing::sys_modules_entry(&format!("{mod_name_s}.{attr}"))
+            }) && unsafe { !is_none(loaded) }
             {
                 let loaded_slot = pyre_object::gc_roots::shadow_stack_len();
                 let _ = pyre_object::gc_roots::pin_root(loaded);
-                let key = w_str_new(&attr_s);
+                let key = w_str_from_wtf8_managed_borrowed(&attr_s);
                 let key_slot = pyre_object::gc_roots::shadow_stack_len();
                 let _ = pyre_object::gc_roots::pin_root(key);
                 dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
@@ -1022,12 +1030,12 @@ pub fn try_load_lazy_submodule(
                     pyre_object::gc_roots::shadow_stack_get(loaded_slot),
                 );
                 let pending_set = pyre_object::gc_roots::shadow_stack_get(pending_set_slot);
-                if crate::baseobjspace::finditem_str(pending_set, &attr_s)
+                if crate::baseobjspace::finditem_str_wtf8(pending_set, &attr_s)
                     .ok()
                     .flatten()
                     .is_none()
                 {
-                    let key = w_str_new(&attr_s);
+                    let key = w_str_from_wtf8_managed_borrowed(&attr_s);
                     let key_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(key);
                     let _ = crate::baseobjspace::setitem(
@@ -1049,7 +1057,7 @@ pub fn try_load_lazy_submodule(
             if initializing {
                 return Ok(Some(pyre_object::gc_roots::shadow_stack_get(mod_slot)));
             }
-            let key = w_str_new(&attr_s);
+            let key = w_str_from_wtf8_managed_borrowed(&attr_s);
             let key_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(key);
             crate::baseobjspace::setitem(
@@ -1057,7 +1065,7 @@ pub fn try_load_lazy_submodule(
                 pyre_object::gc_roots::shadow_stack_get(key_slot),
                 pyre_object::gc_roots::shadow_stack_get(mod_slot),
             )?;
-            let key = w_str_new(&attr_s);
+            let key = w_str_from_wtf8_managed_borrowed(&attr_s);
             let key_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(key);
             dict_pop_discard(
@@ -1192,7 +1200,7 @@ fn lazy_modules_add(mut name: PyObjectRef) -> Result<Option<PyObjectRef>, crate:
                 let mut spec = spec;
                 if unsafe { crate::objspace::std::mapdict::has_mapdict_storage(spec) } {
                     loaded = match pyre_object::with_roots!(spec => {
-                        crate::baseobjspace::getdictvalue(spec, "_initializing")
+                        crate::baseobjspace::getdictvalue(spec, Wtf8::new("_initializing"))
                     })? {
                         None => true,
                         Some(init) => is_w(init, w_bool_from(false)),
@@ -1931,9 +1939,13 @@ fn lazy_import_descr_getattro(args: &[PyObjectRef]) -> Result<PyObjectRef, crate
             "descriptor '__getattribute__' requires a 'lazy_import' object",
         ));
     }
-    let name_s = str_value(name).unwrap_or("");
+    let name_s = if unsafe { is_str(name) } {
+        unsafe { pyre_object::w_str_get_wtf8(name) }
+    } else {
+        Wtf8::new("")
+    };
     match pyre_object::with_roots!(name, self_ => {
-        crate::baseobjspace::object_getattribute(self_, name_s)
+        crate::baseobjspace::object_getattribute(self_, name, name_s)
     }) {
         Ok(v) => Ok(v),
         Err(e) if e.kind == crate::PyErrorKind::AttributeError => {

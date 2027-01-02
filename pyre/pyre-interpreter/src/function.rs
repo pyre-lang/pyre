@@ -4216,35 +4216,26 @@ pub unsafe fn descr_method_repr(obj: PyObjectRef) -> Result<PyObjectRef, crate::
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn descr_method_getattribute(
     obj: PyObjectRef,
-    name: PyObjectRef,
+    mut w_name: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
     let obj = require_method(obj, "__getattribute__")?;
-    if !unsafe { pyre_object::is_str(name) } {
+    if !unsafe { pyre_object::is_str(w_name) } {
         return Err(crate::PyError::type_error("attribute name must be string"));
     }
-    // The first lookup collects, so the name is held as its string object and
-    // its text is read again for the fall-back.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let operands =
-        pyre_object::gc_roots::pin_roots(&[unsafe { pyre_object::w_method_get_func(obj) }, name]);
-    let text = || {
-        unsafe {
-            pyre_object::w_str_get_value_opt(pyre_object::gc_roots::shadow_stack_get(operands + 1))
-        }
-        .ok_or_else(|| crate::PyError::type_error("attribute name must be string"))
-    };
-    let name = text()?;
+    let mut function = unsafe { pyre_object::w_method_get_func(obj) };
     // function.py _Method.descr_method_getattribute — method attributes win,
     // except `__doc__`; an AttributeError falls back to the wrapped function.
+    let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
     if name != "__doc__" {
-        match crate::baseobjspace::object_getattribute(obj, name) {
+        match pyre_object::with_roots!(function, w_name => {
+            crate::baseobjspace::object_getattribute(obj, w_name, name)
+        }) {
             Ok(value) => return Ok(value),
             Err(err) if err.kind == crate::PyErrorKind::AttributeError => {}
             Err(err) => return Err(err),
         }
     }
-    let name = text()?;
-    crate::baseobjspace::getattr_str(pyre_object::gc_roots::shadow_stack_get(operands), name)
+    crate::baseobjspace::getattr(function, w_name)
 }
 
 #[inline]

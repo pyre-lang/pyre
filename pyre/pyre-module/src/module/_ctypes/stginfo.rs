@@ -190,7 +190,7 @@ pub(super) fn stginfo_set(mut cls: PyObjectRef, mut info: PyObjectRef) {
     pyre_object::with_roots!(cls, info => {
         if pyre_interpreter::type_dict_store(cls, STGINFO_KEY, info) {
             pyre_object::gc_hook::try_gc_write_barrier(cls as pyre_object::gc_hook::GCREF);
-            unsafe { pyre_interpreter::baseobjspace::mutated(cls, STGINFO_KEY) };
+            unsafe { pyre_interpreter::baseobjspace::mutated(cls, rustpython_wtf8::Wtf8::new(STGINFO_KEY)) };
         }
     });
 }

@@ -9175,7 +9175,7 @@ pub fn import_from(mut module: PyObjectRef, name: &str) -> Result<PyObjectRef, c
             }
             // `_PyEval_ImportFrom` uses `PyObject_GetOptionalAttr` → `_Py_module_getattro_impl(..., suppress=1)`.
             if let Some(loaded) = pyre_object::with_roots!(module => {
-                crate::lazyimport::try_load_lazy_submodule(module, name, true)
+                crate::lazyimport::try_load_lazy_submodule(module, Wtf8::new(name), true)
             })? {
                 return Ok(loaded);
             }
@@ -9811,7 +9811,7 @@ mod tests {
             Ok(pyre_object::w_bool_from(true))
         });
         crate::type_dict_store(spec_cls, "_initializing", descr);
-        unsafe { crate::baseobjspace::mutated(spec_cls, "_initializing") };
+        unsafe { crate::baseobjspace::mutated(spec_cls, Wtf8::new("_initializing")) };
         let spec = pyre_object::objectobject::w_instance_new(spec_cls);
         let dict = unsafe { pyre_object::w_module_get_w_dict(module) };
         unsafe { pyre_object::w_dict_setitem_str(dict, "__spec__", spec) };

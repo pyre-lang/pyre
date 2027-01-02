@@ -3,6 +3,8 @@
 # pyre-check: pypy-diverges[AssertionError]: an accessor's AttributeError gets no name and obj
 """AttributeError from an inlined accessor keeps the looked-up name and the receiver."""
 
+import types
+
 try:
     import pypyjit
 
@@ -301,6 +303,90 @@ def exact_property_loop():
             assert v == "v"
 
 
+class Slots:
+    __slots__ = ("x",)
+
+
+def cold_miss_after_a_compiled_loop():
+    """A receiver without the attribute leaves the compiled access in the middle."""
+    plain = types.ModuleType("plain")
+    hooked = types.ModuleType("hooked")
+    hooked.__getattr__ = lambda name: "hook:" + name
+    missing = types.ModuleType("missing")
+    plain.x = hooked.x = 1
+    slots = Slots()
+
+    def read(objs, name):
+        r = None
+        for o in objs:
+            try:
+                r = getattr(o, name)
+            except AttributeError as e:
+                r = (str(e), e.name)
+        return r
+
+    def store(names):
+        r = None
+        for name in names:
+            try:
+                setattr(slots, name, 1)
+            except AttributeError as e:
+                r = (str(e), e.name)
+        return r
+
+    def remove(names):
+        r = None
+        for name in names:
+            slots.x = 1
+            try:
+                delattr(slots, name)
+            except AttributeError as e:
+                r = (str(e), e.name)
+        return r
+
+    warm = [plain] * 2000
+    assert read(warm + [missing] * 3, "x") == ("module 'missing' has no attribute 'x'", "x")
+    assert read(warm, "x") == 1
+    assert read([hooked] * 2000 + [missing, hooked], "x") == 1
+    del hooked.x
+    assert read(warm + [hooked] * 3, "x") == "hook:x"
+    no_slot = (
+        "'Slots' object has no attribute 'y' and no __dict__ for setting new attributes",
+        "y",
+    )
+    assert store(["x"] * 2000 + ["y"] * 3) == no_slot
+    assert remove(["x"] * 2000 + ["y"] * 3) == no_slot
+
+    # A lone surrogate is a name like any other.
+    lone = "a\udc80"
+    setattr(plain, lone, 2)
+    setattr(hooked, lone, 3)
+    warm = [plain] * 2000
+    assert read(warm, lone) == 2
+    no_lone = ("module 'missing' has no attribute 'a\udc80'", lone)
+    assert read(warm + [missing] * 3, lone) == no_lone
+    delattr(hooked, lone)
+    assert read(warm + [hooked] * 3, lone) == "hook:" + lone
+    no_slot = (
+        "'Slots' object has no attribute 'a\udc80' and no __dict__ for setting new attributes",
+        lone,
+    )
+    assert store(["x"] * 2000 + [lone] * 3) == no_slot
+    assert remove(["x"] * 2000 + [lone] * 3) == no_slot
+
+    class Default:
+        __getattribute__ = object.__getattribute__
+
+    default = Default()
+    default.x = 4
+    setattr(default, lone, 5)
+    empty = Default()
+    for name, value in (("x", 4), (lone, 5)):
+        assert read([default] * 2000, name) == value
+        absent = (f"'Default' object has no attribute '{name}'", name)
+        assert read([default] * 2000 + [empty] * 3, name) == absent
+
+
 data_loop()
 nondatadescr_loop()
 class_nondatadescr_loop()
@@ -313,4 +399,5 @@ looping_data_loop()
 named_stays_loop()
 value_error_loop()
 exact_property_loop()
+cold_miss_after_a_compiled_loop()
 print("OK")

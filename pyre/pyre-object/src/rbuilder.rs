@@ -810,6 +810,13 @@ pub mod rbuilder_runtime {
         ll_build(builder as i64, STR_ITEM_SIZE) as crate::PyObjectRef
     }
 
+    /// Residual `ll_getlength`
+    /// (`rbuilder.py AbstractStringBuilderRepr.rtype_method_getlength`), the
+    /// target of the front's `__majit_stringbuilder_getlength` marker.
+    pub extern "C" fn jit_ll_getlength(builder: crate::PyObjectRef) -> i64 {
+        ll_getlength(builder as i64)
+    }
+
     /// `ll_append_res0(ll_builder, ll_str)` = `_ll_append(ll_builder, ll_str, 0,
     /// len(ll_str.chars))` (`rbuilder.py`). The `dont_look_inside` residual
     /// target the codewriter binds when an append cannot be inlined; mutates the

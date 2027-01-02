@@ -211,14 +211,14 @@ pub(crate) unsafe fn iobase_getdict(obj: PyObjectRef) -> PyObjectRef {
 /// `obj` must be a payload [`is_iobase`] recognises.
 pub(crate) unsafe fn iobase_getdictvalue(
     obj: PyObjectRef,
-    attr: &str,
+    attr: &rustpython_wtf8::Wtf8,
 ) -> Result<Option<PyObjectRef>, crate::PyError> {
     unsafe {
         let w_dict = iobase_read_dict(obj);
         if w_dict.is_null() {
             return Ok(None);
         }
-        crate::baseobjspace::finditem_str(w_dict, attr)
+        crate::baseobjspace::finditem_str_wtf8(w_dict, attr)
     }
 }
 
@@ -309,7 +309,11 @@ pub(crate) fn iobase_set_internal_closed(
     obj: PyObjectRef,
     closed: bool,
 ) -> Result<(), crate::PyError> {
-    if crate::baseobjspace::setdictvalue(obj, "__iobase_closed__", w_bool_from(closed))? {
+    if crate::baseobjspace::setdictvalue(
+        obj,
+        rustpython_wtf8::Wtf8::new("__iobase_closed__"),
+        w_bool_from(closed),
+    )? {
         Ok(())
     } else {
         Err(crate::PyError::runtime_error(

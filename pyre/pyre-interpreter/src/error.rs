@@ -2244,10 +2244,14 @@ impl PyError {
     /// a failed attribute lookup, carrying the failed attribute `name`
     /// and the `obj` it was looked up on so `e.name` / `e.obj` read back
     /// once the instance is materialised (Python 3.10+).
+    ///
+    /// `error.py oefmt_attribute_error` takes the caller's `w_name`. A caller
+    /// that holds only the text passes null and gets a new string.
     pub fn attribute_error_with_context(
         msg: impl Into<Wtf8Buf>,
         w_obj: PyObjectRef,
-        name: &str,
+        w_name: PyObjectRef,
+        name: &Wtf8,
     ) -> Self {
         let mut err = Self::new(PyErrorKind::AttributeError, msg);
         // `w_obj` lives only in this Rust argument. `w_str_new_managed`
@@ -2261,7 +2265,11 @@ impl PyError {
             let _ = pyre_object::gc_roots::pin_root(w_obj);
         }
         let err_slot = err.pin(&_roots);
-        let w_name = pyre_object::w_str_new_managed(name);
+        let w_name = if w_name.is_null() {
+            pyre_object::w_str_from_wtf8_managed_borrowed(name)
+        } else {
+            w_name
+        };
         err.reload(&_roots, err_slot);
         err.set_w_name_context(w_name);
         err.set_w_obj_context(if w_obj.is_null() {
@@ -8553,7 +8561,12 @@ mod tests {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         let obj = pyre_object::w_list_new(vec![]);
-        let mut err = PyError::attribute_error_with_context("missing", obj, "absent");
+        let mut err = PyError::attribute_error_with_context(
+            "missing",
+            obj,
+            pyre_object::PY_NULL,
+            rustpython_wtf8::Wtf8::new("absent"),
+        );
         assert!(!err.w_obj_context.is_null());
         assert!(!err.w_name_context.is_null());
         let exc = err.to_exc_object();

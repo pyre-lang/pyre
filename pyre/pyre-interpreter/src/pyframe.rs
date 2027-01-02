@@ -7740,10 +7740,18 @@ pub(crate) fn setitem_str_object(
     name: &str,
     value: PyObjectRef,
 ) -> Result<(), crate::PyError> {
+    setitem_str_object_wtf8(w_obj, rustpython_wtf8::Wtf8::new(name), value)
+}
+
+pub(crate) fn setitem_str_object_wtf8(
+    w_obj: PyObjectRef,
+    name: &rustpython_wtf8::Wtf8,
+    value: PyObjectRef,
+) -> Result<(), crate::PyError> {
     // `objspace.py newtext`: one copy into the new `_utf8`. The allocation
     // does not collect, and a pin can wait for another thread's collection,
     // so `name` is copied before the first pin.
-    let w_key = pyre_object::w_str_from_wtf8_managed_borrowed(rustpython_wtf8::Wtf8::new(name));
+    let w_key = pyre_object::w_str_from_wtf8_managed_borrowed(name);
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_obj, w_key, value]);
     crate::baseobjspace::setitem(roots.get(base), roots.get(base + 1), roots.get(base + 2))

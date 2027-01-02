@@ -2753,7 +2753,7 @@ fn metaclass_call_override_lookup(
     // defining-class half is the cheap guard, so it runs before the value
     // half's second residual walk (avoided on the common fast path).
     let Some(where_defined) = (unsafe {
-        crate::baseobjspace::lookup_where_class_uncached(metaclass.as_ptr(), "__call__")
+        crate::baseobjspace::lookup_where_class_uncached(metaclass.as_ptr(), Wtf8::new("__call__"))
     }) else {
         return Ok(None);
     };
@@ -2761,7 +2761,10 @@ fn metaclass_call_override_lookup(
         return Ok(None);
     }
     let Some(mut call_descr) = (unsafe {
-        crate::baseobjspace::lookup_in_type_where_uncached(metaclass.as_ptr(), "__call__")
+        crate::baseobjspace::lookup_in_type_where_uncached(
+            metaclass.as_ptr(),
+            Wtf8::new("__call__"),
+        )
     }) else {
         return Ok(None);
     };

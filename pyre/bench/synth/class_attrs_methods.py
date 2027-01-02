@@ -1,9 +1,7 @@
 # pyre-check: max-pypy-ratio=2.7
-# The ceiling sits between the two measured states: folded, dynasm reads
-# 1.2x and cranelift 1.3x. Suppressing `builtin_type_getattr` is about 87x.
-# A hot `getattr(type, name)` loop rides along: the read resolves through the
-# class MRO, and without the `builtin_type_getattr` fold it measures 13.1x on
-# its own (0.091s -> 1.190s).
+# A hot `getattr(type, name)` loop rides along: the trace enters
+# `operation.getattr` and the read resolves through the class MRO under the
+# version tag. A residual `getattr` measures 13x on that loop alone.
 N = 152863600
 
 
@@ -34,7 +32,7 @@ class Holder:
 
 
 def hot_type_getattr(n):
-    """Hot `getattr(type, name)`, the `builtin_type_getattr` fold."""
+    """Hot `getattr(type, name)`."""
     s = 0
     i = 0
     while i < n:

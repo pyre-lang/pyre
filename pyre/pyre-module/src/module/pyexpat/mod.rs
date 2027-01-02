@@ -3641,11 +3641,9 @@ mod xmlparser_class {
                     // Not a slot name. Store the raw buffer the way
                     // `object.__setattr__` stores a lone surrogate.
                     let text = unsafe { w_str_get_wtf8(name) };
-                    return unsafe {
-                        pyre_interpreter::baseobjspace::object_setattr_surrogate(
-                            self_obj, name, text, value,
-                        )
-                    };
+                    return pyre_interpreter::baseobjspace::object_setattr(
+                        self_obj, name, text, value,
+                    );
                 };
                 if name_s == "returns_unicode" {
                     return Err(pyre_interpreter::PyError::attribute_error("returns_unicode"));

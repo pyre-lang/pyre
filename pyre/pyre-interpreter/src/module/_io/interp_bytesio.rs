@@ -751,7 +751,10 @@ mod tests {
             assert!(W_BytesIO::from_obj(obj).unwrap().w_dict.is_null());
 
             let value = pyre_object::w_int_new(1);
-            assert!(crate::baseobjspace::setdictvalue(obj, "x", value).unwrap());
+            assert!(
+                crate::baseobjspace::setdictvalue(obj, rustpython_wtf8::Wtf8::new("x"), value)
+                    .unwrap()
+            );
             let inst = W_BytesIO::from_obj(obj).unwrap();
             assert!(!inst.w_dict.is_null());
             assert_eq!(
@@ -775,7 +778,12 @@ mod tests {
             }
             assert_eq!(W_BytesIO::from_obj(obj).unwrap().w_dict, w_dict);
 
-            crate::baseobjspace::object_delattr(obj, "x").unwrap();
+            crate::baseobjspace::object_delattr(
+                obj,
+                pyre_object::PY_NULL,
+                rustpython_wtf8::Wtf8::new("x"),
+            )
+            .unwrap();
             assert!(crate::baseobjspace::getdictvalue_native(obj, "x").is_none());
             assert_eq!(W_BytesIO::from_obj(obj).unwrap().w_dict, w_dict);
         }

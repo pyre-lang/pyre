@@ -66769,6 +66769,153 @@ fn owned_ctor_push_str_move_paints_stringbuilder_and_str() {
     );
 }
 
+/// `let mut s = String::new(); s.push_str(x); if s.is_empty() { .. }; s` with
+/// `reader` as the call between the append and the return: `String::is_empty`
+/// reads the builder's length, and any other `&mut String` callee writes the
+/// buffer in place.
+fn lower_string_new_push_then(
+    name: &str,
+    reader: Value,
+    borrow_kind: &str,
+    reader_ty: Value,
+) -> crate::model::FunctionGraph {
+    let string = string_adt();
+    let word = word_ty();
+    let unit = unit_ty();
+    let borrow = ref_string("Mut");
+    let read_borrow = ref_string(borrow_kind);
+    lower_owned_concat(
+        name,
+        vec![string_decl()],
+        vec![
+            subject_decl(
+                name,
+                1,
+                vec![word.clone()],
+                string.clone(),
+                vec![
+                    local_of(0, &string),
+                    local_of(1, &word),
+                    local_of(2, &string),
+                    local_of(3, &borrow),
+                    local_of(4, &unit),
+                    local_of(5, &read_borrow),
+                    local_of(6, &reader_ty),
+                ],
+                vec![
+                    bb(vec![], call_term(1, vec![], place_of(2, &string), 1, 4)),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(3, &borrow),
+                            ref_rvalue(place_of(2, &string), "Mut"),
+                        )],
+                        call_term(
+                            2,
+                            vec![move_op(place_of(3, &borrow)), copy_op(place_of(1, &word))],
+                            place_of(4, &unit),
+                            2,
+                            4,
+                        ),
+                    ),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(5, &read_borrow),
+                            ref_rvalue(place_of(2, &string), borrow_kind),
+                        )],
+                        call_term(
+                            3,
+                            vec![move_op(place_of(5, &read_borrow))],
+                            place_of(6, &reader_ty),
+                            3,
+                            4,
+                        ),
+                    ),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(0, &string),
+                            use_move(place_of(2, &string)),
+                        )],
+                        json!("Return"),
+                    ),
+                    bb(vec![], json!("UnwindResume")),
+                ],
+            ),
+            string_new_decl(),
+            string_push_str_decl(),
+            reader,
+        ],
+    )
+}
+
+/// `s.is_empty()` between the appends and the return keeps `s` a builder:
+/// `StringBuilder.getlength()` compared with zero. The graph returns what
+/// `ll_build` built, so a residual call of it converts the native `String`.
+#[test]
+fn a_length_read_of_a_string_builder_is_getlength() {
+    let graph = lower_string_new_push_then(
+        "push_then_is_empty",
+        json!({
+            "def_id": 3,
+            "item_meta": str_builder_meta(vec![
+                ident_seg("alloc"),
+                ident_seg("string"),
+                ident_seg("String"),
+                string_impl_seg(),
+                ident_seg("is_empty"),
+            ], false),
+            "signature": mir_json::signature(json!([ref_string("Shared")]), bool_ty()),
+            "body": "Opaque",
+        }),
+        "Shared",
+        bool_ty(),
+    );
+    for leaf in [
+        crate::runtime_names::shims::STRINGBUILDER_NEW,
+        crate::runtime_names::shims::STRINGBUILDER_APPEND,
+        crate::runtime_names::shims::STRINGBUILDER_GETLENGTH,
+        crate::runtime_names::shims::STRINGBUILDER_BUILD,
+    ] {
+        assert!(has_path_leaf(&graph, leaf), "{leaf}: {graph:#?}");
+    }
+    for leaf in ["new", "push_str", "is_empty"] {
+        assert!(!has_path_leaf(&graph, leaf), "{leaf}: {graph:#?}");
+    }
+    assert!(graph.returns_str_for_rust_string(), "{graph:#?}");
+}
+
+/// `String::new()` whose buffer an opaque `fill(&mut s)` writes is that call,
+/// not the constant `""`: the graph returns `s`, and a constant would make
+/// every caller fold the result to the empty string. What it returns is the
+/// native header.
+#[test]
+fn a_string_mutated_in_place_is_not_born_as_the_empty_constant() {
+    let graph = lower_string_new_push_then(
+        "push_then_fill",
+        json!({
+            "def_id": 3,
+            "item_meta": str_builder_meta(vec![ident_seg("fixture"), ident_seg("fill")], true),
+            "signature": mir_json::signature(json!([ref_string("Mut")]), unit_ty()),
+            "body": "Opaque",
+        }),
+        "Mut",
+        unit_ty(),
+    );
+    assert!(has_path_leaf(&graph, "new"), "{graph:#?}");
+    assert!(has_path_leaf(&graph, "fill"), "{graph:#?}");
+    let empty_constant = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(&op.kind, OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.first().is_some_and(|segment| segment == "__str_const"))
+        });
+    assert!(!empty_constant, "{graph:#?}");
+    assert!(!graph.return_is_str, "{graph:#?}");
+}
+
 /// `let buf = Wtf8Buf::from_string(s); return buf` appends nothing, so `buf`
 /// is `s` itself. The same constructor followed by an append is a builder.
 #[test]
@@ -77805,21 +77952,22 @@ fn slice_hash_has_no_residual_rotate_left() {
     );
 }
 
-/// `w_method_new` pins three roots with `for slot in save_point..save_point
-/// + 3`. RPython represents that loop through `builtin_range` and
+/// `gcarray_ref_items` walks the reference array over `0..len`.
+/// RPython represents that loop through `builtin_range` and
 /// `RangeIteratorRepr`; the Rust `core::ops::range::Range<usize>` shell
 /// must therefore be consumed by `front::range_iter`, not enter the
 /// annotator as one shared foreign ClassDef whose `start` field can merge
 /// with unrelated Range instantiations.
 #[test]
-fn method_root_scan_uses_rpython_range_iterator() {
+fn gcarray_ref_items_uses_rpython_range_iterator() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-object.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "pyre_object::function::w_method_new")
-        .expect("lower w_method_new");
+    let graph =
+        crate::test_support::lower_function(llbc, "pyre_object::gc_roots::gcarray_ref_items")
+            .expect("lower gcarray_ref_items");
     let operations: Vec<_> = graph
         .blocks
         .iter()
@@ -77850,7 +77998,7 @@ fn method_root_scan_uses_rpython_range_iterator() {
                 ..
             } if segments == &[crate::runtime_names::shims::RANGE.to_string()]
         )),
-        "w_method_new must route its root scan through RPython builtin_range"
+        "gcarray_ref_items must route its array scan through RPython builtin_range"
     );
     assert!(
         operations.iter().any(|op| matches!(
@@ -77860,7 +78008,32 @@ fn method_root_scan_uses_rpython_range_iterator() {
                 ..
             } if segments == &["__iter_next".to_string()]
         )),
-        "w_method_new must lower the range loop through the native next op"
+        "gcarray_ref_items must lower the range loop through the native next op"
+    );
+}
+
+/// `function._Method.__init__` has no loop. A root scan here makes
+/// `JitPolicy.look_inside_graph` reject the constructor before the
+/// optimizer can virtualize the bound method.
+#[test]
+fn method_constructor_has_no_root_scan() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
+
+    let llbc = crate::test_support::load_ullbc(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-object.ullbc"
+    ));
+    let graph = crate::test_support::lower_function(llbc, "pyre_object::function::w_method_new")
+        .expect("lower w_method_new");
+    assert!(
+        DefaultJitPolicy::new().look_inside_graph(&graph),
+        "{}",
+        graph.dump()
+    );
+    assert!(
+        !graph_calls_leaf(&graph, "try_gc_alloc_nursery_raw"),
+        "{}",
+        graph.dump()
     );
 }
 
@@ -113786,6 +113959,64 @@ fn string_getitem_erases_items_block_list_before_str_view() {
             "getitem recasts the GCREF word onto str; ops={ops:?}"
         );
     }
+}
+
+/// `HighLevelOp.convertvar` passes the original variable when both
+/// representations are StringRepr. An extra `str` here branches on null
+/// in `AbstractStringRepr.ll_str` before entering the attribute lookup.
+#[test]
+fn borrowed_string_actual_to_str_formal_preserves_stringrepr() {
+    let forwarding = lower_interpreter_fn("pyre_interpreter::baseobjspace::getattr_default");
+    let forwarded = graph_ops(&forwarding);
+    let module_name = forwarded
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments
+                .last()
+                .is_some_and(|leaf| leaf == "getattr_str_module_lookup") =>
+            {
+                args.get(2).and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .expect("module lookup receives the forwarded name");
+    if let Some((block, index)) = super::resolve_to_producer_op(&forwarding, module_name) {
+        let producer = &forwarding.block(block).operations[index].kind;
+        assert!(
+            !matches!(producer, OpKind::UnaryOp { op, .. } if op == "str"),
+            "{producer:?}"
+        );
+    }
+    let graph = lower_interpreter_fn("pyre_interpreter::baseobjspace::getattr");
+    let ops = graph_ops(&graph);
+    let name = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "getattr_impl") => {
+                args.get(2).and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .expect("getattr_impl receives the borrowed attribute name");
+    let (block, index) =
+        super::resolve_to_producer_op(&graph, name).expect("attribute name producer");
+    let producer = &graph.block(block).operations[index].kind;
+    assert!(
+        matches!(producer, OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        result_ty: ValueType::Str,
+        ..
+    } if segments.last().is_some_and(|leaf| leaf == "w_str_get_wtf8")),
+        "{producer:?}"
+    );
 }
 
 /// A rust-heap `String` actual passed to an `&str` formal must run

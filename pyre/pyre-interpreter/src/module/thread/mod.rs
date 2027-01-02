@@ -1909,7 +1909,7 @@ mod local_class {
                 let w_parent_init = unsafe {
                     crate::baseobjspace::lookup_where(
                         pyre_object::gc_roots::shadow_stack_get(cls_slot),
-                        "__init__",
+                        rustpython_wtf8::Wtf8::new("__init__"),
                     )
                 }
                 .map(|(w_where, _)| w_where);

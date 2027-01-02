@@ -1,3 +1,6 @@
+# The list-extension driver contributes 201 failures. With setattr traced
+# through the builtin gateway, main enters compiled code and its FOR_ITER
+# exits once at index REPEAT, accounting for the last guard failure.
 # pyre-check: max-pypy-ratio=4
 # The measured reading stays under 4, so the ceiling is 4.
 # At the 100 it was recorded with, the loop never reached the JIT --

@@ -3794,6 +3794,7 @@ enum FunctionPathHighLevel<'a> {
     BuiltinShim(&'static str),
     StringBuilderNew,
     StringBuilderAppend,
+    StringBuilderGetLength,
     StringBuilderBuild,
     Len,
     SliceReverse,
@@ -4041,6 +4042,9 @@ fn function_path_high_level_kind<'a>(
     }
     if segments.len() == 1 && segments[0] == shims::STRINGBUILDER_APPEND {
         return Some(FunctionPathHighLevel::StringBuilderAppend);
+    }
+    if segments.len() == 1 && segments[0] == shims::STRINGBUILDER_GETLENGTH {
+        return Some(FunctionPathHighLevel::StringBuilderGetLength);
     }
     if segments.len() == 1 && segments[0] == shims::STRINGBUILDER_BUILD {
         return Some(FunctionPathHighLevel::StringBuilderBuild);
@@ -4409,19 +4413,24 @@ fn emit_function_path_high_level_op(
                 FlowspaceOp::new("simple_call", vec![bound_method, piece], result),
             ])
         }
-        FunctionPathHighLevel::StringBuilderBuild => {
+        FunctionPathHighLevel::StringBuilderGetLength
+        | FunctionPathHighLevel::StringBuilderBuild => {
+            let method = match kind {
+                FunctionPathHighLevel::StringBuilderGetLength => "getlength",
+                _ => "build",
+            };
             if arg_hls.len() != 1 {
                 return Err(TyperError::message(format!(
-                    "__majit_stringbuilder_build requires exactly one receiver arg, \
+                    "__majit_stringbuilder_{method} requires exactly one receiver arg, \
                      got {}",
                     arg_hls.len()
                 )));
             }
             let mut iter = arg_hls.into_iter();
             let receiver = iter.next().ok_or_else(|| {
-                TyperError::message(
-                    "__majit_stringbuilder_build requires a receiver arg".to_string(),
-                )
+                TyperError::message(format!(
+                    "__majit_stringbuilder_{method} requires a receiver arg"
+                ))
             })?;
             let bound_method = Hlvalue::Variable(Variable::new());
             Ok(vec![
@@ -4429,7 +4438,7 @@ fn emit_function_path_high_level_op(
                     "getattr",
                     vec![
                         receiver,
-                        Hlvalue::Constant(Constant::new(ConstValue::byte_str("build"))),
+                        Hlvalue::Constant(Constant::new(ConstValue::byte_str(method))),
                     ],
                     bound_method.clone(),
                 ),
@@ -18901,45 +18910,51 @@ mod tests {
     }
 
     #[test]
-    fn translate_op_stringbuilder_build_marker_chains_getattr_simple_call() {
-        // `__majit_stringbuilder_build(recv)` → `getattr(recv, "build") +
-        // simple_call(bound)`, the same shape as `slice.reverse` (no extra
-        // arg); reaches `StringBuilderRepr::rtype_method("build")` →
-        // `SomeString`.
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_op_fixture");
-        let vars = mint_vars(&mut graph, 11);
-        let recv = Hlvalue::Variable(Variable::new());
-        let result_var = Hlvalue::Variable(Variable::new());
-        value_map.insert(vars[1].clone(), recv.clone());
-        value_map.insert(vars[2].clone(), result_var.clone());
-        let op = SpaceOperation {
-            result: Some(vars[2].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path([
-                    crate::runtime_names::shims::STRINGBUILDER_BUILD,
-                ]),
-                args: crate::model::call_args(vec![vars[1].clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-        };
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("__majit_stringbuilder_build marker must lower");
-        assert_eq!(translated.len(), 2);
-        assert_eq!(translated[0].opname, "getattr");
-        assert_eq!(translated[0].args[0], recv);
-        let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
-            panic!("build getattr name must be a Constant");
-        };
-        assert!(matches!(
-            name_const.value,
-            ConstValue::ByteStr(ref bytes) if bytes == b"build"
-        ));
-        let bound = &translated[0].result;
-        assert_eq!(translated[1].opname, "simple_call");
-        assert_eq!(translated[1].args.len(), 1);
-        assert_eq!(&translated[1].args[0], bound);
-        assert_eq!(translated[1].result, result_var);
+    fn translate_op_stringbuilder_no_arg_markers_chain_getattr_simple_call() {
+        // `__majit_stringbuilder_{getlength,build}(recv)` → `getattr(recv,
+        // name) + simple_call(bound)`, the same shape as `slice.reverse` (no
+        // extra arg); reaches `StringBuilderRepr::rtype_method(name)` →
+        // `SomeInteger` / `SomeString`.
+        for (marker, method) in [
+            (
+                crate::runtime_names::shims::STRINGBUILDER_GETLENGTH,
+                "getlength",
+            ),
+            (crate::runtime_names::shims::STRINGBUILDER_BUILD, "build"),
+        ] {
+            let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+            let mut graph = LegacyGraph::new("translate_op_fixture");
+            let vars = mint_vars(&mut graph, 11);
+            let recv = Hlvalue::Variable(Variable::new());
+            let result_var = Hlvalue::Variable(Variable::new());
+            value_map.insert(vars[1].clone(), recv.clone());
+            value_map.insert(vars[2].clone(), result_var.clone());
+            let op = SpaceOperation {
+                result: Some(vars[2].clone()),
+                kind: OpKind::Call {
+                    target: crate::model::CallTarget::function_path([marker]),
+                    args: crate::model::call_args(vec![vars[1].clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+            };
+            let translated = translate_op(&op, &value_map, &empty_call_registry())
+                .unwrap_or_else(|err| panic!("{marker} must lower: {err}"));
+            assert_eq!(translated.len(), 2);
+            assert_eq!(translated[0].opname, "getattr");
+            assert_eq!(translated[0].args[0], recv);
+            let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
+                panic!("{marker}: getattr name must be a Constant");
+            };
+            assert!(matches!(
+                name_const.value,
+                ConstValue::ByteStr(ref bytes) if bytes == method.as_bytes()
+            ));
+            let bound = &translated[0].result;
+            assert_eq!(translated[1].opname, "simple_call");
+            assert_eq!(translated[1].args.len(), 1);
+            assert_eq!(&translated[1].args[0], bound);
+            assert_eq!(translated[1].result, result_var);
+        }
     }
 
     #[test]

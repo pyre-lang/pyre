@@ -25,6 +25,10 @@ class D(dict):
     pass
 
 
+class Plain:
+    pass
+
+
 def attempt(n, fn, mapping):
     r = None
     for i in range(n):
@@ -77,6 +81,13 @@ def main(n):
         dd = {'a': i, 'b': 1} if i < n // 2 else {'b': i, 'a': 1}
         t += f2(**dd)
     print(t)
+    r = None
+    for i in range(n):
+        try:
+            r = Plain(**{1: 2})
+        except TypeError as ex:
+            r = type(ex).__name__
+    print(r)
 
 
 main(3000)
