@@ -9,14 +9,15 @@ is the live risk. Keep this document small enough that it is worth re-reading.
 
 Original audit: branch `pc-map`, 2026-07-05, against the charter's axioms A1–A7
 and norms N1–N7. Re-measured 2026-08-08 on `ec-wiring`. Design re-audit
-2026-09-21 on `gate` (F5–F21). Re-verified and pruned 2026-12-08 on `perf-exc`
-(base `8e6ff074ba5`).
+2026-09-21 on `gate` (F5–F21). Re-verified and pruned 2027-01-02 on
+`upstream/main` (base `bc06773500a`).
 
 The verdict has not changed shape: **the skeleton is right, the JIT spine and
 hot-path execution overhead are where the violations live.** The layer map of
 charter §1 is real in the tree and none of the anti-roadmap (§3.5) items have
-been rebuilt. Open work comprises structural parity findings **F3, F5–F15, F17–F29**
-(F4, F16, F30 closed) and performance parity impediments **P2–P7, P9–P10** (P8 closed): the translator
+been rebuilt. Open work comprises structural parity findings **F3, F5–F15,
+F17–F19, F21–F24, F26–F29** (F4, F16, F20, F25, F30 closed) and performance
+parity impediments **P2–P7, P9–P10** (P8 closed): the translator
 spine (F5) is the deepest structural dependency, the rooting discipline (F17)
 gates F18 and F3's exit test, and P2–P7, P9–P10 capture the concrete hot-path barriers
 standing between pyre and PyPy-class performance.
@@ -28,7 +29,7 @@ standing between pyre and PyPy-class performance.
 | interpreter ↔ JIT contract | F10, F11, F26, F27 | charter §3.7 |
 | majit internals | F12, F13, F14, F15, F28 | — (F13 feeds F12) |
 | interpreter & object model | F22, F23, F29 | — (F23 tied to §3.3 / gh#396) |
-| threading, backends & platform | F20, F21 | §3.3 decision settled (F20) |
+| threading, backends & platform | F21 | — (F20 closed) |
 | performance parity | P2–P7, P9–P10 | P5/P7 unblocked; P3/P6 track F5/§3.8 |
 
 ---
@@ -38,14 +39,16 @@ standing between pyre and PyPy-class performance.
 ### F3 — GC roots walked by embedder registries, not GC discipline
 
 **What exists.** `majit-gc/src/shadow_stack.rs` holds two capped global
-callback registries (`MAX_EXTRA_ROOT_WALKERS = 8` each): `EXTRA_ROOT_WALKERS`
-(4 registered: `walk_interpreter_global_roots`, `walk_parked_exception_roots`
-[2 sub-walkers: `walk_jit_exc_value`, `walk_immortal_exception_singleton_roots`],
-`walk_immortal_store_roots`, `gcreftracer::gc_table_extra_root_walker`) and
-`RESCAN_ROOT_WALKERS` (1 registered: `walk_rescan_tls_exception_roots` for
+callback registries (`MAX_EXTRA_ROOT_WALKERS = 16` each): `EXTRA_ROOT_WALKERS`
+(10 registered: `walk_interpreter_global_roots`, `walk_parked_exception_roots`,
+`walk_immortal_store_roots`, `jitcode_code_root_walker_area`,
+`jitcode_constants_root_walker_area`, `rd_consts_root_walker_area`,
+`partial_trace_root_walker_area`, `active_trace_root_walker_area`,
+`compile_snapshot_root_walker_area`, `gcreftracer::gc_table_extra_root_walker`)
+and `RESCAN_ROOT_WALKERS` (1 registered: `walk_rescan_tls_exception_roots` for
 `BH_LAST_EXC_VALUE`, `GUARD_EXC_VALUE` during
-`rescan_major_nonstack_roots_and_drain`), plus 13 per-mutator
-`MutatorExtraArea`s.
+`rescan_major_nonstack_roots_and_drain`), plus 14 non-test
+`MutatorExtraAreaGuard` call sites.
 
 **Violates:** A2. **Target:** incminimark's fixed root-storage kinds (shadow
 stack, prebuilt-object protocol with traced children, GC-traced JIT frames;
@@ -53,15 +56,15 @@ only `gcreftracer` stays GC-internal). **Metric / exit:** shrink
 `EXTRA_ROOT_WALKERS` and `RESCAN_ROOT_WALKERS` to zero embedder callbacks and
 delete the oldgen-nonmoving concession (F18, gated on F17).
 
-### F5–F21 — design audit (2026-09-21, re-measured 2026-12-08)
+### F5–F19, F21 — design audit (2026-09-21, re-measured 2027-01-02)
 
 Six-axis read-only audit against `rpython/jit`, `rpython/translator` and
-`rpython/memory` (originally at `gate` `3ad44d126e9`, re-verified 2026-12-08 at
-`8e6ff074ba5`). Charter §3.7 (the runtime codewriter), §3.8 (the fold layer)
+`rpython/memory` (originally at `gate` `3ad44d126e9`, re-verified 2027-01-02 at
+`bc06773500a`). Charter §3.7 (the runtime codewriter), §3.8 (the fold layer)
 and §3.3 (threading) already own their areas and are not repeated here. **[v]**
 = every symbol and number in the item was re-derived from the tree on the
-re-verification date; an item without it is audit-reported. F16 closed and
-moved to *Settled*.
+re-verification date; an item without it is audit-reported. F16 and F20 closed
+and moved to *Settled*.
 
 #### Translator spine
 
@@ -70,8 +73,9 @@ moved to *Settled*.
   annotator and rtyper run on a `flowspace_adapter` copy and
   `dual_gate_publish_concretetypes` copies back only `getkind(concretetype)`.
   The lowered ops and ll helper graphs are discarded; a Skip
-  (`rtyper-skip-subjects.darwin.txt`: **1,800 lines / 1,795 subjects**,
-  `linux.txt`: **1,785 / 1,780**, down from 1,916 on 09-23) falls to
+  (`rtyper-skip-subjects.darwin.txt`: **2,433 lines / 2,428 subjects**,
+  `linux.txt`: **2,697 / 2,692**, up from 1,800 / 1,785 on 12-08 as more
+  interpreter/module functions entered the prepass surface) falls to
   `legacy_annotator` / `legacy_resolve`. Violates A1, N2. Raising the Match
   rate never changes which ops `jtransform` consumes. *Exit:* the front end
   emits high-level `flowspace` graphs, the rtyper-lowered graph is the only
@@ -84,8 +88,8 @@ moved to *Settled*.
   graphs (`opname_spine_jitcode_for_two_phase_subject` / `jitcode_byte_diff`,
   `#2646`) has landed.
 - **F6 — the front end is a recogniser catalogue with string identity. [v]**
-  **76** `.rs` files under `front/` (41 top-level + 35 under `front/mir/`; 62
-  non-test), **514** non-test `== "` comparisons in `front/mir*` (**970**
+  **79** `.rs` files under `front/` (43 top-level + 36 under `front/mir/`; 65
+  non-test), **588** non-test `== "` comparisons in `front/mir*` (**1,279**
   across non-test `front/**`), types and graph identity as strings
   (`CallPath{segments}`), Charon `monomorphize:false` (with `clause_spec.rs`
   front-end specialization). `CHARON_CORE_INCLUDE` now pulls several
@@ -96,29 +100,30 @@ moved to *Settled*.
   extregistry.
 - **F7 — analyses exist twice. [v]** `backendopt/{graphanalyze,malloc,removenoops,ssa}`
   and `backendopt/inline::collect_called_graphs` are now wired in production,
-  but `backendopt/{writeanalyze,canraise,collectanalyze}.rs` and the
+  but `backendopt/{writeanalyze,collectanalyze}.rs` and the
   `effectinfo.rs` virtualizable / quasi-immut / random-effects analyzers remain
-  unwired from the production prepass — production `codewriter/call.rs` runs 6
+  unwired from the production prepass (`backendopt::canraise::RaiseAnalyzer` is
+  referenced in `codewriter/call.rs`) — production `codewriter/call.rs` runs 6
   parallel legacy-IR analyzers over `model::FunctionGraph`. `src/inline.rs`,
   `src/model_ssa.rs`, and `src/unsimplify.rs` also duplicate `translator/`
   passes. Collapses with F5.
 - **F8 — hints are walls. [v]** Non-comment `#[...dont_look_inside...]`
-  attributes in `pyre-interpreter/src` + `pyre-object/src`: **765** (711
-  `dont_look_inside`, 51 `_cannot_raise`, 3 `word_enums`; plus 87 in
-  `pyre-module/src`), up from 511 on 09-23, against 10 decorators (30 lines) in
-  `pypy/interpreter` + `pypy/objspace`; `jit_fnaddr.rs` is **12,521 lines**
-  (9,096 non-test), nearly double 09-21's 6.7k. Charter §3.2 already names the
-  direction; the metric is this count falling.
+  attributes in `pyre-interpreter/src` + `pyre-object/src`: **968** (876
+  `dont_look_inside`, 87 `_cannot_raise`, 5 `word_enums`; plus **148** in
+  `pyre-module/src`), up from 765 on 12-08, against 10 decorators (30 lines) in
+  `pypy/interpreter` + `pypy/objspace`; `pyre-interpreter/src/jit_fnaddr.rs` is
+  **16,818 lines** (12,230 before `#[cfg(test)]`). Charter §3.2 already names
+  the direction; the metric is this count falling.
 - **F9 — three codewriters. [v]** `majit-translate`, `majit-macros/jit_interp`
   (13 of 14 `majit/examples/`), and §3.7's runtime Python-bytecode codewriter;
-  about **196** non-test pyre string literals across 29 files inside `majit-translate`
-  plus `codeobject_layout.rs` and `profilefunc_family.rs` (N1). Phase E work;
-  blocked on F5/F6 for small crates.
+  **692** non-test `pyre[_-]` string literals across **61** files inside
+  `majit-translate` plus `codeobject_layout.rs` and `profilefunc_family.rs`
+  (N1). Phase E work; blocked on F5/F6 for small crates.
 
 #### Interpreter ↔ JIT contract
 
-- **F10 — `JitState` is a marshalling API. [v]** `jit_state.rs` has **94**
-  trait items (up from 90), `jitdriver.rs` **21.1k** lines (up from 12.7k);
+- **F10 — `JitState` is a marshalling API. [v]** `jit_state.rs` has **91**
+  trait items (88 fns + 3 assoc types), `jitdriver.rs` **26.5k** lines;
   `handle_fail`, `maybe_compile_and_run` and resumed-frame building still have
   pyre copies in `pyre-jit/src/eval.rs` / `call_jit.rs`. *Exit:* greens, reds
   and the vable are the whole contract (§3.7's unported `apply_jit` rewrite
@@ -130,13 +135,12 @@ moved to *Settled*.
 
 #### majit internals (independent of the above)
 
-- **F12 — two box identities. [v]** `Operand` now outnumbers `OpRef` in
-  production `optimizeopt` (**539 vs 1,584** prod; flipped from 3,465 vs 866)
-  and `dynasm` (**74 vs 621** prod; flipped from 755 vs 19), while `cranelift`
-  (**97 vs 44** prod, 2,501 `OpRef` in tests) and `wasm` (**168 vs 16** prod)
-  still lean on `OpRef`; `opref_audit.rs` (2 prod call sites) and the ~805-line
-  `assemble_peeled_trace*` remap family remain live. *Exit:* `Operand` end to
-  end, `OpRef` an opencoder wire tag.
+- **F12 — two box identities. [v]** `opref_audit.rs` is deleted. Production
+  `OpRef` vs `Operand`: `optimizeopt` (**394 vs 1,224**), `dynasm`
+  (**57 vs 552**), `cranelift` (**34 vs 8**, 2,624 `OpRef` in in-file tests),
+  and `wasm` (**181 vs 16**). The `assemble_peeled_trace*` remap family remains
+  live in `optimizeopt/unroll.rs`. *Exit:* `Operand` end to end, `OpRef` an
+  opencoder wire tag.
 - **F13 — two recorders, three snapshot stores. [v]** `opencoder.rs::Trace`
   beside the hybrid `recorder.rs::Trace` (two numberings per op) and the 5
   `OptContext` / `Optimizer` `snapshot_*` side tables (plus dual `SnapshotFrame`
@@ -148,24 +152,25 @@ moved to *Settled*.
   with a stated recipe before citing one. *Exit:* every mint through the
   LLType-keyed cache.
 - **F15 — `pyjitpl.rs` / `TraceCtx` file boundaries. [v]** `pyjitpl.rs` is
-  38.6k lines (**~19.3k** lines across three `impl MetaInterp` blocks); `TraceCtx` (11.9k lines)
+  42.4k lines (88 `impl MetaInterp` blocks); `trace_ctx.rs` (12.9k lines)
   fuses MetaInterp, History, heapcache.
 
 #### GC (extends F3)
 
 - **F17 — native rooting and write barriers are hand-written. [v]**
-  In `pyre/`: `push_roots(` ×**~3.7k**, `pin_root(` ×**~5.2k**,
-  `pin_roots(` ×**~1.5k**, `pin!(` / `with_roots!(` ×**~2.5k**, **382**
-  `try_gc_write_barrier*(` calls (**685** `*write_barrier*(`), with no native
+  In `pyre/`: `push_roots(` ×**3,952**, `pin_root(` ×**5,192**,
+  `pin_roots(` ×**1,863**, `pin!(` / `with_roots!(` ×**2,881**, **399**
+  `try_gc_write_barrier*(` calls (**706** `*write_barrier*(`), with no native
   auto-inserter. Progress on the baseline gate
-  (`majit/gc-root-brackets.baseline.json`): `unbracketed_calls` is now **0** on
-  darwin & linux (down from 2,044), leaving **1,032** darwin / **1,050** linux
-  `unresolved_collecting_calls` and **2,380** / **2,392**
-  `unbracketed_if_host_malloc_collects`. A2. *Decided:* the LLBC call-graph
-  analysis is the rooting authority and a hard gate, converging on zero
-  unresolved collecting calls (`framework.py gct_direct_call` driven by
-  `collectanalyze.py CollectAnalyzer` over `graphanalyze.py GraphAnalyzer`).
-  `gc_identityhash` is now resolved (`HOOK_CALL_FAMILIES`);
+  (`majit/gc-root-brackets.baseline.json`): `tier1_calls`, `tier15_calls`,
+  `frame_tier1_calls`, and `frames_across_collecting` are all **0** on darwin &
+  linux, leaving **279** `unbracketed_calls` (149 fns), **1,293** darwin /
+  **1,295** linux `unresolved_collecting_calls` (808 fns), and **2,465** /
+  **2,463** `unbracketed_if_host_malloc_collects` (1,425 fns). A2. *Decided:*
+  the LLBC call-graph analysis is the rooting authority and a hard gate,
+  converging on zero unresolved collecting calls (`framework.py gct_direct_call`
+  driven by `collectanalyze.py CollectAnalyzer` over `graphanalyze.py
+  GraphAnalyzer`). `gc_identityhash` is now resolved (`HOOK_CALL_FAMILIES`);
   `majit_gc::alloc_young_nonmoving_typed` (host `FrameBox` birth) remains
   unresolved in `OPAQUE_COLLECTING_GC_DISPATCH`.
 - **F18 — stable / nursery / collecting allocation split. [v]** `gc_hook.rs`
@@ -179,22 +184,15 @@ moved to *Settled*.
 - **F19 — GC type info has several owners. [v]** `build_gc` in
   `pyre-jit/src/eval.rs` migrated off hand `register_type` (now 0 calls) to
   `get_type_id` / a `register_pyre_class` closure, a `linkme` `PYRE_CLASS_DESCRIPTORS`
-  completeness oracle, data-driven `pyre-module` registration, and 79 release
+  completeness oracle, data-driven `pyre-module` registration, and 80 release
   `assert_eq!` drift checks (0 `debug_assert_eq!`). Still open: GC construction
   still lives in the JIT crate (`pyre-jit/src/eval.rs`, N1), explicit
   `type_id = N` ids remain registration-order-sensitive, and metadata still
   spans `gc.types`, `vtable_to_type_id`, `PYRE_CLASS_GC_OFFSETS`,
   `PyreClassDescriptor`, custom tracers, and JIT `SizeDescr`s.
 
-#### Threading and backends
+#### Backends
 
-- **F20 — per-thread JIT under the GIL & JIT disabled under `PYRE_GIL=0`. [v]**
-  `thread_local! JIT_DRIVER` (`pyre-jit/src/eval.rs`), `METAINTERP_SD`
-  (`pyre-jit-trace/src/state.rs`): compiled code and counters are per-thread,
-  and `PYRE_GIL=0` (`rgil::gil_disabled()`) forces the JIT off completely.
-  *Charter §3.3 ruling (2026-12):* unintended debt — the target is a
-  **process-global shared JIT** with free-threading concurrency support and JIT
-  enabled under `PYRE_GIL=0`.
 - **F21 — backend duty duplication. [v]** Thin backends stay (Settled), but
   `gcmap`, `call_assembler`, `cond_call`, and `redirect_call_assembler` are
   still implemented per backend. Cranelift now has patchable 20-byte RWX guard
@@ -218,10 +216,11 @@ charter §3.9 instead).
   it needs its own plan before it is scheduled.
 - **F23 — Provisional per-container striped locking in `pyre-object` / `pyre-interpreter`. [v]**
   `pyre-object/src/objlock.rs::LockFamily` (256-stripe `ReentrantMutex` keyed
-  on `gc_id`, 13 lock tables declared at their use sites: `LIST_LOCKS`,
+  on `gc_id`, 14 lock tables declared at their use sites: `LIST_LOCKS`,
   `SET_LOCKS`, `CELL_LOCKS`, `SUBCLASSES_LOCKS`, `EXCEPTION_DICT_LOCKS`,
   `DESCR_DICT_LOCKS`, `FUNCTION_ATTR_LOCKS`, `COUNT_LOCKS`, `INSTANCE_LOCKS`,
-  `CODE_CACHE_LOCKS`, `ACTION_FLAG_LOCK`, `BYTESIO_LOCKS`, `DEQUE_LOCKS`)
+  `CODE_CACHE_LOCKS`, `ACTION_FLAG_LOCK`, `BYTESIO_LOCKS`, `DEQUE_LOCKS`,
+  `IDENTITY_DICT_LOCKS`)
   backed by `majit-gc/src/critical_section.rs`.
   Violates charter §3.3 (concurrency policy belongs in the aspect layer, not
   inside `pyre-object`) and introduces class-stripe contention and per-access
@@ -236,8 +235,9 @@ charter §3.9 instead).
   hardcodes `CodeObject` wasm32 offsets and `profilefunc_family.rs` leaks
   Python's `ProfileFunc` slot (N1). Spine-A scaffolding adds 12 extra
   `codewriter/` + 10 extra `rtyper/` modules, inflating `majit-translate/src`
-  to **1.02M LOC** vs **66.2k** for RPython's non-test
-  `flowspace` + `annotator` + `rtyper` + `translator` + `jit/codewriter` (~15×). Collapses with F5/F9.
+  to **1.28M LOC** (**1.05M** in non-test files) vs **66.2k** for RPython's
+  non-test `flowspace` + `annotator` + `rtyper` + `translator` +
+  `jit/codewriter` (~16× non-test). Collapses with F5/F9.
 - **F26 — Three tracing-time frame structs vs upstream's single `MIFrame`. [v]**
   Pyre carries (a) `majit-metainterp/src/pyjitpl/frame.rs::MIFrame` (unused by
   pyre's FBW walker, maintained for `#[jit_interp]` examples), (b)
@@ -253,23 +253,24 @@ charter §3.9 instead).
   `OptHeapData::{unescaped, heapc_deps}` (`optimizeopt/heap.rs`) sit off-box
   instead of on `RefFrontendOp`; production `HashMap`s remain in
   `majit-ir/src/descr.rs` (`STRUCT_ID_BY_NAME`, `STRUCT_ORIGIN_REGISTRY`);
-  production `thread_local!` blocks remain across `majit-*`. Exclude
+  about 47 production `thread_local!` blocks remain across `majit-*`. Exclude
   `cfg(test)` and `test-support` code from the production census.
 - **F29 — Object-space & `cpyext` parity gaps. [v]**
   `Layout::dict_data_slot` stand-in (`typeobject.rs`; the legacy
   `DictStorage` type is gone and only stale comments name it); missing `jsondict`
   strategy and `_pickle_support` (frame/generator/cell pickling);
-  provisional `cpyext` (`pyre/docs/cpyext.md`) is missing `CPythonListStrategy`
-  (`PySequence_Fast_ITEMS`), keeps a leaked address-keyed `PyType_FromSpec`
-  side table (`TypeSideTable`), and is macOS/Linux-only.
+  provisional `cpyext` (`pyre/docs/cpyext.md`) is macOS/Linux-only.
+  *Closed:* `CPyListStrategy` (`PySequence_Fast_ITEMS`) has landed
+  (`listobject.rs`, `cpyext/{listobject,sequence}.rs`) and `TypeSideTable` is
+  deleted.
 
 ---
 
-## Performance parity gaps (P2–P7, P9–P10, audited 2026-12-07)
+## Performance parity gaps (P2–P7, P9–P10, re-verified 2027-01-02)
 
 Concrete runtime, object-layout, GC, optimizer, and codegen bottlenecks
 impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
-`wasm` targets (on top of the architectural debt in F3–F30).
+`wasm` targets (on top of the architectural debt in F3–F29).
 
 - **P2 — Core object size bloat vs PyPy (including `PyObject.w_class`). [v]**
   Sizes below are GC header (8 B) plus payload.
@@ -283,23 +284,26 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
     (`__class__ =` mutability and `classmethod_retag_descriptor`), but nothing
     in the tree measures it against PyPy's header layout, and the JIT reads it
     today (`PyObject.w_class` field descrs in `pyre-jit-trace/src/descr.rs`,
-    ~170 `.w_class` hits across `pyre-jit*` / `majit*`), so the first step is
+    **164** `.w_class` hits across `pyre-jit*` / `majit*`), so the first step is
     that census plus a 3.15t observability and benchmark check before removal.
-  - `W_ListObject` (`pyre-object/src/listobject.rs`): **112 B vs PyPy 32 B**
-    (**3.5×**; `W_ListObjectUser` 128 B) because the strategy tag, `items` and
-    four typed arrays are embedded inline instead of PyPy's single erased `lstorage` pointer.
+  - `W_ListObject` (`pyre-object/src/listobject.rs`): **48 B vs PyPy 32 B**
+    (down from 112 B; `W_ListObjectUser` **64 B**, down from 128 B). The four
+    inline typed arrays are collapsed onto PyPy's single erased `items`
+    (`lstorage`) pointer; the remaining +16 B is `w_class` (+8 B) and inline
+    `AtomicUsize` `length` (+8 B).
   - `W_UnicodeObject` (**64 B vs PyPy 40 B** — duplicates `byte_len`/`hash`
-    already in `STR`), `W_DictObject` (**56 B vs 32 B** — `w_class`,
-    `keys_version`, `clear_gen`), `W_TupleObject` (**40 B vs 24 B**).
-- **P3 — ~40 missing auxiliary `JitDriver`s vs PyPy. [v]**
-  Pyre wires only **4** drivers (`pypyjit`, `unpackiterable`,
-  `generatorentry`, `tuple_hash`) vs 44 non-test, non-micronumpy `JitDriver(`
-  sites in `pypy/`
-  (`str.join`, `list` extend/repr/eq/sort-key/find-or-count, `dict`
-  eq/update, `set` intersect/update, `bytes`, `tuple.contains`,
-  `descroperation.contains`, `min`/`max`/`filter`, `_sre` sub/split, `deque`
-  find/extend, `array`, `_pickle`, `itertools.islice`, `_cffi_backend`). Loops
-  inside all of these execute un-JITted in pyre while PyPy JIT-compiles them.
+    already in `STR`), `W_DictObject` (**48 B vs PyPy 32 B**, down from 56 B:
+    `clear_gen` deleted; remaining +16 B is `w_class` + `keys_version`),
+    `W_TupleObject` (**40 B vs PyPy 24 B**).
+- **P3 — ~35 missing auxiliary `JitDriver`s vs PyPy. [v]**
+  Pyre wires **9** drivers (`pypyjit`, `unpackiterable`, `generatorentry`,
+  `tuple_hash`, `list_extend`, `filter`, `unpack_into`, `sortkey`, `update_set`
+  — `jd0..jd8`) vs 44 non-test, non-micronumpy `JitDriver(` sites in `pypy/`
+  (`str.join`, `list` repr/eq/find-or-count, `dict` eq/update, `set` intersect,
+  `bytes`, `tuple.contains`, `descroperation.contains`, `min`/`max`, `_sre`
+  sub/split, `deque` find/extend, `array`, `_pickle`, `itertools.islice`,
+  `_cffi_backend`). Loops inside all of these execute un-JITted in pyre while
+  PyPy JIT-compiles them.
 - **P4 — Interpreter call/frame, dispatch, and exception hot-path overhead. [v]**
   *Closed:* `OwnerRootGuard` (`majit-gc/src/shadow_stack.rs`) now uses a
   single no-destructor TLS `OwnerRootsTable` pointer with direct LIFO
@@ -318,21 +322,24 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   instructions.
   *Remaining:*
   - `FrameBox::new_placed` (`pyre-interpreter/src/pyframe.rs`): still pays
-    the 104 B zero-fill and `pin_roots` (load-bearing), plus `push_roots`,
-    8-slot `publish` + `normalize`, indirect `try_gc_alloc_collecting`,
-    indirect `try_gc_write_barrier_managed`, and 8 TLS `get()`s.
+    the 104 B zero-fill and `pin_roots` (load-bearing), batched into one
+    `push_roots` + 12-slot `published` array when `debugdata` is unscanned,
+    plus indirect `try_gc_alloc_collecting`, indirect
+    `try_gc_write_barrier_managed`, and TLS `get()`s.
   - `eval_loop` (`eval.rs`): `EvalActivationGuard` calls the
     `#[dont_look_inside]` `note_eval_activation_enter` / `_exit` (a TLS bump,
     plus an `Acquire` load of `EXPLICIT_OLDGEN_REQUEST` on exit) on every
     frame entry/exit.
   - `make_pyerror` (`error.rs`): `#[dont_look_inside]`, heap-copies message
-    into `Wtf8Buf` then allocates a second GC `STR`; `exception_object_matches_stop_iteration`
-    is also `#[dont_look_inside]`.
+    into `Wtf8Buf` then allocates a second GC `STR`.
 - **P5 — GC write-barrier, `try_rawmalloc_block`, and interpreter-alloc overhead. [v]**
   *Closed:* `MiniMarkGC::do_write_barrier_card` (`collector.rs`) now checks
   null and `is_in_nursery` before paying `is_managed_heap_object`, and checks
   `GCFLAG_TRACK_YOUNG_PTRS` after ownership validation
-  (`incminimark.py write_barrier_from_array`, matching `do_write_barrier`). `majit-gc` publishes the singleton's frozen
+  (`incminimark.py write_barrier_from_array`, matching `do_write_barrier`).
+  `try_gc_write_barrier` and `try_gc_write_barrier_from_array` (`gc_hook.rs`)
+  now check null, `gc_is_nursery_object`, and `write_barrier_flag_clear` inline
+  before crossing the hook. `majit-gc` publishes the singleton's frozen
   `type_info_group` (`gctypelayout.py`) on `PUBLISHED_BUMP`, so
   `try_alloc_nursery_fast_inline` / `alloc_*nursery_typed*` /
   `alloc_nursery_collecting_typed` and `pyre-object` (`try_gc_alloc`,
@@ -341,12 +348,11 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   without crossing an indirect `global_hook!` trampoline or `gc_op` mutex
   for fast types.
   *Remaining:*
-  - `try_gc_write_barrier_from_array` and `try_gc_write_barrier` (`gc_hook.rs`)
-    still cross the `gc_hook` boundary (`try_gc_owns_object` + indirect
-    `global_hook!` when non-nursery) for unowned bootstrap/test addresses;
-    `try_gc_write_barrier_managed` already checks `TRACK_YOUNG_PTRS` inline.
-  - `#[pyre_class]` (`pyre-macros`) and dict storage boxes (`gc_storage.rs`)
-    route through `alloc_young_nonmoving_typed` → `OldGen::try_rawmalloc_block`
+  - `try_gc_write_barrier_from_array` (`gc_hook.rs`) still pays
+    `try_gc_owns_object` on non-nursery arrays whose flag is not clear (for
+    unowned bootstrap/test addresses).
+  - Dict storage boxes (`gc_storage.rs`) and `FrameBox` still route through
+    `alloc_young_nonmoving_typed*` → `OldGen::try_rawmalloc_block`
     (`oldgen.rs`), paying `std::alloc::alloc` + **`AddressSet::insert` on every
     birth** and per-object `AddressSet::remove` + `dealloc` at minor GC instead
     of O(1) nursery bump/reset.
@@ -355,8 +361,9 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
     disables interpreter minor GC at Python call depth ≥ 3, spilling
     allocations straight to oldgen.
   - Hybrid-heap `is_managed_heap_object` checks (`collector.rs`) and per-pin
-    `normalize_published_slot` atomics (`gc_roots.rs`) tax every native op.
-- **P6 — 100×–1420× OOP / descriptor / slice / closure cliffs & 102 `bh_*` residuals. [v]**
+    `normalize_published_slot_hooked` atomics (`gc_roots.rs`) tax every native
+    op.
+- **P6 — 100×–1420× OOP / descriptor / slice / closure cliffs & 110 `bh_*` residuals. [v]**
   `pyre/bench/synth/` ceilings expose severe real-world cliffs where loops
   compile yet hit opaque `bh_*` residuals (`EffectInfo::MOST_GENERAL`,
   flushing `OptHeap` and forcing live virtuals): `inline_callee_constructs_object`
@@ -365,8 +372,8 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   `import_name` (**460×**), `binary_slice_index` (**370×**),
   `property_protocol_hot` (**365×**), `classmethod_protocol_hot` (**295×**),
   `attr_instance_shadows_class` (**265×**), `attr_store_cache` (**130×**),
-  `calls_closures` (**109×**). 102 `pub extern "C" fn bh_*` helpers remain in
-  `pyre/` (83 of them in `pyre-jit/src/call_jit.rs`).
+  `calls_closures` (**109×**). 110 `pub extern "C" fn bh_*` helpers remain in
+  `pyre/` (84 of them in `pyre-jit/src/call_jit.rs`).
 - **P7 — `dynasm` AArch64 remaining codegen deficits. [v]**
   *Closed:* AArch64 `build_failure_recoveries` (`failure_recovery_code[4]`
   skipping VFP saves on integer-only guards + sharing `_call_footer` /
@@ -389,8 +396,10 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   returns `0` (no x86 SSE2/AVX2 or AArch64 NEON lowering). Cranelift routes
   cross-loop `JUMP`s through `JitFrame` memory slots (`emit_attached_loop_dispatch`
   → `fannkuch` 3.2–5× vs PyPy) and spills/reloads all live refs around every
-  collecting call (`spill_ref_roots`). Wasm pays per-trace module compile /
-  cross-module indirect calls and does not yet collect Rust-heap alloc paths.
+  collecting call (`spill_ref_roots`). Wasm has landed FINISH-bridge merging into
+  owner modules (`#693`) and trace-template reuse across interleaved loops and
+  bridges (`#3100`); cross-module indirect calls and Rust-heap collection
+  remain.
 - **P10 — Process startup deficit (about 0.05s behind PyPy).**
   `pyre/check.py` records a quiet-job dynasm startup of 0.066s against PyPy's
   0.012s (ubuntu) / 0.016s (macos); the 0.151s it also records is the same
@@ -415,7 +424,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   `perform_register_allocation_all_kinds_with_pairs`
   (`pyre-jit/src/jit/regalloc.rs`).
 - **`unported_category`** (`rtyper/cutover.rs`) classifies Skips by matching
-  substrings of diagnostic strings (`UNPORTED_CATEGORIES`, 27 rows; plus
+  substrings of diagnostic strings (`UNPORTED_CATEGORIES`, 26 rows; plus
   `non_arm_skip_category`, 11 `contains` branches) and still depends on message
   wording.
 - **Compilation cliffs** outside F4's census: general/mutual/closure/kwarg
@@ -434,14 +443,14 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   onto Match'd general graphs (`#2646` test byte-diff instrument already
   landed). F6, F7, F9, F24 and §3.7/§3.8 convergence wait on F5; F8 falls as
   hints retire; F10/F11/F26/F27 follow §3.7.
-- **Rooting & free-threading chain (F17 → F18 → F23 / F20 → gh#396):**
+- **Rooting & free-threading chain (F17 → F18 → F23 → gh#396):**
   converge F17 LLBC gate to zero unresolved collecting calls, retire F18's
-  oldgen-nonmoving concession, move F23 (`objlock`) back to the aspect layer,
-  and deliver F20 (process-global shared JIT + JIT enabled under `PYRE_GIL=0`).
+  oldgen-nonmoving concession, and move F23 (`objlock`) back to the aspect
+  layer (F20 is closed).
 - **Performance fast-wins (parallel to structural chains):**
   1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`).
   2. *Medium-term:* P2
-     (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census),
+     (`W_ListObject` 48 B → 32 B; the `PyObject.w_class` census),
      P6 (top 100×–1420× OOP/descriptor/slice/closure cliffs).
   3. *Longer-term:* P3 (auxiliary `JitDriver`s), P5 (`#[pyre_class]` off
      `try_rawmalloc_block`), P9 (`OptVector` + `dynasm` SSE/AVX & NEON;
@@ -458,9 +467,10 @@ Close every item via N4/N5/N7, **then delete its section here.**
 **Closed findings (one-line verdicts):**
 - *Runtime `metadata.pc_map` / duplicate Python-PC resume coordinates:* deleted (the compile-time exit-recovery `pc_map` in `codewriter.rs` remains, see Smaller open items); `SnapshotFrame.pc` is JitCode byte offset everywhere. `recorder.rs::SnapshotFrame` has no `py_pc` field (Python PC is derived); `resume.rs::SnapshotFrame` still carries one, because the resume decoder holds no jitcode metadata to derive it from.
 - *Three trace-time executors:* `is_full_body_walk`, `PYRE_FULL_BODY_WALK`, and the `OpcodeHandler`-on-`MIFrame` twin are deleted.
-- *Undocumented env gates:* `pyre/pyrex/tests/gate_triage_complete.rs` enforces bi-directional parity across `pyre/gate-triage.md` (107 `PYRE_*`) and `majit/gate-triage.md` (92 `MAJIT_*`; 199 total).
-- *F4 — eight unported opcodes (`codewriter.rs`):* closed. All 8 (`CheckEgMatch`, `BuildInterpolation`, `BuildTemplate`, remaining `CallIntrinsic1`, all `CallIntrinsic2`, async `LoadSpecial`, `LoadFromDictOrDeref`, `SetupAnnotations`) now lower to shared interpreter value-level helpers; the 13 remaining `emit_abort_permanent!` sites are only genuine async/generator trace boundaries (7), narrow conditional shapes (3), and compiler-unemittable opcodes (3).
+- *Undocumented env gates:* `pyre/pyrex/tests/gate_triage_complete.rs` enforces bi-directional parity across `pyre/gate-triage.md` (128 `PYRE_*`) and `majit/gate-triage.md` (96 `MAJIT_*`; 224 total).
+- *F4 — eight unported opcodes (`codewriter.rs`):* closed. All 8 (`CheckEgMatch`, `BuildInterpolation`, `BuildTemplate`, remaining `CallIntrinsic1`, all `CallIntrinsic2`, async `LoadSpecial`, `LoadFromDictOrDeref`, `SetupAnnotations`) now lower to shared interpreter value-level helpers; 15 `emit_abort_permanent!` sites remain in `codewriter.rs`.
 - *F16 — const identity slabs:* `WIDE_CHUNKS` deleted (replaced by refcounted deallocating `const_cell.rs`); `NEXT_SMALL_INT_ID` falls back to arena `ConstRc` without panicking.
+- *F20 — per-thread JIT & JIT disabled under `PYRE_GIL=0`:* closed (`#2983`, `#2999`). `JIT_DRIVER` is a process-global `OnceLock`, `METAINTERP_SD` is a static `SharedStaticData`, `JitCounter`/`MemoryManager`/`WarmEnterState` are shared under a compile lock when the GIL is off, and compiled code runs with `PYRE_GIL=0` (`gil_env_switch.rs`).
 - *F30 — Wasm `nbody` float tolerance (`wasm_float_tol=True`):* settled as an unfixable target-ISA libm gap (`pyre/check.py` `wasm_outputs_match`: same libm source, arch-specific `aarch64.rs` vs wasm32 software fallback in `e_pow.c` -> ~0.5 ULP/op, 3e-13 over 5M calls; FMA fusion tested and refuted; host-libm callbacks rejected).
 - *P8 — per-entry & per-guard-exit host marshalling:* closed. Write-barrier fast path, lazy `live_meta`, zero-copy guard exits, externally-rooted `PyreJitState::new_borrowed`, and straight-line `handle_fail` for `has_vable_token() == true` portals are landed; N5 measurement on `jit-core` `dynasm` showed `fannkuch` flat at `1.7x` vs PyPy and `fib_recursive` at `1.85–2.0x`, so host marshalling is not a measurable share of the remaining gap to PyPy.
 - *Dense→sparse `pc_map` migration (#209):* refuted. Guard liveness needs carry-forward semantics a sparse map cannot supply; key resume/liveness by jitcode PC (the `blackhole.py` model).
