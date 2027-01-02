@@ -238,7 +238,8 @@ fn walker_execute_gc_store<Sym: WalkSym>(
             Some(pin) => majit_ir::Value::Ref(pin.get()),
             None => before,
         };
-        fbw_gc_store_journal_push(obj, offset, size, before, op_count);
+        let array_item = matches!(store, WalkedGcStore::ArrayItem(..));
+        fbw_gc_store_journal_push(obj, offset, size, before, array_item, op_count);
         Ok(())
     } else {
         if fbw_debug_abort_enabled() {

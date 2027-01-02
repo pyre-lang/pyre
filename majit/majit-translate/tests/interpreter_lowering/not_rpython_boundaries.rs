@@ -5,19 +5,12 @@
 //! error-handler function table is a translation-time PBC registry, not a
 //! runtime tuple whose Rust function pointers need an `InstanceRepr`.
 
-use majit_charon_reader::Llbc;
+use crate::common::interpreter_llbc;
 use majit_translate::front::llbc_hints::harvest_hints_from_llbcs;
 
-const INTERPRETER_LLBC: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../target/llbc/pyre-interpreter.ullbc"
-);
-
 #[test]
-#[ignore = "loads the full interpreter LLBC artifact"]
 fn codec_handlers_are_registered_at_the_not_rpython_startup_boundary() {
-    let llbc = Llbc::load(INTERPRETER_LLBC).expect("load pyre-interpreter.ullbc");
-    let hints = harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+    let hints = harvest_hints_from_llbcs(std::slice::from_ref(interpreter_llbc()));
 
     for path in [
         "module::_codecs::register_builtin_error_handlers",

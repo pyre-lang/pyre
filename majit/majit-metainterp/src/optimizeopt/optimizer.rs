@@ -2369,12 +2369,14 @@ impl Optimizer {
         // (`walkvirtual.py` raises `NotImplementedError`), so a
         // virtual string that reaches export is a missed force.
         // optimizer.py routes through `optforce = self.optearlyforce`.
-        if matches!(
-            info,
-            crate::optimizeopt::info::PtrInfo::VirtualRawBuffer(_)
-                | crate::optimizeopt::info::PtrInfo::VirtualRawSlice(_)
-                | crate::optimizeopt::info::PtrInfo::Str(_)
-        ) {
+        if info.is_virtual()
+            && matches!(
+                info,
+                crate::optimizeopt::info::PtrInfo::VirtualRawBuffer(_)
+                    | crate::optimizeopt::info::PtrInfo::VirtualRawSlice(_)
+                    | crate::optimizeopt::info::PtrInfo::Str(_)
+            )
+        {
             // optimizer.py `force_box_for_end_of_preamble`:
             // `info.force_at_the_end_of_preamble(box, self.optearlyforce, rec)`.
             // `optforce` is OptEarlyForce, so `emit_extra` walks remaining

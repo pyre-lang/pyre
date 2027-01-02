@@ -8659,15 +8659,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // `rordereddict.py ll_dict_setitem` callback-free / reentrant probes
     // (`@jit.dont_look_inside`, `rlib/jit.py`).
-    publish_upa6(
+    upa4!(
         &mut entries,
         "pyre_object::dictmultiobject::w_dict_object_setitem_callback_free",
         "pyre_object::w_dict_object_setitem_callback_free",
-        |obj, key, hash, hash_known, value, hash_out| unsafe {
-            pyre_object::dictmultiobject::w_dict_object_setitem_callback_free(
-                obj, key, hash, hash_known, value, hash_out,
-            )
-        },
         pyre_object::dictmultiobject::w_dict_object_setitem_callback_free,
     );
     upa4!(
@@ -9053,6 +9048,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::interp_exceptions::rpyexc_occurred",
         "pyre_object::rpyexc_occurred",
         pyre_object::interp_exceptions::rpyexc_occurred,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_object::interp_exceptions::rpyexc_value",
+        "pyre_object::rpyexc_value",
+        pyre_object::interp_exceptions::rpyexc_value,
     );
     cpa0!(
         &mut entries,
@@ -11544,6 +11545,27 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             v.push((rest, addr as i64));
         }
     });
+    // rpython/rlib/special_value.py build_table: these module globals
+    // are immutable. Relocate the raw array bases in the target process.
+    macro_rules! special_tables {
+        ($($name:ident),+ $(,)?) => {
+            $(v.push((concat!("special_value::", stringify!($name)),
+                std::ptr::addr_of!(majit_rlib::special_value::$name) as i64));)+
+        };
+    }
+    special_tables!(
+        acos_special_values,
+        acosh_special_values,
+        asinh_special_values,
+        atanh_special_values,
+        log_special_values,
+        sqrt_special_values,
+        exp_special_values,
+        cosh_special_values,
+        sinh_special_values,
+        tanh_special_values,
+        rect_special_values,
+    );
     v.extend(pyre_class_typeidcell_addrs());
     v.extend(crate::module::_weakref::interp__weakref::type_cell_addrs());
     if let Some(hooks) = crate::importing::optional_module_hooks() {

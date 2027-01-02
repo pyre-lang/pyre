@@ -366,7 +366,9 @@ fn posix_urandom(size: i64) -> pyre_interpreter::PyResult {
 /// the reading to the sandbox controller and to the wasm embedder rather than
 /// to a `SystemTime` neither of them has.
 fn seed_from_time() -> u64 {
-    let secs = pyre_interpreter::module::time::interp_time::duration_since_epoch().as_secs_f64();
+    let secs = pyre_interpreter::module::time::interp_time::pytime_as_seconds_double(
+        pyre_interpreter::module::time::interp_time::system_clock_nanos(),
+    );
     (secs * 256.0) as u64
 }
 

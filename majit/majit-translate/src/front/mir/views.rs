@@ -3836,6 +3836,31 @@ impl<'a> Lowering<'a> {
         block: Variable,
         offset_path: &[&str],
     ) -> Variable {
+        let offset_path: Vec<String> = offset_path.iter().map(|s| s.to_string()).collect();
+        let offset_op =
+            known_array_layout_const(&offset_path).expect("items block offset is known");
+        self.header_displaced_address(mir_bb, block, offset_op)
+    }
+
+    /// The address of the first character of the STR `s`:
+    /// `cast_ptr_to_adr(s) + offsetof(STR, 'chars')` (`rstr.py`
+    /// `_get_raw_buf`), as an Unsigned pair pointer.
+    pub(in crate::front::mir) fn string_chars_address(
+        &mut self,
+        mir_bb: usize,
+        s: Variable,
+    ) -> Variable {
+        let offset = crate::front::from_raw_parts::str_chars_offset() as i64;
+        self.header_displaced_address(mir_bb, s, OpKind::ConstInt(offset))
+    }
+
+    /// `cast_ptr_to_int(block) + offset`, as an Unsigned pair pointer.
+    fn header_displaced_address(
+        &mut self,
+        mir_bb: usize,
+        block: Variable,
+        offset_op: OpKind,
+    ) -> Variable {
         let bb_id = self.emit_bb(mir_bb);
         // A word with no known producer is `cast_ptr_to_int`.
         let header = if self.orig_is_integer(&block) {
@@ -3843,9 +3868,6 @@ impl<'a> Lowering<'a> {
         } else {
             push_cast_ptr_to_int(&mut self.graph, bb_id, block)
         };
-        let offset_path: Vec<String> = offset_path.iter().map(|s| s.to_string()).collect();
-        let offset_op =
-            known_array_layout_const(&offset_path).expect("items block offset is known");
         let offset = self
             .graph
             .push_op_var(bb_id, offset_op, true)
@@ -6546,6 +6568,9 @@ impl<'a> Lowering<'a> {
                     reg,
                     &dest_ty,
                     arg_is_range_full,
+                    call.args.first().is_some_and(|op| {
+                        operand_is_string_header_chars_ptr(self.body, self.llbc, op)
+                    }),
                 )?;
                 let ptr = if tyref_is_mut_u8_slice(&dest_ty, self.llbc) {
                     self.ccharp_memcopy_operand(mir_bb, ptr)
@@ -6796,6 +6821,15 @@ impl<'a> Lowering<'a> {
                 ) if args.len() == 2 => {
                     let ptr_ty = arg_tys[0].as_ref().map(|ty| self.value_type_of(ty));
                     let ptr = match ptr_ty {
+                        // `s.chars` of a STR lowers to the STR, so the
+                        // address of its first character is
+                        // `cast_ptr_to_adr(s) + offsetof(STR, 'chars')`.
+                        _ if call.args.first().is_some_and(|op| {
+                            operand_is_string_header_chars_ptr(self.body, self.llbc, op)
+                        }) =>
+                        {
+                            self.string_chars_address(mir_bb, args[0].clone())
+                        }
                         Some(ty @ (ValueType::Int | ValueType::Unsigned)) => {
                             self.retype_word(mir_bb, args[0].clone(), &ty, &ValueType::Unsigned)
                         }
@@ -10411,8 +10445,10 @@ fn place_is_native_vec_header(place: &Place, mark: &[bool], llbc: &Llbc) -> bool
 /// header rather than a 16-byte GC `ListRepr` `Vec<T>` local: `*mut Vec<T>` /
 /// `*const Vec<T>`, `&Vec<T>` / `&mut Vec<T>` parameters or call results
 /// (`w_bytearray_vec_mut`, `w_array_vec_mut`), and aliases/reborrows derived
-/// from them (`&*ba.data`). Owned `Adt(Vec<T>)` locals and `&owned_local`
-/// borrows stay `false`.
+/// from them (`&*ba.data`). A `&mut [u8]` that is `Vec::as_mut_slice` /
+/// `deref_mut` of such a header, or a whole copy / reborrow of one, is the
+/// same header word ([`tyref_is_mut_u8_slice`]). Owned `Adt(Vec<T>)` locals
+/// and `&owned_local` borrows stay `false`.
 pub(in crate::front::mir) fn native_vec_header_locals(
     body: &Unstructured,
     llbc: &Llbc,
@@ -10444,6 +10480,21 @@ pub(in crate::front::mir) fn native_vec_header_locals(
     while changed {
         changed = false;
         for bb in body.body() {
+            if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+                && let PlaceKind::Local(dest) = call.dest.kind
+                && let dest = dest as usize
+                && dest < n
+                && !native[dest]
+                && tyref_is_mut_u8_slice(&call.dest.ty, llbc)
+                && let CallFunc::Regular(reg) = &call.func
+                && regular_call_name_path(reg, llbc)
+                    .is_some_and(|path| path_is_vec_slice_view(&path))
+                && let Some(Operand::Copy(vec) | Operand::Move(vec)) = call.args.first()
+                && place_is_native_vec_header(vec, &native, llbc)
+            {
+                native[dest] = true;
+                changed = true;
+            }
             for st in &bb.statements {
                 let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() else {
                     continue;
@@ -10453,6 +10504,16 @@ pub(in crate::front::mir) fn native_vec_header_locals(
                 };
                 let dest = dest as usize;
                 if dest >= n || native[dest] {
+                    continue;
+                }
+                if tyref_is_mut_u8_slice(&place.ty, llbc) {
+                    if whole_local_copy_source(rvalue)
+                        .or_else(|| atomic_pure_reborrow_source(rvalue))
+                        .is_some_and(|src| native.get(src).copied().unwrap_or(false))
+                    {
+                        native[dest] = true;
+                        changed = true;
+                    }
                     continue;
                 }
                 if !(tyref_is_raw_ptr_native_kind_none_vec(&place.ty, llbc)
@@ -12965,6 +13026,16 @@ fn operand_bytes_block_length_header(
         .or_else(|| operand_bytes_block_field_header(llbc, body, op, "len", false))
 }
 
+/// [`operand_bytes_block_length_header`] of a local that holds the length.
+pub(in crate::front::mir) fn local_bytes_block_length_header(
+    llbc: &Llbc,
+    body: &Unstructured,
+    local: usize,
+) -> Option<usize> {
+    local_bytes_block_field_header(llbc, body, local, "length", false)
+        .or_else(|| local_bytes_block_field_header(llbc, body, local, "len", false))
+}
+
 fn operand_bytes_block_field_header(
     llbc: &Llbc,
     body: &Unstructured,
@@ -13227,7 +13298,7 @@ fn from_raw_parts_is_bytes_block_chars_view(
 /// `(header as *mut u8).add(LOWLEVEL_STRING_CHARS_OFFSET)` — the same
 /// chars view `str_chars_view_base` reads, without requiring
 /// `bh_lowlevel_string_len` for the length word.
-fn operand_ptr_add_chars_offset_header(
+pub(in crate::front::mir) fn operand_ptr_add_chars_offset_header(
     llbc: &Llbc,
     body: &Unstructured,
     op: &Operand,

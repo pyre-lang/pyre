@@ -3569,6 +3569,13 @@ pub extern "C" fn rpyexc_fetch() -> PyObjectRef {
         Some(fetch) => fetch() as PyObjectRef,
         None => std::ptr::null_mut(),
     };
+    rpyexc_value(value)
+}
+
+/// Convert the word already consumed by the handler. The JIT receives
+/// it from the exception link (flatten.py insert_renamings).
+#[majit_macros::dont_look_inside]
+pub extern "C" fn rpyexc_value(value: PyObjectRef) -> PyObjectRef {
     match RESIDUAL_EXC_VALUE_CONVERTER.get() {
         Some(convert) if !value.is_null() => convert(value),
         _ => value,

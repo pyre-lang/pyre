@@ -422,6 +422,27 @@ fn build_bytes(len: usize, data: *mut BytesBlock) -> PyObjectRef {
     }
 }
 
+/// `W_BytesObject(value)` (`bytesobject.py W_BytesObject.__init__`). Null for a
+/// null `data`, an allocation that failed with a MemoryError.
+///
+/// Look-inside, as [`crate::unicodeobject::w_str_from_storage_and_length`]:
+/// `malloc_typed_managed` records `NewWithVtable` plus the field stores.
+pub fn w_bytes_from_storage(data: *mut BytesBlock) -> PyObjectRef {
+    if data.is_null() {
+        return crate::PY_NULL;
+    }
+    let len = unsafe { crate::unicodeobject::utf8_payload_bytes(data) }.len();
+    crate::lltype::malloc_typed_managed(W_BytesObject {
+        ob_header: PyObject {
+            ob_type: &BYTES_TYPE as *const PyType,
+            w_class: get_instantiate(&BYTES_TYPE),
+        },
+        data,
+        len,
+        ctypes_keepalive_refs: 0,
+    }) as PyObjectRef
+}
+
 /// Wrap an existing PyPy `rpython str` payload for
 /// `BytesListStrategy.wrap`. The immutable block is shared; only the
 /// `W_BytesObject` wrapper is newly allocated.

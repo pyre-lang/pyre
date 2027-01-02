@@ -156,6 +156,13 @@ pub fn space_lookup_builtin(name: &str) -> Option<PyObjectRef> {
 // `_context_recorded` (`error.py OperationError.record_context`), so
 // a frame the error unwinds through does not record a context the
 // raising frame already decided.
+//
+// In a trace and in the blackhole interpreter the exception state holds
+// only between the raising residual and the `catch_exception` that takes
+// it (`pyjitpl.py handle_possible_exception`, `clear_exception`), so it is
+// empty by the time the container's handler runs. The carrier is therefore
+// noted as well: it is the `e` that handler's `except OperationError, e`
+// binds.
 #[derive(Clone, Copy)]
 struct DictCallbackRaise {
     from_hash: bool,
@@ -170,17 +177,45 @@ const NO_DICT_CALLBACK_RAISE: DictCallbackRaise = DictCallbackRaise {
 thread_local! {
     static PENDING_CALLBACK_RAISE: Cell<DictCallbackRaise> =
         const { Cell::new(NO_DICT_CALLBACK_RAISE) };
+
+    /// Carrier word of the noted raise, 0 for none. A GC root of this thread
+    /// (`PyFrameRootArea`).
+    static PENDING_CALLBACK_CARRIER: Cell<i64> = const { Cell::new(0) };
+}
+
+pub(crate) fn capture_pending_callback_carrier_area() -> *const Cell<i64> {
+    PENDING_CALLBACK_CARRIER.with(|cell| cell as *const _)
+}
+
+/// Visit the noted carrier of the calling thread.
+pub fn walk_pending_callback_carrier(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    unsafe {
+        crate::eval::walk_raw_exception_cell_area(capture_pending_callback_carrier_area(), visitor)
+    };
 }
 
 /// Record the raise a dict-key callback is about to publish: whether
-/// `hash_w` (`from_hash`) or `eq_w` raised it, and its carrier's
-/// `context_recorded`.
+/// `hash_w` (`from_hash`) or `eq_w` raised it, its carrier's
+/// `context_recorded`, and the carrier.
 pub fn note_dict_callback_raise(err: &PyError, from_hash: bool) {
     let raise = DictCallbackRaise {
         from_hash,
         context_recorded: err.context_recorded,
     };
     PENDING_CALLBACK_RAISE.with(|cell| cell.set(raise));
+    PENDING_CALLBACK_CARRIER.with(|cell| cell.set(err.as_raw() as i64));
+}
+
+/// A native rpyexc_fetch consumes the exception, including when an
+/// infallible probe discards it. A JIT catch instead takes the backend
+/// word directly, without going through the object-level converter.
+pub(crate) fn forget_fetched_callback(value: PyObjectRef) {
+    PENDING_CALLBACK_CARRIER.with(|cell| {
+        if cell.get() == value as i64 {
+            cell.set(0);
+            take_noted_callback_raise();
+        }
+    });
 }
 
 fn take_noted_callback_raise() -> DictCallbackRaise {
@@ -204,8 +239,14 @@ pub fn take_pending_hash_error() -> PyError {
 /// fetched word may be the low-level MemoryError singleton
 /// (`runtime_ops::fetch_memory_error`).
 fn fetch_pending_callback_error(noted: DictCallbackRaise) -> PyError {
+    // Taken before the fetch, which can collect; only the empty-state arm,
+    // which does not, reads it.
+    let carrier = PENDING_CALLBACK_CARRIER.with(|cell| cell.replace(0));
     let obj = pyre_object::interp_exceptions::rpyexc_fetch();
     if obj.is_null() {
+        if carrier != 0 {
+            return PyError::from_raw(carrier as PyObjectRef);
+        }
         PyError::type_error("unhashable type")
     } else if crate::runtime_ops::rpyexc_fetched_is_memory_error_singleton(obj) {
         crate::runtime_ops::asynchronous_memory_error()
@@ -6311,9 +6352,9 @@ pub(crate) unsafe fn setitem_list(
 /// `W_ListObject.descr_setitem` after `getindex_w`: `self.setitem(idx, w_any)`
 /// and its `except IndexError` arm.
 ///
-/// Returns nothing, like the method. STORE_SUBSCR descends this body, so a
-/// guard that fails in `w_list_setitem_inner` returns to this frame, which
-/// raises. The lock-free arm is `getitem_list`'s `gil_ready` split.
+/// Returns nothing, like the method. A guard that fails in
+/// `w_list_setitem_inner` returns to this frame, which raises. The
+/// lock-free arm is `getitem_list`'s `gil_ready` split.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
@@ -6509,7 +6550,7 @@ pub(crate) fn list_setslice(
         ListStrategy::Bytes => bytes_base_setslice(obj, start, step, slicelength, w_other),
         ListStrategy::Ascii => ascii_base_setslice(obj, start, step, slicelength, w_other),
         ListStrategy::Object => object_base_setslice(obj, start, step, slicelength, w_other),
-        ListStrategy::CPy => cpy_list_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::CPy => switch_to_object_and_setslice(obj, start, step, slicelength, w_other),
     }
 }
 
@@ -6554,8 +6595,10 @@ fn range_list_setslice(
     integer_list_setslice(obj, start, step, slicelength, w_other)
 }
 
-/// `CPyListStrategy.setslice`.
-fn cpy_list_setslice(
+/// `CPyListStrategy.setslice` and the same strategy switch in
+/// `AbstractUnwrappedStrategy.setslice` for an incompatible donor.
+#[inline(never)]
+fn switch_to_object_and_setslice(
     mut obj: PyObjectRef,
     start: i64,
     step: i64,
@@ -6754,7 +6797,6 @@ macro_rules! base_setslice {
             unsafe fn resize(
                 mut obj: PyObjectRef,
                 mut w_other: PyObjectRef,
-                oldsize: i64,
                 start: i64,
                 len2: i64,
                 delta: i64,
@@ -6762,6 +6804,8 @@ macro_rules! base_setslice {
                 unsafe {
                     if delta < 0 {
                         let delta = -delta;
+                        let list = &*(obj as *const pyre_object::listobject::W_ListObject);
+                        let oldsize = list.length_relaxed() as i64;
                         let newsize = oldsize + delta;
                         // `items += [self._none_value] * delta`
                         let $delta = delta;
@@ -6811,25 +6855,17 @@ macro_rules! base_setslice {
 
             #[inline(never)]
             unsafe fn different_strategy(
-                mut obj: PyObjectRef,
+                obj: PyObjectRef,
                 start: i64,
                 step: i64,
                 slicelength: i64,
-                mut w_other: PyObjectRef,
+                w_other: PyObjectRef,
             ) -> Result<(), PyError> {
                 unsafe {
                     if w_list_len(w_other) == 0 {
                         return assign(obj, start, step, slicelength, w_other, 0);
                     }
-                    let w_list = pyre_object::with_roots!(obj, w_other => {
-                        pyre_object::listobject::switch_to_object_strategy(
-                            &mut *(obj as *mut pyre_object::listobject::W_ListObject),
-                        )
-                    });
-                    if w_list.is_null() {
-                        return Err(crate::runtime_ops::fetch_memory_error());
-                    }
-                    object_base_setslice(obj, start, step, slicelength, w_other)
+                    switch_to_object_and_setslice(obj, start, step, slicelength, w_other)
                 }
             }
 
@@ -6843,14 +6879,11 @@ macro_rules! base_setslice {
                 len2: i64,
             ) -> Result<(), PyError> {
                 unsafe {
-                    // `items = self.unerase(w_list.lstorage)`, `oldsize = len(items)`.
-                    let list = &*(obj as *const pyre_object::listobject::W_ListObject);
-                    let oldsize = list.length_relaxed() as i64;
                     if step == 1 {
                         // Support list resizing for non-extended slices.
                         let delta = slicelength - len2;
                         if delta != 0 {
-                            return resize(obj, w_other, oldsize, start, len2, delta);
+                            return resize(obj, w_other, start, len2, delta);
                         }
                     } else if len2 != slicelength {
                         // No resize for extended slices.
@@ -19749,9 +19782,15 @@ fn _unpackiterable_unknown_length(
     } else {
         length_hint(w_iterable, 0)?
     };
-    let _ = pyre_object::gc_roots::pin_root(
-        pyre_object::listobject::w_list_new_object_with_sizehint(sizehint),
-    );
+    let items = pyre_object::listobject::w_list_new_object_with_sizehint(sizehint);
+    // ObjSpace._unpackiterable_unknown_length retries an oversized hint
+    // with an empty list. The helper already handles unrepresentable hints.
+    // A refused GC allocation leaves MemoryError pending before the first
+    // next(), as measured with PySequence_List on v3.15.0 free-threaded.
+    if items.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    let _ = pyre_object::gc_roots::pin_root(items);
     let items_slot = root_base + 1;
     // baseobjspace.py `greenkey = self.iterator_greenkey(w_iterator)`.
     let greenkey = iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(root_base));
@@ -19840,6 +19879,9 @@ pub fn unpackiterable_portal(
                 pyre_object::gc_roots::shadow_stack_get(base + 1),
                 w_item,
             );
+        }
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
     }
     Ok(pyre_object::gc_roots::shadow_stack_get(base + 1))
@@ -28736,6 +28778,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dict_callback_discard_releases_the_carrier() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let err = PyError::value_error("discarded");
+        note_dict_callback_raise(&err, true);
+        crate::runtime_ops::jit_publish_residual_error(err);
+        assert!(!pyre_object::interp_exceptions::rpyexc_fetch().is_null());
+        assert_eq!(PENDING_CALLBACK_CARRIER.with(|cell| cell.get()), 0);
+        assert!(!take_noted_callback_raise().from_hash);
+    }
+
+    /// A trace takes the raise off the exception state at the residual that
+    /// raised it, so the handler finds the state empty and still gets the
+    /// error with its container message.
+    #[test]
+    fn dict_callback_raise_survives_a_cleared_exception_state() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let err = PyError::type_error("unhashable type: 'x'");
+        note_dict_callback_raise(&err, true);
+        crate::runtime_ops::jit_publish_residual_error(err);
+        let _ = crate::runtime_ops::rpyexc_fetch_exception();
+        let fetched = take_pending_dict_key_error(w_int_new(1));
+        assert_eq!(fetched.kind, PyErrorKind::TypeError);
+        assert_eq!(
+            fetched.message_text(),
+            "cannot use 'int' as a dict key (unhashable type: 'x')"
+        );
+        assert_eq!(PENDING_CALLBACK_CARRIER.with(|cell| cell.get()), 0);
+    }
+
     /// `W_Zip.next_w`: one tuple iterator in both slots. An odd remainder
     /// raises after the complete pairs; an even input stops.
     #[test]
@@ -29441,6 +29515,31 @@ mod tests {
             let plain = make_user_instance();
             let plain_type = instance_getclass(plain);
             assert!(getattribute_if_not_from_object(plain_type).is_none());
+        }
+    }
+
+    #[test]
+    fn unpackiterable_stops_at_the_refused_allocation() {
+        use pyre_object::listobject::W_LIST_GC_TYPE_ID;
+        use pyre_object::object_array::PY_OBJECT_ARRAY_GC_TYPE_ID;
+
+        // Refuse the list header, its hinted array, then the first append
+        // to an unhinted list. Only the append may consume an item.
+        for (refused, ask_hint, expected_next) in [
+            (W_LIST_GC_TYPE_ID, true, 1),
+            (PY_OBJECT_ARRAY_GC_TYPE_ID, true, 1),
+            (PY_OBJECT_ARRAY_GC_TYPE_ID, false, 2),
+        ] {
+            let (result, it) = crate::test_hooks::with_refused_type(
+                refused,
+                || {
+                    let seq = w_tuple_new(vec![w_int_new(1), w_int_new(2)]);
+                    (iter(seq).unwrap(), if ask_hint { seq } else { PY_NULL })
+                },
+                |(it, hint)| (_unpackiterable_unknown_length(it, hint), it),
+            );
+            assert_eq!(result.unwrap_err().kind, crate::PyErrorKind::MemoryError);
+            assert_eq!(unsafe { w_int_get_value(next(it).unwrap()) }, expected_next);
         }
     }
 
@@ -30379,22 +30478,24 @@ mod tests {
     }
 
     #[test]
-    fn setslice_copies_after_growing_shrinking_and_switching_strategy() {
-        let list = int_list(&[1, 2, 3, 4, 5]);
-        setslice(list, 1, 3, int_list(&[7, 8, 9]));
-        assert_eq!(list_as_floats(list), [1., 7., 8., 9., 4., 5.]);
-        setslice(list, 1, 5, int_list(&[10]));
-        assert_eq!(list_as_floats(list), [1., 10., 5.]);
+    fn setslice_preserves_the_tail_across_resize_and_strategy_change() {
+        let list = int_list(&[0, 1, 2, 3]);
+        setslice(list, 1, 2, int_list(&[4, 5, 6]));
+        assert_eq!(list_as_floats(list), [0., 4., 5., 6., 2., 3.]);
+        setslice(list, 1, 4, int_list(&[7]));
+        assert_eq!(list_as_floats(list), [0., 7., 2., 3.]);
         assert_eq!(unsafe { w_list_strategy(list) }, ListStrategy::Integer);
 
-        setslice(list, 1, 2, w_list_new(vec![w_none(), w_none()]));
+        let donor = w_list_new(vec![w_none(), w_none()]);
+        setslice(list, 1, 2, donor);
         unsafe {
             assert_eq!(w_list_strategy(list), ListStrategy::Object);
-            assert_eq!(w_list_len(list), 4);
-            assert_eq!(w_int_get_value(w_list_getitem(list, 0).unwrap()), 1);
+            assert_eq!(w_list_len(list), 5);
+            assert_eq!(w_int_get_value(w_list_getitem(list, 0).unwrap()), 0);
             assert_eq!(w_list_getitem(list, 1).unwrap(), w_none());
             assert_eq!(w_list_getitem(list, 2).unwrap(), w_none());
-            assert_eq!(w_int_get_value(w_list_getitem(list, 3).unwrap()), 5);
+            assert_eq!(w_int_get_value(w_list_getitem(list, 3).unwrap()), 2);
+            assert_eq!(w_int_get_value(w_list_getitem(list, 4).unwrap()), 3);
         }
     }
 

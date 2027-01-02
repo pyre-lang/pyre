@@ -7635,8 +7635,8 @@ impl SubWalkRewind {
     /// gateway's rollback arm in [`try_walker_inline_builtin_call`] cannot
     /// flush a `CloseLoop` end after continuing past the rolled-back call.
     /// A mark this descent added is a recorded-but-unexecuted residual
-    /// [`Self::cut`] drops (`fbw_restore_unjournaled_counts`, the same
-    /// restore `decline_frame_locals_setitem` does), so it does not count.
+    /// [`Self::cut`] drops (`fbw_restore_unjournaled_counts`), so it does
+    /// not count.
     pub(crate) fn nothing_applied(&self) -> bool {
         fbw_executed_effect_count() == self.effects_before && !self.unjournaled_before()
     }
@@ -7652,9 +7652,9 @@ impl SubWalkRewind {
     /// Drop this descent's recorded ops and put the unjournaled counts and
     /// `crossed_inline_subwalk` back to the snapshot taken at entry.
     /// Residuals the walk recorded without executing are gone with the cut,
-    /// so the enclosing walk must not keep their poison
-    /// (`decline_frame_locals_setitem`). A recovered decline must not poison
-    /// a later caller-only continuation (`try_adopt_single_frame_blackhole`).
+    /// so the enclosing walk must not keep their poison. A recovered decline
+    /// must not poison a later caller-only continuation
+    /// (`try_adopt_single_frame_blackhole`).
     pub(crate) fn cut<Sym: WalkSym>(&self, ctx: &mut WalkContext<'_, '_, Sym>) {
         cut_declined_subwalk(ctx, self.pre_fold_pos);
         fbw_restore_unjournaled_counts(self.unjournaled_counts_before);
@@ -7851,7 +7851,11 @@ fn walker_guard_builtin_new_class<Sym: WalkSym>(
     walker_pin_type_version_tag(ctx, op_pc, cls_const)
 }
 
-/// Case (a): CALL positional, stamped `activation`, bind required.
+/// A positional CALL of a builtin with a stamped `activation` that has to be
+/// entered through `BuiltinCode.funcrun_obj`: the argument count is not the
+/// one of `fastcall_N`, or the slice wrapper has no jitcode. With the exact
+/// count `_parse` copies the arguments and `__run_N` calls the body that
+/// `fastfunc_N` holds, so both entries record the same operations.
 fn walker_builtin_funcrun_obj_candidate(
     builtin_code: pyre_object::PyObjectRef,
     nargs: usize,
@@ -7863,7 +7867,12 @@ fn walker_builtin_funcrun_obj_candidate(
         return false;
     }
     let arity = unsafe { pyre_interpreter::builtin_code_get_fast_natural_arity(builtin_code) };
-    arity == pyre_interpreter::HOPELESS || nargs != arity as usize
+    arity == pyre_interpreter::HOPELESS
+        || nargs != arity as usize
+        || crate::state::bytecode_for_address(unsafe {
+            pyre_interpreter::builtin_code_get(builtin_code)
+        } as usize)
+        .is_none()
 }
 
 /// `function.py Function.funccall` selects `BuiltinCodeN.fastcall_N` only
@@ -12841,9 +12850,9 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         builtin_inline_decline!("first argument needs the dispatcher's check", fnaddr);
         return Ok(None);
     }
-    // Stamped builtin whose CALL is not an exact `fast_natural_arity` match:
-    // bind through `_match_signature` then descend `funcrun_obj`. Exact-arity
-    // wrap / fastcall hits keep the lookup below.
+    // Stamped builtin whose CALL is not an exact `fast_natural_arity` match,
+    // or whose slice wrapper has no jitcode: bind through `_match_signature`
+    // then descend `funcrun_obj`. Exact-arity wrap hits keep the lookup below.
     let nargs = usize::from(receiver.is_some()) + r_args.len().saturating_sub(2);
     let positional_builtin = !is_call_kw
         && !type_query
@@ -29854,7 +29863,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                     outcome,
                     DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. }
                 ) {
-                    super::residual_call::settle_raw_frees_of_completed_subwalk(
+                    super::residual_call::settle_raw_effects_of_completed_subwalk(
                         ctx.session,
                         saved_subwalk_floor,
                     );
@@ -32419,7 +32428,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 | DispatchOutcome::SubRaise { .. })
                         )
                     {
-                        residual_call::settle_raw_frees_of_completed_subwalk(
+                        residual_call::settle_raw_effects_of_completed_subwalk(
                             parent.session,
                             parent.fbw_mode.subwalk_floor,
                         );
@@ -33231,6 +33240,7 @@ fn apply_test_helper_effect(kind: TestHelperEffectKind) {
                     0,
                     std::mem::size_of::<u64>(),
                     majit_ir::Value::Int(0),
+                    false,
                     u32::MAX / 2,
                 );
             });
@@ -37230,7 +37240,7 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
         match yield_pending_subwalk_frame(frame, pc, is_python_portal)? {}
     }
 
-    let descent_journal_before = fbw_store_journal_len();
+    let descent_journal_before = fbw_cell_store_journal_len();
     let descent_unjournaled_before = fbw_has_unjournaled_effect();
     let mut driver = SubWalkDriver::new(frame, ctx.trace_ctx.get_trace_position());
     let _driver_guard = SubWalkDriverGuard::install(&mut driver.exchange);
@@ -37272,7 +37282,7 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
             if fbw_debug_abort_enabled() {
                 eprintln!(
                     "[subwalk-propagate] jitcode_pc={pc} effects={} unjournaled={} err={error:?}",
-                    fbw_store_journal_len() as i64 - descent_journal_before as i64,
+                    fbw_cell_store_journal_len() as i64 - descent_journal_before as i64,
                     fbw_has_unjournaled_effect() != descent_unjournaled_before,
                 );
             }

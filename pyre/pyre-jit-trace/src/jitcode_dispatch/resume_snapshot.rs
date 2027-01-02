@@ -4561,7 +4561,7 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
         }
         None => CallResultSlot::Unknown,
     };
-    let mut frame = InlineParentFrame::from(InlineParentFrameData {
+    let mut frame = InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -4577,7 +4577,7 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: call_py_opt,
         result_slot,
-    })
+    }
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -4714,7 +4714,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
     };
     // Each push records its own store into this frame's array (`pyjitpl.py`
     // `_opimpl_setarrayitem_vable`), so pausing the frame stores nothing.
-    Ok(InlineParentFrame::from(InlineParentFrameData {
+    Ok(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -4730,7 +4730,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -4777,7 +4777,7 @@ fn helper_parent_call_info(
 ///
 /// `capture_inline_parent_blackhole` would snapshot the Python banks
 /// (`paused_python_live`); this caller is the helper's own jitcode, so the
-/// live helper banks go on `attach_live_caller` and `blackhole` stays empty.
+/// live helper banks are retained on the frame and `blackhole` stays empty.
 /// `build_parent_miframe` rebuilds that `MIFrame` from those banks.
 pub(crate) fn paused_helper_caller_frame_from_banks(
     _trace_ctx: &mut TraceCtx,
@@ -5067,7 +5067,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
         resume_marker_jit_pc as i32,
     )
     .map_err(|_| unavail("Unavail::PausedHelper/BoxesErr"))?;
-    Ok(InlineParentFrame::from(InlineParentFrameData {
+    Ok(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -5083,7 +5083,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }
     .attach_live_caller(
         ctx.registers_r,
         ctx.registers_i,
@@ -5371,7 +5371,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
             OuterActiveBoxesEntryTwin::Plain,
         )
     };
-    Ok(InlineParentFrame::from(InlineParentFrameData {
+    Ok(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: Some(call_jit_pc),
@@ -5387,7 +5387,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -5691,8 +5691,8 @@ fn outermost_helper_heap_writing_at_entry<Sym: WalkSym>(
         .or(ctx.fbw_mode.transparent_helper_heap_writing_at_entry)
 }
 
-/// `store_attr_direct` bumps the executed odometer without a list/cell
-/// journal entry. CALL-entry collapse re-applies that store
+/// A list store (`fbw_array_item_stored_since`) and `store_attr_direct`,
+/// which bumps the executed odometer without a journal entry, both count. CALL-entry collapse re-applies that store
 /// (`capture_converted_driver_helper_guard`; `functional.py` `__index__`).
 /// A declined residual (`fbw_mark_unjournaled_effect`) recorded since `mark`
 /// counts as well: it stays on the trace and compiled code runs it before
@@ -5705,7 +5705,7 @@ fn helper_unjournaled_effect_since(mark: FbwEffectJournalMark) -> bool {
 fn unjournaled_effect_between(mark: FbwEffectJournalMark, now: FbwEffectJournalMark) -> bool {
     let journaled = now.journaled_since(mark);
     let executed = now.executed.saturating_sub(mark.executed);
-    now.stores > mark.stores || executed > journaled || now.declined > mark.declined
+    fbw_array_item_stored_since(mark) || executed > journaled || now.declined > mark.declined
 }
 
 /// True when a heap-writing residual, a journaled live-heap effect, or an
@@ -5826,7 +5826,7 @@ fn capture_converted_driver_helper_guard<Sym: WalkSym>(
         return false;
     }
     // CALL-entry re-runs the helper (`resume_in_blackhole`). A list store
-    // (`fbw_store_journal_root`, `calls[0] += 1`) or a STORE_ATTR fold
+    // (`fbw_array_item_stored_since`, `calls[0] += 1`) or a STORE_ATTR fold
     // (`store_attr_direct`, `self.n += 1`) would apply twice. Bound's
     // `__index__` is a pure load; its executed-effect delta is the cell/gc
     // journal of W_Range setfields (`fbw_gc_store_journal_push`) and must
@@ -6428,7 +6428,6 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
 pub(crate) fn numbered_helper_chain_has_effect(session: &WalkSession) -> bool {
     let counters = fbw_effect_counters();
     if counters.heap_writing == 0
-        && counters.mark.stores == 0
         && counters.mark.list_effects == 0
         && counters.mark.cells == 0
         && counters.mark.executed == 0

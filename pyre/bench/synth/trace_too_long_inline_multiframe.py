@@ -3,13 +3,9 @@
 # three independently observable containers before the limit lands; replaying
 # from the caller's CALL applies an iteration twice, while collapsing the
 # callee onto the caller loses its locals/operand stack.
-# The limit is chosen so the cut lands inside leaf after its three mutations,
-# past the zero-effect call_trace prologue walk. From 107 to 130 the loops,
-# aborts and guard failures are the same and nearly every cut lands there. A
-# few cuts in the module code move between the single-frame and multi-frame
-# counters when a trace gets one or two operations shorter or longer. At 114
-# those counters are the same for the neighbours 112-115, on dynasm, cranelift
-# and wasm, and also for traces about two operations longer.
+# The first cut in leaf can land inside space.setitem itself. A later
+# attempt starts at the dictionary store and crosses the limit inside
+# arithmetic. Keep the limit fixed so the handoff covers both paths.
 import atexit
 
 # Keep lazy shutdown imports outside this fixture's tiny trace limit. The

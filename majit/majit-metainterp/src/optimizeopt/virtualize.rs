@@ -310,7 +310,7 @@ impl OptVirtualize {
         &self,
         offset: i64,
         parent: &Operand,
-        _source_op: &Op,
+        source_op: &Op,
         source_op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) {
@@ -320,7 +320,23 @@ impl OptVirtualize {
             last_guard_pos: -1,
             avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
         };
-        let b = Operand::from_bound_op(source_op_rc);
+        // virtualize.py `make_virtual_raw_slice`: replace_op_with a fresh op
+        // carrying the discovered-constant offset without mutating source_op_rc.
+        let args = [
+            source_op.arg(0),
+            Operand::const_in(majit_ir::Const::Int(offset), &ctx.arena),
+        ];
+        // SAFETY: source_op's descr is not set or cleared while this view lives.
+        let new_raw = match unsafe { source_op.descr_ref() } {
+            Some(descr) => Op::with_descr(source_op.opcode, &args, (*descr).clone()),
+            None => Op::new(source_op.opcode, &args),
+        };
+        let newop = majit_ir::OpRc::new_in(&ctx.arena, new_raw);
+        ctx.arena.adopt_op(&newop);
+        newop.pos().set(source_op_rc.pos().get());
+        OptContext::link_replaced_producer(source_op_rc, &newop);
+        ctx.supersede_restart_producer(&newop);
+        let b = Operand::from_bound_op(&newop);
         ctx.set_ptr_info(&b, PtrInfo::VirtualRawSlice(opinfo));
     }
 
@@ -331,19 +347,31 @@ impl OptVirtualize {
     /// constant-folded allocation length.
     fn make_virtual_raw_memory(
         &self,
-        size: usize,
+        size: i64,
         func: i64,
         source_op: &Op,
         source_op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) {
-        let opinfo = crate::optimizeopt::info::RawBufferPtrInfo::new(
-            func,
-            size,
-            // SAFETY: op's descr is not set or cleared while this view lives.
-            unsafe { source_op.descr_ref() }.map(|d| (*d).clone()),
-        );
-        let b = Operand::from_bound_op(source_op_rc);
+        // SAFETY: source_op's descr is not set or cleared while this view lives.
+        let descr = unsafe { source_op.descr_ref() }.map(|d| (*d).clone());
+        let opinfo = crate::optimizeopt::info::RawBufferPtrInfo::new(func, size, descr.clone());
+        // virtualize.py `make_virtual_raw_memory`: replace_op_with a fresh op
+        // carrying the discovered-constant size without mutating source_op_rc.
+        let args = [
+            source_op.arg(0),
+            Operand::const_in(majit_ir::Const::Int(size), &ctx.arena),
+        ];
+        let new_raw = match descr {
+            Some(d) => Op::with_descr(source_op.opcode, &args, d),
+            None => Op::new(source_op.opcode, &args),
+        };
+        let newop = majit_ir::OpRc::new_in(&ctx.arena, new_raw);
+        ctx.arena.adopt_op(&newop);
+        newop.pos().set(source_op_rc.pos().get());
+        OptContext::link_replaced_producer(source_op_rc, &newop);
+        ctx.supersede_restart_producer(&newop);
+        let b = Operand::from_bound_op(&newop);
         ctx.set_ptr_info(&b, PtrInfo::VirtualRawBuffer(opinfo));
     }
 
@@ -355,7 +383,7 @@ impl OptVirtualize {
         let mut total_offset: i64 = 0;
         loop {
             match ctx.peek_ptr_info(&current) {
-                Some(PtrInfo::VirtualRawSlice(slice)) => {
+                Some(PtrInfo::VirtualRawSlice(slice)) if !slice.parent.is_none() => {
                     // info.py RawSlicePtrInfo.getitem_raw recurses
                     // into `self.parent.getitem_raw(self.offset + offset,
                     // ...)`; RPython int has no overflow so a chain of
@@ -364,7 +392,9 @@ impl OptVirtualize {
                     total_offset = total_offset.checked_add(slice.offset)?;
                     current = ctx.resolve_operand_operand(&slice.parent);
                 }
-                Some(PtrInfo::VirtualRawBuffer(_)) => return Some((current, total_offset)),
+                Some(PtrInfo::VirtualRawBuffer(buf)) if buf.is_virtual() => {
+                    return Some((current, total_offset));
+                }
                 _ => return None,
             }
         }
@@ -395,7 +425,15 @@ impl OptVirtualize {
             last_guard_pos: -1,
             avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
         };
-        let b = Operand::from_bound_op(op_rc);
+        // virtualize.py `make_virtual`: replace_op_with a fresh op and attach
+        // the virtual InstancePtrInfo to the replacement.
+        let newop =
+            majit_ir::OpRc::new_in(&ctx.arena, Op::with_descr(op.opcode, &[], (*descr).clone()));
+        ctx.arena.adopt_op(&newop);
+        newop.pos().set(op_rc.pos().get());
+        OptContext::link_replaced_producer(op_rc, &newop);
+        ctx.supersede_restart_producer(&newop);
+        let b = Operand::from_bound_op(&newop);
         ctx.set_ptr_info(&b, PtrInfo::Virtual(vinfo));
         OptimizationResult::Remove
     }
@@ -409,7 +447,15 @@ impl OptVirtualize {
         // SAFETY: op's descr is not set or cleared while this view lives.
         let descr = unsafe { op.descr_ref() }.expect("NEW needs descr");
         let vinfo = VirtualStructInfo::new((*descr).clone());
-        let b = Operand::from_bound_op(op_rc);
+        // virtualize.py `make_vstruct`: replace_op_with a fresh op and attach
+        // the virtual StructPtrInfo to the replacement.
+        let newop =
+            majit_ir::OpRc::new_in(&ctx.arena, Op::with_descr(op.opcode, &[], (*descr).clone()));
+        ctx.arena.adopt_op(&newop);
+        newop.pos().set(op_rc.pos().get());
+        OptContext::link_replaced_producer(op_rc, &newop);
+        ctx.supersede_restart_producer(&newop);
+        let b = Operand::from_bound_op(&newop);
         ctx.set_ptr_info(&b, PtrInfo::VirtualStruct(vinfo));
         OptimizationResult::Remove
     }
@@ -433,8 +479,20 @@ impl OptVirtualize {
                 let is_struct = descr
                     .as_array_descr()
                     .is_some_and(|ad| ad.is_array_of_structs());
+                // virtualize.py `make_varray`: replace_op_with a fresh op
+                // carrying the discovered-constant size without mutating op_rc.
+                let size_const = Operand::const_in(majit_ir::Const::Int(size), &ctx.arena);
+                let newop = majit_ir::OpRc::new_in(
+                    &ctx.arena,
+                    Op::with_descr(op.opcode, &[size_const], (*descr).clone()),
+                );
+                ctx.arena.adopt_op(&newop);
+                newop.pos().set(op_rc.pos().get());
+                OptContext::link_replaced_producer(op_rc, &newop);
+                ctx.supersede_restart_producer(&newop);
+                let b = Operand::from_bound_op(&newop);
                 if is_struct {
-                    // virtualize.py:31: assert clear
+                    // virtualize.py: assert clear
                     debug_assert!(matches!(op.opcode, OpCode::NewArrayClear));
                     // info.py ArrayStructInfo: lgt = len(descr.get_all_fielddescrs())
                     let fielddescrs = descr
@@ -454,7 +512,6 @@ impl OptVirtualize {
                         last_guard_pos: -1,
                         avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
                     };
-                    let b = Operand::from_bound_op(op_rc);
                     ctx.set_ptr_info(&b, PtrInfo::VirtualArrayStruct(vinfo));
                 } else {
                     // virtualize.py `make_varray` passes
@@ -492,7 +549,6 @@ impl OptVirtualize {
                         last_guard_pos: -1,
                         avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
                     };
-                    let b = Operand::from_bound_op(op_rc);
                     ctx.set_ptr_info(&b, PtrInfo::VirtualArray(vinfo));
                 }
                 return OptimizationResult::Remove;
@@ -1125,6 +1181,7 @@ impl OptVirtualize {
         }
         let length = resolved.with_ptr_info(|opt| match opt {
             Some(PtrInfo::VirtualArray(vinfo)) => Some(vinfo.items.len() as i64),
+            Some(PtrInfo::VirtualArrayStruct(vinfo)) => Some(vinfo.element_fields.len() as i64),
             _ => None,
         });
         if let Some(len) = length {
@@ -1132,6 +1189,8 @@ impl OptVirtualize {
             ctx.make_constant_box(&b, Value::Int(len));
             return OptimizationResult::Remove;
         }
+        // virtualize.py optimize_ARRAYLEN_GC: else: self.make_nonnull(op.getarg(0))
+        ctx.make_nonnull(&array_box);
         OptimizationResult::PassOn
     }
 
@@ -1210,27 +1269,30 @@ impl OptVirtualize {
             .resolve_operand_operand_opt(op.arg_ref(1))
             .and_then(|b_| ctx.get_constant_int_box(&b_))
         {
-            let elem_idx = index as usize;
             let value_op = value_ref.clone();
-            let did_write = array_box
+            let is_virtual_array_struct = array_box
                 .as_ref()
                 .and_then(|b| {
                     ctx.with_ptr_info_mut(b, |info| {
-                        if let PtrInfo::VirtualArrayStruct(vinfo) = info
-                            && elem_idx < vinfo.element_fields.len()
-                        {
+                        let PtrInfo::VirtualArrayStruct(vinfo) = info else {
+                            return false;
+                        };
+                        // info.py ArrayStructInfo.setinteriorfield_virtual:
+                        // silently ignore negative or out-of-range indices.
+                        if index >= 0 && (index as usize) < vinfo.element_fields.len() {
                             set_field(
-                                &mut vinfo.element_fields[elem_idx],
+                                &mut vinfo.element_fields[index as usize],
                                 field_idx,
                                 value_op.clone(),
                             );
-                            return true;
                         }
-                        false
+                        true
                     })
                 })
                 .unwrap_or(false);
-            if did_write {
+            if is_virtual_array_struct {
+                // virtualize.py optimize_SETINTERIORFIELD_GC returns after
+                // calling setinteriorfield_virtual for any constant index.
                 return OptimizationResult::Remove;
             }
         }
@@ -1282,7 +1344,13 @@ impl OptVirtualize {
         };
         let info = ctx.peek_ptr_info(&arg0);
         match info {
-            Some(PtrInfo::VirtualRawBuffer(_)) | Some(PtrInfo::VirtualRawSlice(_)) => {
+            Some(i)
+                if i.is_virtual()
+                    && matches!(
+                        i,
+                        PtrInfo::VirtualRawBuffer(_) | PtrInfo::VirtualRawSlice(_)
+                    ) =>
+            {
                 self.make_virtual_raw_slice(offset, &arg0, op, op_rc, ctx);
                 OptimizationResult::Remove
             }
@@ -1625,22 +1693,19 @@ impl OptVirtualize {
         // / `virtualize.py` `vrefinfo.descr` parity.
         let vref_descr: DescrRef = self.vrefinfo.borrow().descr.clone();
 
+        // virtualize.py optimize_VIRTUAL_REF: construct newop, attach
+        // VirtualInfo, forward op -> newop, and install token/forced fields
+        // before emitting FORCE_TOKEN downstream.
+        let newop = majit_ir::OpRc::new_in(
+            &ctx.arena,
+            Op::with_descr(OpCode::NewWithVtable, &[], vref_descr.clone()),
+        );
+        ctx.arena.adopt_op(&newop);
+        newop.pos().set(op_rc.pos().get());
+
         // virtualize.py: token = ResOperation(rop.FORCE_TOKEN, [])
         let token_op = majit_ir::OpRc::new_in(&ctx.arena, Op::new(OpCode::ForceToken, &[]));
         ctx.arena.adopt_op(&token_op);
-        if let Some(o) = opt.as_deref_mut() {
-            if let Err(crate::optimize::InvalidLoop(reason)) =
-                o.send_extra_operation_after(ctx.current_pass_idx, &token_op, ctx)
-            {
-                ctx.signal_invalid_loop(reason);
-            }
-        } else {
-            // no optimizer: a pass run alone has no chain after it; the op ends at `Optimizer.emit`
-            ctx.emit_rc(token_op.clone());
-        }
-        ctx.set_ptr_info(&Operand::from_bound_op(&token_op), PtrInfo::nonnull());
-
-        // virtualize.py optimize_VIRTUAL_REF: vrefvalue.setfield(descr_forced, newop, CONST_NULL)
 
         // virtualize.py: make_virtual(c_cls, newop, vref_descr)
         // → InstancePtrInfo(descr, known_class, is_virtual=True)
@@ -1658,17 +1723,6 @@ impl OptVirtualize {
                 ),
             ),
         ]);
-        // info.py AbstractStructPtrInfo stores no fielddescr side-list; the SizeDescr
-        // (VRefSizeDescr.all_fielddescrs) is the authoritative view.
-        // virtualize.py: newop = ResOperation(rop.NEW_WITH_VTABLE, [],
-        // descr=vref_descr). It takes the VIRTUAL_REF's position, which
-        // resolves to it through `op.set_forwarded(newop)`.
-        let newop = majit_ir::OpRc::new_in(
-            &ctx.arena,
-            Op::with_descr(OpCode::NewWithVtable, &[], vref_descr.clone()),
-        );
-        ctx.arena.adopt_op(&newop);
-        newop.pos().set(op_rc.pos().get());
         let vinfo = VirtualInfo {
             descr: vref_descr,
             known_class,
@@ -1680,6 +1734,20 @@ impl OptVirtualize {
         // virtualize.py: op.set_forwarded(newop); newop.set_forwarded(vrefvalue)
         Operand::from_bound_op(op_rc).set_forwarded_op(&newop);
         ctx.set_ptr_info(&Operand::from_bound_op(&newop), PtrInfo::Virtual(vinfo));
+
+        if let Some(o) = opt.as_deref_mut() {
+            if let Err(crate::optimize::InvalidLoop(reason)) =
+                o.send_extra_operation_after(ctx.current_pass_idx, &token_op, ctx)
+            {
+                ctx.signal_invalid_loop(reason);
+            }
+        } else {
+            // no optimizer: a pass run alone has no chain after it; the op ends at `Optimizer.emit`
+            ctx.emit_rc(token_op.clone());
+        }
+        // virtualize.py optimize_VIRTUAL_REF ends with `return self.emit(token)`,
+        // so last_emitted_operation is no longer REMOVED.
+        self.last_emitted_was_removed.set(false);
 
         OptimizationResult::Remove
     }
@@ -1881,8 +1949,7 @@ impl OptVirtualize {
         // optimize_GUARD_NO_EXCEPTION / optimize_GUARD_NOT_FORCED read the
         // snapshot.
         let prior_emitted_was_removed = self.last_emitted_was_removed.get();
-        self.last_emitted_was_removed.set(false);
-        match op.opcode {
+        let result = match op.opcode {
             // virtualize.py: optimize_NEW_WITH_VTABLE → make_virtual.
             // InstancePtrInfo(descr, known_class, is_virtual=True)
             OpCode::NewWithVtable => self.optimize_new_with_vtable(op, op_rc, ctx),
@@ -2053,8 +2120,8 @@ impl OptVirtualize {
             // `pending_guard_class_postprocess` uses, and
             // `drain_pending_finish_guard_postprocess` does the insert.
             OpCode::Finish => {
-                *self.finish_guard_op.borrow_mut() =
-                    self.last_guard_not_forced_2.borrow_mut().take();
+                // virtualize.py optimize_FINISH: self._finish_guard_op = self._last_guard_not_forced_2
+                *self.finish_guard_op.borrow_mut() = self.last_guard_not_forced_2.borrow().clone();
                 OptimizationResult::PassOn
             }
 
@@ -2119,19 +2186,17 @@ impl OptVirtualize {
                             && let Some(size) =
                                 ctx.get_constant_int_box(&op.arg_ref(1).get_box_replacement(false))
                         {
-                            // virtualize.py:53 func = source_op.getarg(0).getint()
+                            // virtualize.py make_virtual_raw_memory: func = source_op.getarg(0).getint()
                             let func =
                                 op.arg_ref(0).get_box_replacement(false).const_int().expect(
-                                    "virtualize.py:53 source_op.getarg(0) must be ConstInt",
+                                    "virtualize.py make_virtual_raw_memory: source_op.getarg(0) must be ConstInt",
                                 );
-                            self.make_virtual_raw_memory(size as usize, func, op, op_rc, ctx);
+                            self.make_virtual_raw_memory(size, func, op, op_rc, ctx);
                             self.last_emitted_was_removed.set(true);
                             return OptimizationResult::Remove;
                         }
-                        return OptimizationResult::PassOn;
-                    }
-                    // virtualize.py do_RAW_FREE
-                    if ei.oopspecindex == OopSpecIndex::RawFree {
+                        OptimizationResult::PassOn
+                    } else if ei.oopspecindex == OopSpecIndex::RawFree {
                         // virtualize.py do_RAW_FREE:
                         //   opinfo = getrawptrinfo(op.getarg(1))
                         //   if opinfo and opinfo.is_virtual():
@@ -2140,19 +2205,21 @@ impl OptVirtualize {
                         if op.num_args() >= 2 && Self::is_virtual(op.arg_ref(1), ctx) {
                             return OptimizationResult::Remove;
                         }
-                        return OptimizationResult::PassOn;
-                    }
-                    // virtualize.py:232-236 OS_JIT_FORCE_VIRTUALIZABLE
-                    //   info = getptrinfo(op.getarg(1))
-                    //   if info and info.is_virtual():
-                    //       return
-                    //   # falls off (no else branch matches) → REMOVED
-                    if ei.oopspecindex == OopSpecIndex::JitForceVirtualizable {
+                        OptimizationResult::PassOn
+                    } else if ei.oopspecindex == OopSpecIndex::JitForceVirtualizable {
+                        // virtualize.py optimize_CALL_N OS_JIT_FORCE_VIRTUALIZABLE:
+                        //   info = getptrinfo(op.getarg(1))
+                        //   if info and info.is_virtual():
+                        //       return
+                        //   # falls off (no else branch matches) → REMOVED
                         return OptimizationResult::Remove;
+                    } else {
+                        OptimizationResult::PassOn
                     }
+                } else {
+                    // virtualize.py optimize_CALL_N else: return self.emit(op)
+                    OptimizationResult::PassOn
                 }
-                // virtualize.py:237-238 else: return self.emit(op)
-                OptimizationResult::PassOn
             }
 
             // RecordKnownResult + CallPure must pass through to OptPure
@@ -2187,7 +2254,17 @@ impl OptVirtualize {
             // emit_guard_operation), which majit mirrors in
             // OptContext::emit / emit_guard_operation.
             _ => OptimizationResult::PassOn,
+        };
+        if matches!(
+            result,
+            OptimizationResult::PassOn
+                | OptimizationResult::Emit(_)
+                | OptimizationResult::Replace(_)
+                | OptimizationResult::Restart(_)
+        ) {
+            self.last_emitted_was_removed.set(false);
         }
+        result
     }
 
     fn setup(&self) {
@@ -7553,7 +7630,7 @@ mod tests {
                 .expect("raw buffer box must already be an op arg");
             ctx.set_ptr_info(
                 &b,
-                PtrInfo::VirtualRawBuffer(RawBufferPtrInfo::new(0, size, None)),
+                PtrInfo::VirtualRawBuffer(RawBufferPtrInfo::new(0, size as i64, None)),
             );
         }
 
@@ -8965,5 +9042,589 @@ mod tests {
             "the leaf TAGBOX must resolve to the SETFIELD_GC value i40; \
              got {failargs:?}"
         );
+    }
+
+    #[test]
+    fn arraylen_gc_folds_virtual_array_struct() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 10);
+        let descr = array_descr(1);
+        let arr_box = crate::history::test_support::rooted_resop_operand(Type::Ref, 10);
+        ctx.set_ptr_info(
+            &arr_box,
+            PtrInfo::VirtualArrayStruct(ArrayStructInfo {
+                descr: descr.clone(),
+                element_fields: vec![
+                    majit_ir::ptr_info::VirtualFieldList::new(),
+                    majit_ir::ptr_info::VirtualFieldList::new(),
+                    majit_ir::ptr_info::VirtualFieldList::new(),
+                ],
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+        let pass = OptVirtualize::new();
+        let len_op = OpRc::new(Op::with_descr(OpCode::ArraylenGc, &[arr_box], descr));
+        len_op.pos().set(OpRef::int_op(11));
+        assert!(matches!(
+            pass.propagate_forward(&len_op, &len_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        assert_eq!(
+            ctx.get_constant_int_box(&Operand::from_bound_op(&len_op)),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn new_array_materializes_intbound_constant_size_and_raw_malloc_rejects_negative() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 10);
+        let n_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(0));
+        let n_box = Operand::InputArg(&n_ia);
+        ctx.setintbound(
+            &n_box,
+            &crate::optimizeopt::intutils::IntBound::from_constant(3),
+        );
+
+        let descr = array_descr(2);
+        let new_op = OpRc::new(Op::with_descr(OpCode::NewArray, &[n_box.clone()], descr));
+        new_op.pos().set(OpRef::ref_op(10));
+        let pass = OptVirtualize::new();
+        assert!(matches!(
+            pass.propagate_forward(&new_op, &new_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        assert!(
+            new_op.arg(0).const_int().is_none(),
+            "make_varray must not mutate the original source_op_rc in place"
+        );
+        let repl = Operand::from_bound_op(&new_op).get_box_replacement(false);
+        let repl_op = repl
+            .bound_op()
+            .expect("original op must forward to replacement OpRc");
+        assert!(!OpRc::ptr_eq(&new_op, &repl_op));
+        assert_eq!(
+            repl_op.arg(0).const_int(),
+            Some(3),
+            "replacement NEW_ARRAY must carry the materialized ConstInt size"
+        );
+        let forced = ctx.force_box_inline(&repl);
+        let forced_op = forced.bound_op().expect("forced array must be an OpRc");
+        assert_eq!(forced_op.opcode, OpCode::NewArray);
+        assert_eq!(forced_op.arg(0).const_int(), Some(3));
+
+        let fn_box = Operand::const_in(majit_ir::Const::Int(0x1000), &ctx.arena);
+        let neg_two = Operand::const_in(majit_ir::Const::Int(-2), &ctx.arena);
+        let neg_one = Operand::const_in(majit_ir::Const::Int(-1), &ctx.arena);
+        let call_descr = majit_ir::descr::make_call_descr(
+            vec![Type::Int],
+            Type::Int,
+            majit_ir::EffectInfo::new(
+                majit_ir::ExtraEffect::CanRaise,
+                OopSpecIndex::RawMallocVarsizeChar,
+            ),
+        );
+        // virtualize.py do_RAW_MALLOC_VARSIZE_CHAR accepts every constant int,
+        // including negative sizes, and sets last_emitted_operation = REMOVED.
+        let raw_malloc_neg2 = OpRc::new(Op::with_descr(
+            OpCode::CallI,
+            &[fn_box.clone(), neg_two],
+            call_descr.clone(),
+        ));
+        raw_malloc_neg2.pos().set(OpRef::int_op(11));
+        assert!(
+            matches!(
+                pass.propagate_forward(&raw_malloc_neg2, &raw_malloc_neg2, &mut None, &mut ctx),
+                OptimizationResult::Remove
+            ),
+            "constant negative RawMallocVarsizeChar (-2) must follow upstream virtualization"
+        );
+        let neg2_repl = Operand::from_bound_op(&raw_malloc_neg2).get_box_replacement(false);
+        assert!(
+            neg2_repl.with_ptr_info(|i| matches!(
+                i,
+                Some(PtrInfo::VirtualRawBuffer(b)) if b.size == -2 && b.is_virtual()
+            )),
+            "size -2 must produce a virtual RawBufferPtrInfo with size == -2"
+        );
+        let guard = OpRc::new(Op::new(OpCode::GuardNoException, &[]));
+        assert!(
+            matches!(
+                pass.propagate_forward(&guard, &guard, &mut None, &mut ctx),
+                OptimizationResult::Remove
+            ),
+            "GUARD_NO_EXCEPTION after removed negative RawMallocVarsizeChar must be dropped"
+        );
+
+        let raw_malloc_neg1 = OpRc::new(Op::with_descr(
+            OpCode::CallI,
+            &[fn_box, neg_one],
+            call_descr,
+        ));
+        raw_malloc_neg1.pos().set(OpRef::int_op(12));
+        assert!(matches!(
+            pass.propagate_forward(&raw_malloc_neg1, &raw_malloc_neg1, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        let neg1_repl = Operand::from_bound_op(&raw_malloc_neg1).get_box_replacement(false);
+        assert!(
+            neg1_repl.with_ptr_info(|i| matches!(
+                i,
+                Some(PtrInfo::VirtualRawBuffer(b)) if b.size == -1 && !b.is_virtual() && b.buffer.is_none()
+            )),
+            "size -1 must produce a non-virtual RawBufferPtrInfo with buffer = None"
+        );
+    }
+
+    #[test]
+    fn raw_malloc_and_raw_slice_replace_op_without_mutating_source_and_force_constant_args() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 20);
+        let size_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(0));
+        let size_box = Operand::InputArg(&size_ia);
+        ctx.setintbound(
+            &size_box,
+            &crate::optimizeopt::intutils::IntBound::from_constant(16),
+        );
+        let off_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(1));
+        let off_box = Operand::InputArg(&off_ia);
+        ctx.setintbound(
+            &off_box,
+            &crate::optimizeopt::intutils::IntBound::from_constant(4),
+        );
+
+        let fn_box = Operand::const_in(majit_ir::Const::Int(0x2000), &ctx.arena);
+        let malloc_descr = majit_ir::descr::make_call_descr(
+            vec![Type::Int],
+            Type::Int,
+            majit_ir::EffectInfo::new(
+                majit_ir::ExtraEffect::CanRaise,
+                OopSpecIndex::RawMallocVarsizeChar,
+            ),
+        );
+        let malloc_op = OpRc::new(Op::with_descr(
+            OpCode::CallI,
+            &[fn_box, size_box],
+            malloc_descr,
+        ));
+        malloc_op.pos().set(OpRef::int_op(20));
+
+        let pass = OptVirtualize::new();
+        assert!(matches!(
+            pass.propagate_forward(&malloc_op, &malloc_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        assert!(
+            malloc_op.arg(1).const_int().is_none(),
+            "make_virtual_raw_memory must not mutate source_op_rc"
+        );
+        let malloc_repl = Operand::from_bound_op(&malloc_op).get_box_replacement(false);
+        let malloc_repl_op = malloc_repl
+            .bound_op()
+            .expect("malloc_op must forward to replacement");
+        assert!(!OpRc::ptr_eq(&malloc_op, &malloc_repl_op));
+        assert_eq!(malloc_repl_op.arg(1).const_int(), Some(16));
+
+        let slice_op = OpRc::new(Op::new(OpCode::IntAdd, &[malloc_repl.clone(), off_box]));
+        slice_op.pos().set(OpRef::int_op(21));
+        assert!(matches!(
+            pass.propagate_forward(&slice_op, &slice_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        assert!(
+            slice_op.arg(1).const_int().is_none(),
+            "make_virtual_raw_slice must not mutate source_op_rc"
+        );
+        let slice_repl = Operand::from_bound_op(&slice_op).get_box_replacement(false);
+        let slice_repl_op = slice_repl
+            .bound_op()
+            .expect("slice_op must forward to replacement");
+        assert!(!OpRc::ptr_eq(&slice_op, &slice_repl_op));
+        assert_eq!(slice_repl_op.arg(1).const_int(), Some(4));
+
+        let forced_slice = ctx.force_box_inline(&slice_repl);
+        let forced_slice_op = forced_slice
+            .bound_op()
+            .expect("forced slice must be an OpRc");
+        assert_eq!(forced_slice_op.opcode, OpCode::IntAdd);
+        assert_eq!(forced_slice_op.arg(1).const_int(), Some(4));
+        let emitted_malloc = ctx
+            .new_operations
+            .iter()
+            .find(|o| o.opcode == OpCode::CallI)
+            .expect("forcing slice must emit parent raw malloc");
+        assert_eq!(emitted_malloc.arg(1).const_int(), Some(16));
+    }
+
+    #[test]
+    fn residual_raw_malloc_raw_free_and_virtual_ref_clear_removed_call_state() {
+        let malloc_descr = majit_ir::descr::make_call_descr(
+            vec![Type::Int],
+            Type::Int,
+            majit_ir::EffectInfo::new(
+                majit_ir::ExtraEffect::CanRaise,
+                OopSpecIndex::RawMallocVarsizeChar,
+            ),
+        );
+        let free_descr = majit_ir::descr::make_call_descr(
+            vec![Type::Int],
+            Type::Void,
+            majit_ir::EffectInfo::new(majit_ir::ExtraEffect::CanRaise, OopSpecIndex::RawFree),
+        );
+        let vref_descr = crate::virtualref::VirtualRefInfo::new();
+
+        // Case 1: eliminated raw malloc -> residual non-const raw malloc -> GUARD_NO_EXCEPTION kept
+        {
+            let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 10);
+            let fn_box = Operand::const_in(majit_ir::Const::Int(0x1000), &ctx.arena);
+            let const_sz = Operand::const_in(majit_ir::Const::Int(8), &ctx.arena);
+            let var_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(0));
+            let var_sz = Operand::InputArg(&var_ia);
+
+            let pass = OptVirtualize::new().with_vrefinfo(vref_descr.clone());
+            let elim = OpRc::new(Op::with_descr(
+                OpCode::CallI,
+                &[fn_box.clone(), const_sz],
+                malloc_descr.clone(),
+            ));
+            elim.pos().set(OpRef::int_op(10));
+            assert!(matches!(
+                pass.propagate_forward(&elim, &elim, &mut None, &mut ctx),
+                OptimizationResult::Remove
+            ));
+
+            let resid = OpRc::new(Op::with_descr(
+                OpCode::CallI,
+                &[fn_box, var_sz],
+                malloc_descr.clone(),
+            ));
+            resid.pos().set(OpRef::int_op(11));
+            assert!(matches!(
+                pass.propagate_forward(&resid, &resid, &mut None, &mut ctx),
+                OptimizationResult::PassOn
+            ));
+
+            let g = OpRc::new(Op::new(OpCode::GuardNoException, &[]));
+            assert!(
+                matches!(
+                    pass.propagate_forward(&g, &g, &mut None, &mut ctx),
+                    OptimizationResult::PassOn
+                ),
+                "residual RAW_MALLOC_VARSIZE_CHAR must clear last_emitted_was_removed"
+            );
+        }
+
+        // Case 2: eliminated raw malloc -> residual raw free -> GUARD_NO_EXCEPTION kept
+        {
+            let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 10);
+            let fn_box = Operand::const_in(majit_ir::Const::Int(0x1000), &ctx.arena);
+            let const_sz = Operand::const_in(majit_ir::Const::Int(8), &ctx.arena);
+            let ptr_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_int(0));
+            let ptr_box = Operand::InputArg(&ptr_ia);
+
+            let pass = OptVirtualize::new().with_vrefinfo(vref_descr.clone());
+            let elim = OpRc::new(Op::with_descr(
+                OpCode::CallI,
+                &[fn_box.clone(), const_sz],
+                malloc_descr.clone(),
+            ));
+            elim.pos().set(OpRef::int_op(10));
+            assert!(matches!(
+                pass.propagate_forward(&elim, &elim, &mut None, &mut ctx),
+                OptimizationResult::Remove
+            ));
+
+            let resid_free = OpRc::new(Op::with_descr(
+                OpCode::CallN,
+                &[fn_box, ptr_box],
+                free_descr,
+            ));
+            assert!(matches!(
+                pass.propagate_forward(&resid_free, &resid_free, &mut None, &mut ctx),
+                OptimizationResult::PassOn
+            ));
+
+            let g = OpRc::new(Op::new(OpCode::GuardNoException, &[]));
+            assert!(
+                matches!(
+                    pass.propagate_forward(&g, &g, &mut None, &mut ctx),
+                    OptimizationResult::PassOn
+                ),
+                "residual RAW_FREE must clear last_emitted_was_removed"
+            );
+        }
+
+        // Case 3: eliminated raw malloc -> VIRTUAL_REF (emits FORCE_TOKEN) -> GUARD_NO_EXCEPTION kept
+        {
+            let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 10);
+            let fn_box = Operand::const_in(majit_ir::Const::Int(0x1000), &ctx.arena);
+            let const_sz = Operand::const_in(majit_ir::Const::Int(8), &ctx.arena);
+            let target_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+            let target_box = Operand::InputArg(&target_ia);
+            let tag_box = Operand::const_in(majit_ir::Const::Int(0), &ctx.arena);
+
+            let pass = OptVirtualize::new().with_vrefinfo(vref_descr);
+            let elim = OpRc::new(Op::with_descr(
+                OpCode::CallI,
+                &[fn_box, const_sz],
+                malloc_descr,
+            ));
+            elim.pos().set(OpRef::int_op(10));
+            assert!(matches!(
+                pass.propagate_forward(&elim, &elim, &mut None, &mut ctx),
+                OptimizationResult::Remove
+            ));
+
+            let vref = OpRc::new(Op::new(OpCode::VirtualRefR, &[target_box, tag_box]));
+            vref.pos().set(OpRef::ref_op(11));
+            assert!(matches!(
+                pass.propagate_forward(&vref, &vref, &mut None, &mut ctx),
+                OptimizationResult::Remove
+            ));
+
+            let g = OpRc::new(Op::new(OpCode::GuardNoException, &[]));
+            assert!(
+                matches!(
+                    pass.propagate_forward(&g, &g, &mut None, &mut ctx),
+                    OptimizationResult::PassOn
+                ),
+                "VIRTUAL_REF emitting FORCE_TOKEN must clear last_emitted_was_removed"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_raw_buffer_keeps_identity_as_nonvirtual_and_blocks_slice_ops() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 30);
+        let fn_box = Operand::const_in(majit_ir::Const::Int(0x3000), &ctx.arena);
+        let sz_box = Operand::const_in(majit_ir::Const::Int(16), &ctx.arena);
+        let off_box = Operand::const_in(majit_ir::Const::Int(4), &ctx.arena);
+        let zero_box = Operand::const_in(majit_ir::Const::Int(0), &ctx.arena);
+        let val_box = Operand::const_in(majit_ir::Const::Int(99), &ctx.arena);
+        let malloc_descr = majit_ir::descr::make_call_descr(
+            vec![Type::Int],
+            Type::Int,
+            majit_ir::EffectInfo::new(
+                majit_ir::ExtraEffect::CanRaise,
+                OopSpecIndex::RawMallocVarsizeChar,
+            ),
+        );
+        let free_descr = majit_ir::descr::make_call_descr(
+            vec![Type::Int],
+            Type::Void,
+            majit_ir::EffectInfo::new(majit_ir::ExtraEffect::CanRaise, OopSpecIndex::RawFree),
+        );
+        let raw_ad = array_descr(10);
+
+        let pass = OptVirtualize::new();
+        let malloc_op = OpRc::new(Op::with_descr(
+            OpCode::CallI,
+            &[fn_box.clone(), sz_box],
+            malloc_descr,
+        ));
+        malloc_op.pos().set(OpRef::int_op(30));
+        assert!(matches!(
+            pass.propagate_forward(&malloc_op, &malloc_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        let buf_repl = Operand::from_bound_op(&malloc_op).get_box_replacement(false);
+
+        // Create a live virtual slice over the virtual buffer before forcing the buffer.
+        let slice_op = OpRc::new(Op::new(
+            OpCode::IntAdd,
+            &[buf_repl.clone(), off_box.clone()],
+        ));
+        slice_op.pos().set(OpRef::int_op(31));
+        assert!(matches!(
+            pass.propagate_forward(&slice_op, &slice_op, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        let slice_repl = Operand::from_bound_op(&slice_op).get_box_replacement(false);
+
+        // Force only the buffer (test_virtual_raw_buffer_forced_but_slice_not_forced).
+        let forced_buf = ctx.force_box_inline(&buf_repl);
+        assert!(
+            forced_buf.with_ptr_info(|i| matches!(
+                i,
+                Some(PtrInfo::VirtualRawBuffer(b)) if b.size == -1 && !b.is_virtual() && b.buffer.is_some()
+            )),
+            "forced RawBufferPtrInfo must keep identity with size == -1 and retained buffer"
+        );
+
+        let store_buf = OpRc::new(Op::with_descr(
+            OpCode::RawStore,
+            &[forced_buf.clone(), zero_box.clone(), val_box.clone()],
+            raw_ad.clone(),
+        ));
+        assert!(matches!(
+            pass.propagate_forward(&store_buf, &store_buf, &mut None, &mut ctx),
+            OptimizationResult::PassOn
+        ));
+        let store_slice = OpRc::new(Op::with_descr(
+            OpCode::RawStore,
+            &[slice_repl.clone(), zero_box.clone(), val_box],
+            raw_ad.clone(),
+        ));
+        assert!(matches!(
+            pass.propagate_forward(&store_slice, &store_slice, &mut None, &mut ctx),
+            OptimizationResult::PassOn
+        ));
+        let load_slice = OpRc::new(Op::with_descr(
+            OpCode::RawLoadI,
+            &[slice_repl.clone(), zero_box],
+            raw_ad,
+        ));
+        load_slice.pos().set(OpRef::int_op(32));
+        assert!(matches!(
+            pass.propagate_forward(&load_slice, &load_slice, &mut None, &mut ctx),
+            OptimizationResult::PassOn
+        ));
+        let add_forced_buf = OpRc::new(Op::new(
+            OpCode::IntAdd,
+            &[forced_buf.clone(), off_box.clone()],
+        ));
+        add_forced_buf.pos().set(OpRef::int_op(33));
+        assert!(matches!(
+            pass.propagate_forward(&add_forced_buf, &add_forced_buf, &mut None, &mut ctx),
+            OptimizationResult::PassOn
+        ));
+        let free_forced_buf = OpRc::new(Op::with_descr(
+            OpCode::CallN,
+            &[fn_box, forced_buf],
+            free_descr,
+        ));
+        assert!(matches!(
+            pass.propagate_forward(&free_forced_buf, &free_forced_buf, &mut None, &mut ctx),
+            OptimizationResult::PassOn
+        ));
+
+        // Force the slice and confirm adding an offset to a forced slice passes on.
+        let forced_slice = ctx.force_box_inline(&slice_repl);
+        assert!(forced_slice.with_ptr_info(|i| matches!(
+            i,
+            Some(PtrInfo::VirtualRawSlice(s)) if s.parent.is_none()
+        )));
+        let add_forced_slice = OpRc::new(Op::new(OpCode::IntAdd, &[forced_slice, off_box]));
+        add_forced_slice.pos().set(OpRef::int_op(34));
+        assert!(
+            matches!(
+                pass.propagate_forward(&add_forced_slice, &add_forced_slice, &mut None, &mut ctx),
+                OptimizationResult::PassOn
+            ),
+            "INT_ADD on a forced VirtualRawSlice must pass on"
+        );
+    }
+
+    #[test]
+    fn make_virtual_and_make_vstruct_replace_op_without_mutating_source() {
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 40);
+        let pass = OptVirtualize::new();
+
+        let inst_descr: DescrRef = Arc::new(TestSizeDescr { idx: 1 });
+        let new_inst = OpRc::new(Op::with_descr(OpCode::NewWithVtable, &[], inst_descr));
+        new_inst.pos().set(OpRef::ref_op(40));
+        assert!(matches!(
+            pass.propagate_forward(&new_inst, &new_inst, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        let inst_repl = Operand::from_bound_op(&new_inst).get_box_replacement(false);
+        let inst_repl_op = inst_repl
+            .bound_op()
+            .expect("NEW_WITH_VTABLE must forward to replacement");
+        assert!(!OpRc::ptr_eq(&new_inst, &inst_repl_op));
+        assert!(inst_repl.with_ptr_info(|i| matches!(i, Some(PtrInfo::Virtual(_)))));
+
+        let struct_descr: DescrRef = Arc::new(TestSizeDescr { idx: 2 });
+        let new_struct = OpRc::new(Op::with_descr(OpCode::New, &[], struct_descr));
+        new_struct.pos().set(OpRef::ref_op(41));
+        assert!(matches!(
+            pass.propagate_forward(&new_struct, &new_struct, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        let struct_repl = Operand::from_bound_op(&new_struct).get_box_replacement(false);
+        let struct_repl_op = struct_repl
+            .bound_op()
+            .expect("NEW must forward to replacement");
+        assert!(!OpRc::ptr_eq(&new_struct, &struct_repl_op));
+        assert!(struct_repl.with_ptr_info(|i| matches!(i, Some(PtrInfo::VirtualStruct(_)))));
+    }
+
+    #[test]
+    fn setinteriorfield_oob_removes_and_finish_preserves_last_guard_not_forced_2() {
+        use majit_ir::descr::{SimpleArrayDescr, SimpleFieldDescr, SimpleInteriorFieldDescr};
+
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 50);
+        let arr = Arc::new(SimpleArrayDescr::with_flag(
+            91,
+            0,
+            8,
+            91,
+            Type::Void,
+            majit_ir::ArrayFlag::Struct,
+        ));
+        let fd: Arc<dyn majit_ir::descr::FieldDescr> =
+            Arc::new(SimpleFieldDescr::new(30, 0, 8, Type::Int, false).with_index_in_parent(0));
+        let ifd: DescrRef = Arc::new(SimpleInteriorFieldDescr::new(31, arr.clone(), fd));
+        arr.set_all_interiorfielddescrs(vec![ifd.clone()]);
+        let arr_descr: DescrRef = arr;
+
+        let arr_box = crate::history::test_support::rooted_resop_operand(Type::Ref, 50);
+        let init_val = Operand::const_in(majit_ir::Const::Int(7), &ctx.arena);
+        ctx.set_ptr_info(
+            &arr_box,
+            PtrInfo::VirtualArrayStruct(ArrayStructInfo {
+                descr: arr_descr,
+                element_fields: vec![majit_ir::ptr_info::VirtualFieldList::from_iter([(
+                    0,
+                    init_val.clone(),
+                )])],
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+
+        let pass = OptVirtualize::new();
+        for bad_idx in [-1i64, 5i64] {
+            let set_oob = OpRc::new(Op::with_descr(
+                OpCode::SetinteriorfieldGc,
+                &[
+                    arr_box.clone(),
+                    Operand::const_in(majit_ir::Const::Int(bad_idx), &ctx.arena),
+                    Operand::const_in(majit_ir::Const::Int(99), &ctx.arena),
+                ],
+                ifd.clone(),
+            ));
+            assert!(
+                matches!(
+                    pass.propagate_forward(&set_oob, &set_oob, &mut None, &mut ctx),
+                    OptimizationResult::Remove
+                ),
+                "out-of-range/negative SETINTERIORFIELD_GC index {bad_idx} must be discarded"
+            );
+        }
+        assert!(arr_box.with_ptr_info(|i| match i {
+            Some(PtrInfo::VirtualArrayStruct(v)) => {
+                v.element_fields[0]
+                    .iter()
+                    .find(|(k, _)| *k == 0)
+                    .is_some_and(|(_, v)| v.const_int() == Some(7))
+            }
+            _ => false,
+        }));
+
+        // optimize_FINISH must keep last_guard_not_forced_2 intact.
+        let gnf2 = OpRc::new(Op::new(OpCode::GuardNotForced2, &[]));
+        assert!(matches!(
+            pass.propagate_forward(&gnf2, &gnf2, &mut None, &mut ctx),
+            OptimizationResult::Remove
+        ));
+        let fin = OpRc::new(Op::new(OpCode::Finish, &[]));
+        assert!(matches!(
+            pass.propagate_forward(&fin, &fin, &mut None, &mut ctx),
+            OptimizationResult::PassOn
+        ));
+        assert!(
+            pass.last_guard_not_forced_2.borrow().is_some(),
+            "optimize_FINISH must clone last_guard_not_forced_2 without clearing it"
+        );
+        assert!(pass.finish_guard_op.borrow().is_some());
     }
 }

@@ -12695,7 +12695,7 @@ fn materialize_concrete_virtual_int(
                 cd.result_class(),
                 cd.get_extra_info().clone(),
             );
-            let buffer = backend.bh_call_i(*func, &[*size as i64], &[], &[], &bh);
+            let buffer = backend.bh_call_i(*func, &[*size], &[], &[], &bh);
             // resume.py: decoder.virtuals_cache.set_int(index, buffer)
             cache.set_concrete_int(vidx, buffer);
             // resume.py:705-708 iterate by len(self.offsets) unconditionally

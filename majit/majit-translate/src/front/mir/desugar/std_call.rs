@@ -1116,7 +1116,9 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         index_ty: Option<&TyRef>,
     ) -> bool {
-        let is_index = self.is_slice_index_path(reg);
+        if !self.is_slice_index_path(reg) {
+            return false;
+        }
         let callsite_index_is_scalar = index_ty.is_some_and(|ty| {
             vec_index_type_is_scalar(
                 ty,
@@ -1140,7 +1142,7 @@ impl<'a> Lowering<'a> {
                     self.struct_fields,
                 )
             });
-        is_index && callsite_index_is_scalar
+        callsite_index_is_scalar
     }
 
     /// `<[T]>::get::<I>(slice, index)` / `get_mut` with a scalar `I`.  For a
@@ -7455,6 +7457,61 @@ impl<'a> Lowering<'a> {
         loaded
     }
 
+    /// One-byte `raw_store` at `data + index` (`CCHARP`), the write half of
+    /// [`Self::emit_window_raw_load`].
+    pub(in crate::front::mir) fn emit_window_raw_store(
+        &mut self,
+        mir_bb: usize,
+        data: Variable,
+        index: Variable,
+        value: Variable,
+    ) {
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::RawStore {
+                base: data,
+                offset: index,
+                value,
+                item_ty: ValueType::Unsigned,
+                itemsize: 1,
+                is_item_signed: false,
+            },
+        });
+    }
+
+    /// The items pointer of `*s` when `s` is a `&mut [u8]` over a native
+    /// `Vec<u8>` header ([`native_vec_header_locals`]). Its items are bytes
+    /// behind `ll_vec_as_ptr`, not the `items` array of a GC list.
+    pub(in crate::front::mir) fn native_mut_u8_items(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<Variable>, LowerError> {
+        let PlaceKind::Projection(slice, ProjectionElem::Atom(atom)) = &place.kind else {
+            return Ok(None);
+        };
+        let PlaceKind::Local(local) = slice.kind else {
+            return Ok(None);
+        };
+        if atom != "Deref"
+            || !tyref_is_mut_u8_slice(&slice.ty, self.llbc)
+            || !self
+                .native_vec_header_locals
+                .get(local as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        if let Some((ptr, _)) = self.pair_place_parts(mir_bb, slice)? {
+            return Ok(Some(ptr));
+        }
+        let header = self.resolve_place(mir_bb, (**slice).clone())?;
+        let (ptr, _) = self.owner_to_window(mir_bb, header, Some(&slice.ty))?;
+        Ok(Some(ptr))
+    }
+
     /// Byte-stride `data + k` of a window (`direct_ptradd` of `Char`).
     pub(in crate::front::mir) fn window_ptr_add(
         &mut self,
@@ -8033,6 +8090,7 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         dest_ty: &TyRef,
         arg_is_range_full: bool,
+        arg_is_string_chars: bool,
     ) -> Result<(Variable, Variable), LowerError> {
         if matches!(
             name,
@@ -8044,6 +8102,8 @@ impl<'a> Lowering<'a> {
                 .and_then(Option::as_ref)
                 .map(|ty| self.value_type_of(ty));
             let ptr = match ptr_ty {
+                // `s.chars` of a STR lowers to the STR itself.
+                _ if arg_is_string_chars => self.string_chars_address(mir_bb, args[0].clone()),
                 Some(ty @ (ValueType::Int | ValueType::Unsigned)) => {
                     self.retype_word(mir_bb, args[0].clone(), &ty, &ValueType::Unsigned)
                 }
@@ -11766,11 +11826,35 @@ impl<'a> Lowering<'a> {
         res
     }
 
+    fn reg_matches_leaf(&self, reg: &RegularCall, want: &str) -> bool {
+        match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => self
+                .llbc
+                .fn_by_id(*id)
+                .is_some_and(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some(want)),
+            CallKind::Trait(v) => v.as_array().is_some_and(|a| {
+                if let Some(name) = a.get(1).and_then(serde_json::Value::as_str) {
+                    name == want
+                } else if let Some(id) = a.get(2).and_then(serde_json::Value::as_u64) {
+                    self.llbc.fn_by_id(id).is_some_and(|fd| {
+                        fd.item_meta.name_path_str().rsplit("::").next() == Some(want)
+                    })
+                } else {
+                    true
+                }
+            }),
+            _ => false,
+        }
+    }
+
     pub(in crate::front::mir) fn is_slice_iter_copied(
         &self,
         mir_bb: usize,
         reg: &RegularCall,
     ) -> bool {
+        if !self.reg_matches_leaf(reg, "copied") {
+            return false;
+        }
         let Ok((emitted, _)) = self.call_target_segments(
             mir_bb,
             reg,
@@ -11787,6 +11871,9 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         reg: &RegularCall,
     ) -> bool {
+        if !self.reg_matches_leaf(reg, "position") {
+            return false;
+        }
         let Ok((emitted, _)) = self.call_target_segments(
             mir_bb,
             reg,

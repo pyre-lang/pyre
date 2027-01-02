@@ -6219,6 +6219,10 @@ pub fn rtype_same_as(hop: &HighLevelOp) -> RTypeResult {
 /// integer value.  `rtype_cast_int_to_ptr` then calls
 /// `hop.inputargs(lltype.Void, lltype.Signed)` (`rbuiltin.py`)
 /// and genops only `v_input`.
+///
+/// A static whose Rust type is `usize` and which holds the address of a
+/// prebuilt GC object is a constant of that object, a `GCREF`, so the cast of
+/// its value to a GC pointer is `cast_opaque_ptr`.
 pub fn rtype_cast_int_to_ptr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
     use crate::annotator::model::SomeObjectTrait;
     use crate::translator::rtyper::rtyper::{ConvertedTo, GenopResult};
@@ -6233,6 +6237,10 @@ pub fn rtype_cast_int_to_ptr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>
                 "rtype_cast_int_to_ptr: hop.args_s[0] must be a constant".to_string(),
             ));
         }
+    }
+    let gcref = crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
+    if *arg_repr(hop, 1)?.lowleveltype() == gcref {
+        return rtype_cast_opaque_ptr(hop, _kwds_i);
     }
     let vlist = hop.inputargs(vec![
         ConvertedTo::LowLevelType(&LowLevelType::Void),
@@ -11388,6 +11396,46 @@ pub(crate) mod tests {
             ops._called_exception_is_here_or_cannot_occur,
             "rtype_cast_instance_intrinsic calls exception_cannot_occur"
         );
+    }
+
+    #[test]
+    fn rtype_cast_int_to_ptr_of_a_gcref_is_cast_opaque_ptr() {
+        use crate::flowspace::model::{Constant, Hlvalue, Variable};
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        for (source, opname) in [
+            (GCREF.clone(), "cast_opaque_ptr"),
+            (LowLevelType::Signed, "cast_int_to_ptr"),
+        ] {
+            let hop = dummy_hop();
+            let ptrtype = Constant::with_concretetype(
+                ConstValue::LowLevelType(Box::new(STRPTR.clone())),
+                LowLevelType::Void,
+            );
+            let mut s_ptrtype = SomeValue::Type(crate::annotator::model::SomeType::new());
+            s_ptrtype.set_const_box(ptrtype.clone());
+            let s_input = lltype_to_annotation(source.clone());
+            let v = Variable::named("addr");
+            v.set_concretetype(Some(source));
+            let r_ptrtype: std::sync::Arc<dyn Repr> =
+                crate::translator::rtyper::rmodel::impossible_repr();
+            let r_input = hop.rtyper.getrepr(&s_input).expect("source repr");
+            *hop.args_v.borrow_mut() = vec![Hlvalue::Constant(ptrtype), Hlvalue::Variable(v)];
+            *hop.args_s.borrow_mut() = vec![s_ptrtype, s_input];
+            *hop.args_r.borrow_mut() = vec![Some(r_ptrtype), Some(r_input)];
+            let r_result = hop
+                .rtyper
+                .getrepr(&lltype_to_annotation(STRPTR.clone()))
+                .expect("Ptr(STR) repr");
+            *hop.r_result.borrow_mut() = Some(r_result);
+
+            rtype_cast_int_to_ptr(&hop, &HashMap::new()).expect("cast to Ptr(STR)");
+            let ops = hop.llops.borrow();
+            let opnames: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(opnames, [opname]);
+        }
     }
 
     #[test]

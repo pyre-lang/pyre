@@ -1100,9 +1100,14 @@ unsafe fn hash_item_space(item: PyObjectRef) -> (crate::dictmultiobject::ObjectK
     let slot = crate::gc_roots::shadow_stack_len();
     let obj = crate::gc_roots::pin_root(item);
     let hash = crate::dict_callbacks::space_hash_w(obj);
-    if crate::interp_exceptions::rpyexc_occurred() {
+    // The failed call has no result on a c_last_exception edge.
+    // This infallible probe chooses the hash trampoline's error value.
+    let hash = if crate::interp_exceptions::rpyexc_occurred() {
         let _ = crate::interp_exceptions::rpyexc_fetch();
-    }
+        0
+    } else {
+        hash
+    };
     (
         crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(slot)),
         hash,
@@ -1779,52 +1784,6 @@ where
     }
 }
 
-/// `has_key` for `w_set_contains_key_for_update`. `None` means the set was
-/// switched to object and the caller retries on that table. `delitem_with_hash`
-/// is the remove twin (`to_empty` is false).
-unsafe fn unwrapped_contains_or_switch<S>(
-    strategy: &S,
-    set_slot: usize,
-    key: crate::dictmultiobject::ObjectKey,
-    _hash: i64,
-) -> Result<Option<bool>, crate::dictmultiobject::DictKeyError>
-where
-    S: AbstractUnwrappedSetStrategy,
-    (S::Key, ()): crate::rordereddict::GcEntriesType,
-{
-    let obj = crate::gc_roots::shadow_stack_get(set_slot);
-    if unsafe { strategy.is_correct_type(key.0) } {
-        let unwrapped = unsafe { strategy.unwrap(key.0) };
-        let set = unsafe { &*(obj as *const W_SetObject) };
-        Ok(Some(unsafe {
-            (*strategy.storage_ptr(set)).contains_key(&unwrapped)
-        }))
-    } else {
-        switch_to_object_strategy(crate::gc_roots::shadow_stack_get(set_slot))?;
-        Ok(None)
-    }
-}
-
-unsafe fn unwrapped_remove_or_switch<S>(
-    strategy: &S,
-    set_slot: usize,
-    key: crate::dictmultiobject::ObjectKey,
-    _hash: i64,
-) -> Result<Option<()>, crate::dictmultiobject::DictKeyError>
-where
-    S: AbstractUnwrappedSetStrategy,
-    (S::Key, ()): crate::rordereddict::GcEntriesType,
-{
-    let obj = crate::gc_roots::shadow_stack_get(set_slot);
-    if unsafe { strategy.is_correct_type(key.0) } {
-        unwrapped_delete(strategy, obj, key.0, false);
-        Ok(Some(()))
-    } else {
-        switch_to_object_strategy(crate::gc_roots::shadow_stack_get(set_slot))?;
-        Ok(None)
-    }
-}
-
 /// `AbstractUnwrappedSetStrategy.popitem`. The set stays on this strategy
 /// when the dict underneath becomes empty.
 unsafe fn unwrapped_popitem<S>(strategy: &S, w_set: PyObjectRef) -> Option<PyObjectRef>
@@ -2016,109 +1975,59 @@ where
     Ok(())
 }
 
-/// `_difference_update_unwrapped` for this strategy's key type.
-unsafe fn unwrapped_difference_same<S>(
+/// `AbstractUnwrappedSetStrategy._difference_update_unwrapped` for this
+/// strategy's key type. Both storage boxes are captured once; deleting from
+/// `d_this` keeps the strategy even when the dict becomes empty.
+unsafe fn unwrapped_difference_update_unwrapped<S>(
     strategy: &S,
-    dst_slot: usize,
-    src_slot: usize,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
 ) -> Result<(), SetUpdateError>
 where
     S: AbstractUnwrappedSetStrategy,
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
-    let dst_len = unsafe { w_set_len(crate::gc_roots::shadow_stack_get(dst_slot)) };
-    let src_len = unsafe { w_set_len(crate::gc_roots::shadow_stack_get(src_slot)) };
-    if dst_len < src_len {
-        let mut fresh = crate::rordereddict::RDict::<S::Key, (), S::Hasher>::new();
-        let mut from = 0;
-        while let Some((slot, key, hash)) = next_key_with_hash(strategy, dst_slot, from) {
-            let src = crate::gc_roots::shadow_stack_get(src_slot);
-            let src_storage = unsafe { &*strategy.storage_ptr(&*(src as *const W_SetObject)) };
-            if !src_storage.contains_with_hash(hash, &key) {
-                fresh.setitem_with_hash(hash, key, ());
-                if crate::gc_hook::gc_alloc_failed_pending() {
-                    return Err(SetUpdateError::Memory);
-                }
-            }
-            from = slot + 1;
-        }
-        let len = fresh.len();
-        let storage = crate::gc_storage::gc_alloc_storage_box(fresh, strategy.storage_gc_type_id());
-        let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-        {
-            let set = unsafe { &mut *(dst as *mut W_SetObject) };
-            set.sstorage = storage as GCREF;
-            set.strategy = strategy.strategy_ref();
-            set.set_len_relaxed(len);
-            set.hash = -1;
-        }
-        set_write_barrier(dst);
-        return Ok(());
+    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
+    if same_erased_storage(w_set, w_other) {
+        return clear_own_storage(
+            w_set,
+            d_this_box as *mut crate::rordereddict::RDict<S::Key, (), S::Hasher>,
+        );
     }
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
+    let d_this_slot = base + 2;
+    let d_other_slot = base + 3;
     let mut removed = false;
     let mut from = 0;
-    while let Some((slot, key, hash)) = next_key_with_hash(strategy, src_slot, from) {
-        let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-        let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
-        if storage.remove_with_hash(hash, &key).is_some() {
+    loop {
+        let d_other = unsafe {
+            &*(crate::gc_roots::shadow_stack_get(d_other_slot)
+                as *const crate::rordereddict::RDict<S::Key, (), S::Hasher>)
+        };
+        let Some(slot) = d_other.next_valid_slot(from) else {
+            break;
+        };
+        let Some(&key) = d_other.slot_key(slot) else {
+            break;
+        };
+        let Some(hash) = d_other.slot_hash(slot) else {
+            break;
+        };
+        let d_this = unsafe {
+            &mut *(crate::gc_roots::shadow_stack_get(d_this_slot)
+                as *mut crate::rordereddict::RDict<S::Key, (), S::Hasher>)
+        };
+        if d_this.remove_with_hash(hash, &key).is_some() {
             removed = true;
         }
         from = slot + 1;
     }
     if removed {
         // `delitem_with_hash` does not call `switch_to_empty_strategy`.
-        publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
+        publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(base));
     }
-    Ok(())
-}
-
-/// `_difference_wrapped`: keep unwrapped keys `w_other.has_key` misses.
-unsafe fn unwrapped_difference_keep_missing<S>(
-    strategy: &S,
-    dst_slot: usize,
-    src_slot: usize,
-) -> Result<(), SetUpdateError>
-where
-    S: AbstractUnwrappedSetStrategy,
-    (S::Key, ()): crate::rordereddict::GcEntriesType,
-{
-    let snap = snap_entries(strategy, dst_slot);
-    let mut keep_at = Vec::new();
-    for live_i in 0..snap.nlive {
-        let key = snap_key(strategy, &snap, live_i);
-        let wrapped = crate::gc_roots::pin_root(unsafe { strategy.wrap(key) });
-        let (keyed, hash) = hash_set_item(crate::gc_roots::shadow_stack_get(src_slot), wrapped);
-        let _key_roots = crate::gc_roots::push_roots();
-        let key_obj = crate::gc_roots::pin_root(keyed.0);
-        let present = w_set_contains_key_for_update(
-            crate::gc_roots::shadow_stack_get(src_slot),
-            crate::dictmultiobject::ObjectKey(key_obj),
-            hash,
-        )?;
-        if !present {
-            keep_at.push(live_i);
-        }
-    }
-    let mut fresh = crate::rordereddict::RDict::<S::Key, (), S::Hasher>::new();
-    for live_i in keep_at {
-        // Re-read the pin. A probe above may have moved a nursery block.
-        let key = snap_key(strategy, &snap, live_i);
-        fresh.setitem(key, ());
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return Err(SetUpdateError::Memory);
-        }
-    }
-    let len = fresh.len();
-    let storage = crate::gc_storage::gc_alloc_storage_box(fresh, strategy.storage_gc_type_id());
-    let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-    {
-        let set = unsafe { &mut *(dst as *mut W_SetObject) };
-        set.sstorage = storage as GCREF;
-        set.strategy = strategy.strategy_ref();
-        set.set_len_relaxed(len);
-        set.hash = -1;
-    }
-    set_write_barrier(dst);
     Ok(())
 }
 
@@ -2175,49 +2084,6 @@ where
     set.set_len_relaxed(0);
     set.hash = -1;
     Ok(())
-}
-
-/// `AbstractUnwrappedSetStrategy.difference_update`.
-unsafe fn unwrapped_difference_update<S>(
-    strategy: &S,
-    w_set: PyObjectRef,
-    w_other: PyObjectRef,
-) -> Result<(), SetUpdateError>
-where
-    S: AbstractUnwrappedSetStrategy,
-    (S::Key, ()): crate::rordereddict::GcEntriesType,
-{
-    let src_kind = unsafe { (*(w_other as *const W_SetObject)).strategy.kind };
-    if src_kind == SetStrategyKind::Empty {
-        return Ok(());
-    }
-    if same_erased_storage(w_set, w_other) {
-        let storage = unsafe { strategy.storage_ptr(&*(w_set as *const W_SetObject)) };
-        return clear_own_storage(w_set, storage);
-    }
-    let _roots = crate::gc_roots::push_roots();
-    let dst_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(w_set);
-    let src_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(w_other);
-    if src_kind == strategy.kind() {
-        return unwrapped_difference_same(strategy, dst_slot, src_slot);
-    }
-    if !strategy.may_contain_equal_elements(src_kind) {
-        return Ok(());
-    }
-    let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-    let src = crate::gc_roots::shadow_stack_get(src_slot);
-    if strategy.length_of(dst) < unsafe { (*(src as *const W_SetObject)).strategy.length(src) } {
-        return unwrapped_difference_keep_missing(strategy, dst_slot, src_slot);
-    }
-    // A larger int self walks the object table (`difference_update_object_storage`).
-    // Bytes, ascii, and identity walk wrapped keys (`_difference_update_wrapped`).
-    if strategy.kind() == SetStrategyKind::Int {
-        difference_update_object_storage(dst_slot, src_slot)
-    } else {
-        difference_remove_src_keys(dst_slot, src_slot)
-    }
 }
 
 /// `AbstractUnwrappedSetStrategy._issubset_unwrapped`.
@@ -2375,21 +2241,17 @@ where
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
     let _roots = crate::gc_roots::push_roots();
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
     let result_box = strategy.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let w_set = crate::gc_roots::shadow_stack_get(base);
-    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
-    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
-    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
-    let tail_base =
-        crate::gc_roots::publish_roots(&[d_this_box, d_other_box, result_box as PyObjectRef]);
+    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 5);
-    let d_this_slot = tail_base;
-    let d_other_slot = tail_base + 1;
-    let result_slot = tail_base + 2;
+    let d_this_slot = base + 2;
+    let d_other_slot = base + 3;
     let mut from = 0;
     loop {
         let d_this = unsafe {
@@ -2439,18 +2301,16 @@ where
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
     let _roots = crate::gc_roots::push_roots();
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let d_set_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_set_box]);
     let result_box = strategy.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let w_set = crate::gc_roots::shadow_stack_get(base);
-    let d_set_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
-    let tail_base = crate::gc_roots::publish_roots(&[d_set_box, result_box as PyObjectRef]);
+    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 4);
     let other_slot = base + 1;
-    let d_set_slot = tail_base;
-    let result_slot = tail_base + 1;
+    let d_set_slot = base + 2;
     let mut from = 0;
     loop {
         let d_set = unsafe {
@@ -2509,21 +2369,17 @@ where
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
     let _roots = crate::gc_roots::push_roots();
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
     let result_box = strategy.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let w_set = crate::gc_roots::shadow_stack_get(base);
-    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
-    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
-    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
-    let tail_base =
-        crate::gc_roots::publish_roots(&[d_this_box, d_other_box, result_box as PyObjectRef]);
+    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 5);
-    let d_this_slot = tail_base;
-    let d_other_slot = tail_base + 1;
-    let result_slot = tail_base + 2;
+    let d_this_slot = base + 2;
+    let d_other_slot = base + 3;
     let mut from = 0;
     loop {
         let d_this = unsafe {
@@ -2683,21 +2539,17 @@ where
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
     let _roots = crate::gc_roots::push_roots();
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
     let result_box = strategy.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let w_set = crate::gc_roots::shadow_stack_get(base);
-    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
-    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
-    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
-    let tail_base =
-        crate::gc_roots::publish_roots(&[d_this_box, d_other_box, result_box as PyObjectRef]);
+    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 5);
-    let d_this_slot = tail_base;
-    let d_other_slot = tail_base + 1;
-    let result_slot = tail_base + 2;
+    let d_this_slot = base + 2;
+    let d_other_slot = base + 3;
     // Two passes in upstream order: `d_other` first, then `d_this`.
     unsafe {
         unwrapped_symmetric_difference_one_side::<S>(d_other_slot, d_this_slot, result_slot)?;
@@ -2914,6 +2766,11 @@ trait AbstractUnwrappedSetOps: SetStrategy {
         w_set: PyObjectRef,
         w_other: PyObjectRef,
     ) -> Result<(GCREF, usize), SetUpdateError>;
+    unsafe fn difference_update_unwrapped(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<(), SetUpdateError>;
     unsafe fn issubset_unwrapped(
         &self,
         w_set: PyObjectRef,
@@ -2987,6 +2844,14 @@ where
         w_other: PyObjectRef,
     ) -> Result<(GCREF, usize), SetUpdateError> {
         unsafe { unwrapped_difference_wrapped(self, w_set, w_other) }
+    }
+
+    unsafe fn difference_update_unwrapped(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<(), SetUpdateError> {
+        unsafe { unwrapped_difference_update_unwrapped(self, w_set, w_other) }
     }
 
     unsafe fn issubset_unwrapped(
@@ -3216,9 +3081,14 @@ where
 
 /// `AbstractUnwrappedSetStrategy.difference`.
 ///
-/// Passes `strategy.ops_strategy_ref()` rather than re-reading `w_set.strategy`
-/// because `_difference_base` always returns storage for `self`'s strategy
-/// even if a reentrant callback cleared or switched `w_set`.
+/// [3.15-spec] `pypy/objspace/std/setobject.py
+/// AbstractUnwrappedSetStrategy.difference` passes live `w_set.strategy` to
+/// `from_storage_and_strategy`, which causes `pypy3` 7.3.23 to SIGSEGV when a
+/// reentrant `__eq__` switches `w_set` from `IntegerSetStrategy` to
+/// `ObjectSetStrategy` (e.g. `w_set.add("not-an-int")`) while
+/// `_difference_base` returned `IntegerSetStrategy` storage; measured CPython
+/// 3.15 returns `{2, 3}` with no crash. Passing `strategy.ops_strategy_ref()`
+/// preserves the erased-storage type invariant and matches CPython 3.15.
 unsafe fn abstract_unwrapped_difference<S>(
     strategy: &S,
     w_set: PyObjectRef,
@@ -3243,6 +3113,49 @@ where
             strategy.ops_strategy_ref(),
             len,
         )
+    }
+}
+
+/// `AbstractUnwrappedSetStrategy.difference_update`.
+unsafe fn abstract_unwrapped_difference_update<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<(), SetUpdateError>
+where
+    S: AbstractUnwrappedSetOps,
+{
+    let set_len = unsafe { strategy.length(w_set) };
+    let other_len = unsafe { (*(w_other as *const W_SetObject)).strategy.length(w_other) };
+    if set_len < other_len {
+        let _roots = crate::gc_roots::push_roots();
+        let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+        let (storage, len) = unsafe {
+            abstract_unwrapped_difference_base(
+                strategy,
+                crate::gc_roots::shadow_stack_get(base),
+                crate::gc_roots::shadow_stack_get(base + 1),
+            )?
+        };
+        let set = crate::gc_roots::shadow_stack_get(base);
+        // [3.15-spec] / memory-safety adaptation: upstream
+        // `AbstractUnwrappedSetStrategy.difference_update` assigns
+        // `w_set.sstorage = storage` without updating `w_set.strategy`; when a
+        // reentrant `__eq__` switches `w_set`'s strategy mid-`_difference_base`,
+        // `pypy3` 7.3.23 SIGSEGVs (`rc=139`). Pairing `storage` with
+        // `strategy.ops_strategy_ref()` preserves strategy/storage consistency
+        // (same as `abstract_unwrapped_difference`).
+        unsafe { install_set_storage(set, storage, strategy.ops_strategy_ref(), len) };
+        Ok(())
+    } else {
+        let other_kind = unsafe { (*(w_other as *const W_SetObject)).strategy.kind };
+        if other_kind == strategy.ops_kind() {
+            unsafe { strategy.difference_update_unwrapped(w_set, w_other) }
+        } else if strategy.ops_may_contain_equal_elements(other_kind) {
+            unsafe { difference_update_wrapped(w_set, w_other) }
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -3396,19 +3309,6 @@ where
         Ok(true)
     } else {
         unsafe { strategy.isdisjoint_wrapped(w_set, w_other) }
-    }
-}
-
-trait UnwrappedLen {
-    unsafe fn length_of(&self, w_set: PyObjectRef) -> usize;
-}
-
-impl<S> UnwrappedLen for S
-where
-    S: AbstractUnwrappedSetStrategy,
-{
-    unsafe fn length_of(&self, w_set: PyObjectRef) -> usize {
-        unsafe { (*(w_set as *const W_SetObject)).len_relaxed() }
     }
 }
 
@@ -3851,7 +3751,7 @@ macro_rules! impl_unwrapped_set_strategy {
                 w_set: PyObjectRef,
                 w_other: PyObjectRef,
             ) -> Result<(), SetUpdateError> {
-                unwrapped_difference_update(self, w_set, w_other)
+                abstract_unwrapped_difference_update(self, w_set, w_other)
             }
 
             unsafe fn issubset(
@@ -5142,45 +5042,250 @@ pub unsafe fn w_set_copy_storage_from(dst: PyObjectRef, src: PyObjectRef) {
     install_set_storage(dst, storage, src_strategy, len);
 }
 
-/// `AbstractUnwrappedSetStrategy._difference_update_wrapped`: walk `src`
-/// and `remove` each key from `dst`. `src` may be an int set; the walk
-/// goes through [`w_set_key_at`] so the key is wrapped.
+/// `W_BaseSetObject.copy_real` — clone `w_set`'s storage before allocating the
+/// destination set (`setobject.py AbstractUnwrappedSetStrategy.copy_real` /
+/// `EmptySetStrategy.copy_real`).
 ///
 /// # Safety
-/// Caller holds `w_set_lock_pair`. Both slots are pinned.
-unsafe fn difference_remove_src_keys(
-    dst_slot: usize,
-    src_slot: usize,
+/// `w_set` must point to a valid `W_SetObject`.
+pub unsafe fn w_set_copy_real(w_set: PyObjectRef) -> Result<PyObjectRef, SetUpdateError> {
+    let _roots = crate::gc_roots::push_roots();
+    let set_slot = crate::gc_roots::pin_roots(&[w_set]);
+    let _guard = w_set_lock(crate::gc_roots::shadow_stack_get(set_slot));
+    let w_set = crate::gc_roots::shadow_stack_get(set_slot);
+    copy_set_with_base_type(w_set, w_set)
+}
+
+/// Remove `key_slot` with digest `hash` from the caller-pinned
+/// `ObjectSetStrategy` table box at `items_slot` without switching to
+/// `EmptySetStrategy` (`delitem_with_hash`). Updates `set_slot`'s published
+/// length only when `items_slot` is still `set_slot`'s live storage box.
+unsafe fn object_storage_remove_key(
+    set_slot: usize,
+    items_slot: usize,
+    key_slot: usize,
+    hash: i64,
 ) -> Result<(), SetUpdateError> {
-    let mut i = 0;
+    let items = crate::gc_roots::shadow_stack_get(items_slot) as *mut SetItemsStorage;
+    let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
+    if let Some(result) = callback_free_set_op(|| {
+        let index = (*items).index_of_with_hash(hash as u64, &key);
+        if crate::dict_eq_hook::callback_free_probe_broken() {
+            return false;
+        }
+        if let Some(index) = index {
+            set_remove_slot(items, index);
+            true
+        } else {
+            false
+        }
+    }) {
+        if result.map_err(SetUpdateError::Key)? {
+            let set_obj = crate::gc_roots::shadow_stack_get(set_slot);
+            let items = crate::gc_roots::shadow_stack_get(items_slot) as *mut SetItemsStorage;
+            if same_live_object_box(&*(set_obj as *const W_SetObject), items) {
+                let set = &mut *(set_obj as *mut W_SetObject);
+                set.set_len_relaxed((*items).len());
+                set.hash = -1;
+            }
+        }
+        return Ok(());
+    }
+    let items = crate::gc_roots::shadow_stack_get(items_slot) as *mut SetItemsStorage;
+    let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
+    let (found, _) = scan_set_key_reentrant(items, key, hash, crate::rordereddict::FLAG_LOOKUP)
+        .map_err(SetUpdateError::Key)?;
+    if let Some(index) = found {
+        let items = crate::gc_roots::shadow_stack_get(items_slot) as *mut SetItemsStorage;
+        set_remove_slot(items, index);
+        let set_obj = crate::gc_roots::shadow_stack_get(set_slot);
+        if same_live_object_box(&*(set_obj as *const W_SetObject), items) {
+            let set = &mut *(set_obj as *mut W_SetObject);
+            set.set_len_relaxed((*items).len());
+            set.hash = -1;
+        }
+    }
+    Ok(())
+}
+
+/// `AbstractUnwrappedSetStrategy.remove` (`w_set.remove(w_item)` without
+/// `W_SetObject._discard_from_set`'s switch-to-empty).
+unsafe fn w_set_remove_w_no_empty(
+    set_slot: usize,
+    item_slot: usize,
+    has_stored_hash: bool,
+    stored_hash: i64,
+) -> Result<(), SetUpdateError> {
+    let set = crate::gc_roots::shadow_stack_get(set_slot);
+    let item = crate::gc_roots::shadow_stack_get(item_slot);
+    let kind = (*(set as *const W_SetObject)).strategy.kind;
+    if kind == SetStrategyKind::Empty {
+        // `EmptySetStrategy.remove` returns False without hashing `w_item`.
+        return Ok(());
+    }
+    if matches!(
+        kind,
+        SetStrategyKind::Int
+            | SetStrategyKind::Bytes
+            | SetStrategyKind::Ascii
+            | SetStrategyKind::Identity
+    ) {
+        let removed_in_place = on_unwrapped!(kind, strategy => {
+            if strategy.is_correct_type(item) {
+                unwrapped_delete(strategy, set, item, false);
+                true
+            } else {
+                false
+            }
+        });
+        if removed_in_place {
+            return Ok(());
+        }
+        switch_to_object_strategy(set).map_err(SetUpdateError::Key)?;
+    }
+    let set = crate::gc_roots::shadow_stack_get(set_slot);
+    if (*(set as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty {
+        return Ok(());
+    }
+    // Capture `d` before `rordereddict.py ll_dict_delitem` hashes `w_item`.
+    let items_box = object_set_storage_ptr(&*(set as *const W_SetObject)) as PyObjectRef;
+    let _items_roots = crate::gc_roots::push_roots();
+    let items_slot = crate::gc_roots::pin_roots(&[items_box]);
+    let hash = if has_stored_hash {
+        stored_hash
+    } else {
+        let items = crate::gc_roots::shadow_stack_get(items_slot) as *const SetItemsStorage;
+        let item = crate::gc_roots::shadow_stack_get(item_slot);
+        crate::dictmultiobject::object_key_for_checked(items, item)
+            .map_err(SetUpdateError::Hash)?
+            .1
+    };
+    object_storage_remove_key(set_slot, items_slot, item_slot, hash)
+}
+
+unsafe fn difference_update_wrapped_other_unwrapped<S>(
+    other_strategy: &S,
+    set_slot: usize,
+    d_other_slot: usize,
+) -> Result<(), SetUpdateError>
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    let mut from = 0;
     loop {
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let Some(slot) = w_set_next_slot(src, i) else {
+        let d_other = unsafe {
+            &*(crate::gc_roots::shadow_stack_get(d_other_slot)
+                as *const crate::rordereddict::RDict<S::Key, (), S::Hasher>)
+        };
+        let Some(slot) = d_other.next_valid_slot(from) else {
             break;
         };
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let Some((key, hash)) = object_key_at(src, slot) else {
-            return Err(SetUpdateError::ChangedSize);
+        let Some(&key) = d_other.slot_key(slot) else {
+            break;
         };
-        let src_set = &*(crate::gc_roots::shadow_stack_get(src_slot) as *const W_SetObject);
-        let src_kind = src_set.strategy.kind;
-        let src_storage = src_set.sstorage;
-        let src_len = src_set.len_relaxed();
-        let _key_roots = crate::gc_roots::push_roots();
-        let key_obj = crate::gc_roots::pin_root(key.0);
-        w_set_remove_key_for_update(
-            crate::gc_roots::shadow_stack_get(dst_slot),
-            crate::dictmultiobject::ObjectKey(key_obj),
-            hash,
-        )?;
-        let src_set = &*(crate::gc_roots::shadow_stack_get(src_slot) as *const W_SetObject);
-        if src_set.strategy.kind != src_kind
-            || src_set.sstorage != src_storage
-            || src_set.len_relaxed() != src_len
-        {
-            return Err(SetUpdateError::ChangedSize);
+        let _item_roots = crate::gc_roots::push_roots();
+        let key = other_strategy.pin_key(key);
+        let wrapped = unsafe { other_strategy.wrap(key) };
+        if wrapped.is_null() && crate::gc_hook::gc_alloc_failed_pending() {
+            return Err(SetUpdateError::Memory);
         }
-        i = slot + 1;
+        let item_slot = crate::gc_roots::pin_roots(&[wrapped]);
+        w_set_remove_w_no_empty(set_slot, item_slot, false, 0)?;
+        from = slot + 1;
+    }
+    Ok(())
+}
+
+/// `AbstractUnwrappedSetStrategy._difference_update_wrapped`: capture
+/// `w_other`'s live strategy and backing storage once (`w_other.iter()`) and
+/// remove each yielded element from `w_set` via `w_set.remove(w_item)`.
+unsafe fn difference_update_wrapped(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<(), SetUpdateError> {
+    let other_set = &*(w_other as *const W_SetObject);
+    let other_kind = other_set.strategy.kind;
+    let d_other_box = other_set.sstorage as PyObjectRef;
+    if other_kind == SetStrategyKind::Empty || d_other_box.is_null() {
+        return Ok(());
+    }
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_other_box]);
+    let set_slot = base;
+    let d_other_slot = base + 2;
+    match other_kind {
+        SetStrategyKind::Empty => Ok(()),
+        SetStrategyKind::Object => {
+            // [3.15-spec] Reuse the stored hash digest from `d_other` when
+            // removing from an `ObjectSetStrategy` receiver: CPython 3.15
+            // (`Objects/setobject.c` `set_difference_update_internal`,
+            // `test_do_not_rehash_dict_keys`,
+            // `set_reuses_the_hashes_a_dict_stores.py`) avoids re-hashing
+            // keys from a set/dict operand (`hash_calls == 0` on
+            // `big int_set -= small obj_set`), whereas PyPy's
+            // `AbstractUnwrappedSetStrategy._difference_update_wrapped`
+            // (no `@jit.*` hint on the method) re-hashes via
+            // `w_set.remove(w_item)`.
+            let mut from = 0;
+            loop {
+                let d_other =
+                    crate::gc_roots::shadow_stack_get(d_other_slot) as *mut SetItemsStorage;
+                let Some(slot) = (*d_other).next_valid_slot(from) else {
+                    break;
+                };
+                let Some(&key) = (*d_other).slot_key(slot) else {
+                    break;
+                };
+                let Some(stored_hash) = (*d_other).slot_hash(slot) else {
+                    break;
+                };
+                let _item_roots = crate::gc_roots::push_roots();
+                let item_slot = crate::gc_roots::pin_roots(&[key.0]);
+                w_set_remove_w_no_empty(set_slot, item_slot, true, stored_hash as i64)?;
+                from = slot + 1;
+            }
+            Ok(())
+        }
+        _ => on_unwrapped!(other_kind, other_strategy => {
+            difference_update_wrapped_other_unwrapped(other_strategy, set_slot, d_other_slot)
+        }),
+    }
+}
+
+/// `AbstractUnwrappedSetStrategy._difference_update_unwrapped` on
+/// `ObjectSetStrategy`: capture both tables once and delete `d_other`'s keys
+/// using their stored digests (`delitem_with_hash`).
+unsafe fn object_difference_update_unwrapped(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<(), SetUpdateError> {
+    let d_this_box = object_set_storage_ptr(&*(w_set as *const W_SetObject)) as PyObjectRef;
+    let d_other_box = object_set_storage_ptr(&*(w_other as *const W_SetObject)) as PyObjectRef;
+    if same_erased_storage(w_set, w_other) {
+        return clear_own_storage(w_set, d_this_box as *mut SetItemsStorage);
+    }
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
+    let set_slot = base;
+    let d_this_slot = base + 2;
+    let d_other_slot = base + 3;
+    let mut from = 0;
+    loop {
+        let d_other = crate::gc_roots::shadow_stack_get(d_other_slot) as *mut SetItemsStorage;
+        let Some(slot) = (*d_other).next_valid_slot(from) else {
+            break;
+        };
+        let Some(&key) = (*d_other).slot_key(slot) else {
+            break;
+        };
+        let Some(stored_hash) = (*d_other).slot_hash(slot) else {
+            break;
+        };
+        let _item_roots = crate::gc_roots::push_roots();
+        let key_slot = crate::gc_roots::pin_roots(&[key.0]);
+        object_storage_remove_key(set_slot, d_this_slot, key_slot, stored_hash as i64)?;
+        from = slot + 1;
     }
     Ok(())
 }
@@ -5217,99 +5322,6 @@ unsafe fn object_set_merge_captured(
             key,
             hash,
         )?;
-        i = slot + 1;
-    }
-    Ok(())
-}
-
-/// `AbstractUnwrappedSetStrategy.difference_update` after the empty,
-/// same-storage, and int-strategy shortcuts. Shared by `ObjectSetStrategy`
-/// and by `IntegerSetStrategy` when `src` is an object set and self is at
-/// least as large: the big-minus-small arm unerases `src` only.
-///
-/// # Safety
-/// Caller holds `w_set_lock_pair`. `dst_slot` and `src_slot` are pinned.
-/// Calling this with an int `dst` requires `w_set_len(dst) >= w_set_len(src)`,
-/// so the small-minus-big arm (which unerases `dst` as [`SetItemsStorage`])
-/// does not run.
-unsafe fn difference_update_object_storage(
-    dst_slot: usize,
-    src_slot: usize,
-) -> Result<(), SetUpdateError> {
-    let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-    let src = crate::gc_roots::shadow_stack_get(src_slot);
-    // `SetStrategy.difference_update` — small_set -= big_set computes a fresh
-    // difference by walking the smaller self storage, then replaces self's
-    // storage wholesale. Besides the complexity bound, this preserves the
-    // exact contains-with-hash callback direction of the upstream strategy.
-    if w_set_len(dst) < w_set_len(src) {
-        // The difference accumulator has no referrer until
-        // `w_set_copy_storage_from` below: the `eq_w` a bucket probe runs is a
-        // collection point that would otherwise sweep it, and the operand
-        // bodies relocate, so each walk step reloads them.
-        let result_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(w_set_new());
-        let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-        let dst_items = object_set_storage_ptr(&*(dst as *const W_SetObject));
-        let dst_len = (*dst_items).len();
-        let mut i = 0;
-        while let Some(slot) = w_set_next_slot(crate::gc_roots::shadow_stack_get(dst_slot), i) {
-            let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-            let Some(key) = object_key_at(dst, slot) else {
-                return Err(SetUpdateError::ChangedSize);
-            };
-            if !w_set_contains_key_for_update(
-                crate::gc_roots::shadow_stack_get(src_slot),
-                key.0,
-                key.1,
-            )? {
-                let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-                if !same_live_object_box(&*(dst as *const W_SetObject), dst_items)
-                    || (*dst_items).len() != dst_len
-                {
-                    return Err(SetUpdateError::ChangedSize);
-                }
-                // The comparison may clear or otherwise shorten `dst`.
-                // The set probe restarts when `entry->key` changes;
-                // once this live index disappeared there is no surviving
-                // entry to copy into the difference result.
-                let Some(key) = object_key_at(dst, slot) else {
-                    return Err(SetUpdateError::ChangedSize);
-                };
-                w_set_insert_key_checked(
-                    crate::gc_roots::shadow_stack_get(result_slot),
-                    key.0,
-                    key.1,
-                )?;
-            }
-            i = slot + 1;
-        }
-        w_set_copy_storage_from(
-            crate::gc_roots::shadow_stack_get(dst_slot),
-            crate::gc_roots::shadow_stack_get(result_slot),
-        );
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return Err(SetUpdateError::Memory);
-        }
-        return Ok(());
-    }
-    // `src` is a distinct storage, so removing from `dst` cannot renumber it.
-    let src = crate::gc_roots::shadow_stack_get(src_slot);
-    let src_items = object_set_storage_ptr(&*(src as *const W_SetObject));
-    let src_len = (*src_items).len();
-    let mut i = 0;
-    while let Some(slot) = w_set_next_slot(crate::gc_roots::shadow_stack_get(src_slot), i) {
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let Some(key) = object_key_at(src, slot) else {
-            return Err(SetUpdateError::ChangedSize);
-        };
-        w_set_remove_key_for_update(crate::gc_roots::shadow_stack_get(dst_slot), key.0, key.1)?;
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        if !same_live_object_box(&*(src as *const W_SetObject), src_items)
-            || (*src_items).len() != src_len
-        {
-            return Err(SetUpdateError::ChangedSize);
-        }
         i = slot + 1;
     }
     Ok(())
@@ -5666,237 +5678,6 @@ unsafe fn w_set_insert_key_into(
     }
 }
 
-/// Membership half of `contains_with_hash` for a mutation-sensitive set
-/// operation.  As with `rordereddict.ll_dict_lookup`, no table borrow crosses
-/// `eq_w`, and a callback that replaces an entry restarts the lookup.
-unsafe fn w_set_contains_key_for_update(
-    probe: PyObjectRef,
-    mut key: crate::dictmultiobject::ObjectKey,
-    hash: i64,
-) -> Result<bool, SetUpdateError> {
-    let _probe_roots = crate::gc_roots::push_roots();
-    let probe_slot = crate::gc_roots::shadow_stack_len();
-    let probe = crate::gc_roots::pin_root(probe);
-    let key_root = crate::gc_roots::shadow_stack_len();
-    key.0 = crate::gc_roots::pin_root(key.0);
-    // `EmptySetStrategy.has_key` is False once the key is hashed. The digest
-    // is already on `key`.
-    if (*(probe as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty {
-        return Ok(false);
-    }
-    // `AbstractUnwrappedSetStrategy.has_key`: a key of this strategy's type
-    // probes the unwrapped table; any other key switches to object and retries.
-    let kind = (*(probe as *const W_SetObject)).strategy.kind;
-    if matches!(
-        kind,
-        SetStrategyKind::Int
-            | SetStrategyKind::Bytes
-            | SetStrategyKind::Ascii
-            | SetStrategyKind::Identity
-    ) {
-        // `None`: the set switched to object and the scan below retries.
-        let answered = on_unwrapped!(kind, strategy => {
-            unwrapped_contains_or_switch(strategy, probe_slot, key, hash)
-        })
-        .map_err(SetUpdateError::Key)?;
-        if let Some(bit) = answered {
-            return Ok(bit);
-        }
-    }
-    let probe = crate::gc_roots::shadow_stack_get(probe_slot);
-    key.0 = crate::gc_roots::shadow_stack_get(key_root);
-    // Bucket probe first, as in `w_set_contains_key_checked`.  The walk below
-    // is the reentrant fallback and visits every entry, so without this a
-    // whole-set difference probes linearly per element and runs quadratic.
-    if let Some(result) = callback_free_set_op(|| {
-        let s = &*(probe as *const W_SetObject);
-        if s.strategy.kind == SetStrategyKind::Empty {
-            return false;
-        }
-        (*object_set_storage_ptr(s)).contains_with_hash(hash as u64, &key)
-    }) {
-        return result.map_err(SetUpdateError::Key);
-    }
-    'restart: loop {
-        let probe = crate::gc_roots::shadow_stack_get(probe_slot);
-        key.0 = crate::gc_roots::shadow_stack_get(key_root);
-        if (*(probe as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty {
-            return Ok(false);
-        }
-        let items = object_set_storage_ptr(&*(probe as *const W_SetObject));
-        let len = (*items).len();
-        let mut i = 0;
-        loop {
-            let Some((slot, &stored, _)) = (*items).next_entry(i) else {
-                break;
-            };
-            let Some(stored_hash) = (*items).slot_hash(slot) else {
-                i = slot + 1;
-                continue;
-            };
-            if stored_hash == hash as u64 {
-                let _roots = crate::gc_roots::push_roots();
-                let stored_slot = crate::gc_roots::shadow_stack_len();
-                let stored_obj = crate::gc_roots::pin_root(stored.0);
-                let key_slot = crate::gc_roots::shadow_stack_len();
-                key.0 = crate::gc_roots::pin_root(key.0);
-                let equal =
-                    (*items).ll_keyeq_custom(crate::dictmultiobject::ObjectKey(stored_obj), key);
-                let stored_obj = crate::gc_roots::shadow_stack_get(stored_slot);
-                key.0 = crate::gc_roots::shadow_stack_get(key_slot);
-                if crate::dictmultiobject::take_dict_key_error() {
-                    return Err(SetUpdateError::Key(crate::dictmultiobject::DictKeyError));
-                }
-                let probe = crate::gc_roots::shadow_stack_get(probe_slot);
-                if !same_live_object_box(&*(probe as *const W_SetObject), items)
-                    || (*items).len() != len
-                    || !(*items).get_slot(slot).is_some_and(|(current, _)| {
-                        (*items).slot_hash(slot) == Some(stored_hash) && current.0 == stored_obj
-                    })
-                {
-                    continue 'restart;
-                }
-                if equal {
-                    return Ok(true);
-                }
-            }
-            i = slot + 1;
-        }
-        return Ok(false);
-    }
-}
-
-/// `delitem_with_hash` for a mutation-sensitive difference update.  Find the
-/// matching bucket without lending the table across Python code, restart after
-/// a hostile comparison like `ll_dict_lookup`, then delete the proven slot
-/// without another equality callback.
-unsafe fn w_set_remove_key_for_update(
-    dst: PyObjectRef,
-    mut key: crate::dictmultiobject::ObjectKey,
-    hash: i64,
-) -> Result<(), SetUpdateError> {
-    let _dst_roots = crate::gc_roots::push_roots();
-    let dst_slot = crate::gc_roots::shadow_stack_len();
-    let dst = crate::gc_roots::pin_root(dst);
-    let key_root = crate::gc_roots::shadow_stack_len();
-    key.0 = crate::gc_roots::pin_root(key.0);
-    // An empty set has nothing to delete. `EmptySetStrategy.remove` is the
-    // public discard path; this helper is `delitem_with_hash` and does not
-    // switch strategy when the last element leaves.
-    if (*(dst as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty {
-        return Ok(());
-    }
-    // `AbstractUnwrappedSetStrategy.remove` / `delitem_with_hash`. A key of
-    // this strategy's type is deleted from the unwrapped table and the
-    // strategy stays put even when the dict becomes empty. Any other key
-    // switches, then the object path below deletes it.
-    let kind = (*(dst as *const W_SetObject)).strategy.kind;
-    if matches!(
-        kind,
-        SetStrategyKind::Int
-            | SetStrategyKind::Bytes
-            | SetStrategyKind::Ascii
-            | SetStrategyKind::Identity
-    ) {
-        // `None`: the set switched to object and the scan below deletes it.
-        // `Some`: `delitem_with_hash` already ran (`to_empty` is false).
-        let answered = on_unwrapped!(kind, strategy => {
-            unwrapped_remove_or_switch(strategy, dst_slot, key, hash)
-        })
-        .map_err(SetUpdateError::Key)?;
-        if answered.is_some() {
-            return Ok(());
-        }
-    }
-    let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-    key.0 = crate::gc_roots::shadow_stack_get(key_root);
-    // Locate the bucket callback-free before falling back to the entry walk,
-    // which is linear in the set's size.  The index is resolved inside the
-    // probe and the removal withheld when a comparison leaves the builtin
-    // ladder, so the walk below can redo the whole operation.
-    if let Some(result) = callback_free_set_op(|| {
-        let set = &*(dst as *const W_SetObject);
-        if set.strategy.kind == SetStrategyKind::Empty {
-            return false;
-        }
-        let items = object_set_storage_ptr(set);
-        let index = (*items).index_of_with_hash(hash as u64, &key);
-        if crate::dict_eq_hook::callback_free_probe_broken() {
-            return false;
-        }
-        if let Some(index) = index {
-            set_remove_slot(items, index);
-            true
-        } else {
-            false
-        }
-    }) {
-        if result.map_err(SetUpdateError::Key)? {
-            let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-            let set = &mut *(dst as *mut W_SetObject);
-            set.set_len_relaxed(set.len_relaxed() - 1);
-            set.hash = -1;
-        }
-        return Ok(());
-    }
-    'restart: loop {
-        let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-        key.0 = crate::gc_roots::shadow_stack_get(key_root);
-        if (*(dst as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty {
-            return Ok(());
-        }
-        let items = object_set_storage_ptr(&*(dst as *const W_SetObject));
-        let len = (*items).len();
-        let mut found = None;
-        let mut i = 0;
-        loop {
-            let Some((slot, &stored, _)) = (*items).next_entry(i) else {
-                break;
-            };
-            let Some(stored_hash) = (*items).slot_hash(slot) else {
-                i = slot + 1;
-                continue;
-            };
-            if stored_hash == hash as u64 {
-                let _roots = crate::gc_roots::push_roots();
-                let stored_slot = crate::gc_roots::shadow_stack_len();
-                let stored_obj = crate::gc_roots::pin_root(stored.0);
-                let key_slot = crate::gc_roots::shadow_stack_len();
-                key.0 = crate::gc_roots::pin_root(key.0);
-                let equal =
-                    (*items).ll_keyeq_custom(crate::dictmultiobject::ObjectKey(stored_obj), key);
-                let stored_obj = crate::gc_roots::shadow_stack_get(stored_slot);
-                key.0 = crate::gc_roots::shadow_stack_get(key_slot);
-                if crate::dictmultiobject::take_dict_key_error() {
-                    return Err(SetUpdateError::Key(crate::dictmultiobject::DictKeyError));
-                }
-                let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-                if !same_live_object_box(&*(dst as *const W_SetObject), items)
-                    || (*items).len() != len
-                    || !(*items).get_slot(slot).is_some_and(|(current, _)| {
-                        (*items).slot_hash(slot) == Some(stored_hash) && current.0 == stored_obj
-                    })
-                {
-                    continue 'restart;
-                }
-                if equal {
-                    found = Some(slot);
-                    break;
-                }
-            }
-            i = slot + 1;
-        }
-        if let Some(index) = found {
-            set_remove_slot(items, index);
-            let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-            let set = &mut *(dst as *mut W_SetObject);
-            set.set_len_relaxed(set.len_relaxed() - 1);
-            set.hash = -1;
-        }
-        return Ok(());
-    }
-}
-
 /// Number of elements in the set.
 ///
 /// Takes no stripe lock, matching `Objects/setobject.c set_len`:
@@ -5962,6 +5743,7 @@ pub unsafe fn w_set_key_at(mut obj: PyObjectRef, slot: usize) -> PyObjectRef {
     crate::with_objlock!(w_set_lock_acquire; obj => (*(obj as *const W_SetObject)).strategy.key_at(obj, slot))
 }
 
+#[cfg(test)]
 unsafe fn object_key_at(
     obj: PyObjectRef,
     slot: usize,
@@ -6615,37 +6397,7 @@ impl SetStrategy for ObjectSetStrategy {
         w_set: PyObjectRef,
         w_other: PyObjectRef,
     ) -> Result<(), SetUpdateError> {
-        let src_kind = (*(w_other as *const W_SetObject)).strategy.kind;
-        if src_kind == SetStrategyKind::Empty {
-            return Ok(());
-        }
-        if same_erased_storage(w_set, w_other) {
-            let storage = object_set_storage_ptr(&*(w_set as *const W_SetObject));
-            return clear_own_storage(w_set, storage);
-        }
-        let _roots = crate::gc_roots::push_roots();
-        let dst_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(w_set);
-        let src_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(w_other);
-        let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        // `ObjectSetStrategy.may_contain_equal_elements` is true except for empty.
-        // A larger object self removes the other's wrapped keys
-        // (`_difference_update_wrapped`). A bytes, ascii, or identity operand
-        // is not an object table, so it cannot take
-        // `difference_update_object_storage`'s big-minus-small arm.
-        if matches!(
-            src_kind,
-            SetStrategyKind::Int
-                | SetStrategyKind::Bytes
-                | SetStrategyKind::Ascii
-                | SetStrategyKind::Identity
-        ) && self.length(dst) >= (*(src as *const W_SetObject)).strategy.length(src)
-        {
-            return difference_remove_src_keys(dst_slot, src_slot);
-        }
-        difference_update_object_storage(dst_slot, src_slot)
+        abstract_unwrapped_difference_update(self, w_set, w_other)
     }
 
     unsafe fn issubset(
@@ -6750,6 +6502,14 @@ impl AbstractUnwrappedSetOps for ObjectSetStrategy {
         w_other: PyObjectRef,
     ) -> Result<(GCREF, usize), SetUpdateError> {
         object_difference_wrapped(w_set, w_other)
+    }
+
+    unsafe fn difference_update_unwrapped(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<(), SetUpdateError> {
+        object_difference_update_unwrapped(w_set, w_other)
     }
 
     unsafe fn issubset_unwrapped(
@@ -7107,21 +6867,17 @@ unsafe fn object_difference_unwrapped(
     w_other: PyObjectRef,
 ) -> Result<(GCREF, usize), SetUpdateError> {
     let _roots = crate::gc_roots::push_roots();
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let d_this_box = object_set_storage_ptr(&*(w_set as *const W_SetObject)) as PyObjectRef;
+    let d_other_box = object_set_storage_ptr(&*(w_other as *const W_SetObject)) as PyObjectRef;
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
     let result_box = OBJECT_SET_STRATEGY.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let w_set = crate::gc_roots::shadow_stack_get(base);
-    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
-    let d_this_box = object_set_storage_ptr(&*(w_set as *const W_SetObject)) as PyObjectRef;
-    let d_other_box = object_set_storage_ptr(&*(w_other as *const W_SetObject)) as PyObjectRef;
-    let tail_base =
-        crate::gc_roots::publish_roots(&[d_this_box, d_other_box, result_box as PyObjectRef]);
+    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 5);
-    let d_this_slot = tail_base;
-    let d_other_slot = tail_base + 1;
-    let result_slot = tail_base + 2;
+    let d_this_slot = base + 2;
+    let d_other_slot = base + 3;
     let mut from = 0;
     loop {
         let d_this = crate::gc_roots::shadow_stack_get(d_this_slot) as *mut SetItemsStorage;
@@ -7159,18 +6915,16 @@ unsafe fn object_difference_wrapped(
     w_other: PyObjectRef,
 ) -> Result<(GCREF, usize), SetUpdateError> {
     let _roots = crate::gc_roots::push_roots();
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let d_set_box = object_set_storage_ptr(&*(w_set as *const W_SetObject)) as PyObjectRef;
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_set_box]);
     let result_box = OBJECT_SET_STRATEGY.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let w_set = crate::gc_roots::shadow_stack_get(base);
-    let d_set_box = object_set_storage_ptr(&*(w_set as *const W_SetObject)) as PyObjectRef;
-    let tail_base = crate::gc_roots::publish_roots(&[d_set_box, result_box as PyObjectRef]);
+    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 4);
     let other_slot = base + 1;
-    let d_set_slot = tail_base;
-    let result_slot = tail_base + 1;
+    let d_set_slot = base + 2;
     let mut from = 0;
     loop {
         let d_set = crate::gc_roots::shadow_stack_get(d_set_slot) as *mut SetItemsStorage;
@@ -7784,13 +7538,22 @@ unsafe fn listview_bytes_of(
     None
 }
 
-/// `objspace.py listview_ascii` for an exact list, or an exact `str`.
+/// `objspace.py listview_ascii` for an exact list, set, frozenset or `str`.
 /// `UnicodeDictStrategy` has no `listview_ascii`.
-unsafe fn listview_ascii_of(
+///
+/// # Safety
+/// `obj` must be a live object.
+pub unsafe fn listview_ascii_of(
     obj: PyObjectRef,
 ) -> Option<Vec<*const crate::unicodeobject::UnicodeValueStorage>> {
     if unsafe { crate::is_exact_list(obj) } {
         return unsafe { crate::listobject::w_list_getitems_ascii(obj) };
+    }
+    if unsafe {
+        crate::is_exact_type(obj, &crate::SET_TYPE)
+            || crate::is_exact_type(obj, &crate::FROZENSET_TYPE)
+    } {
+        return unsafe { w_set_listview_ascii(obj) };
     }
     if unsafe { crate::is_exact_type(obj, &crate::STR_TYPE) } {
         return unsafe { crate::w_unicode_listview_ascii(obj) };
@@ -10498,6 +10261,177 @@ mod tests {
             assert_eq!(w_set_len(res_or), 1);
             assert_eq!(strategy_kind(right2), SetStrategyKind::Empty);
 
+            CLEAR_SET.with(|cell| cell.set(std::ptr::null_mut()));
+        }
+    }
+
+    #[test]
+    fn strategy_difference_reentrant_strategy_switch_keeps_storage_consistent() {
+        thread_local! {
+            static SWITCH_TARGET: std::cell::Cell<PyObjectRef> =
+                const { std::cell::Cell::new(std::ptr::null_mut()) };
+        }
+        unsafe fn eq_switch_to_object_on_int_one(a: PyObjectRef, b: PyObjectRef) -> bool {
+            let target = SWITCH_TARGET.with(|cell| cell.get());
+            if !target.is_null() {
+                SWITCH_TARGET.with(|cell| cell.set(std::ptr::null_mut()));
+                assert_eq!(w_set_add_checked(target, crate::w_str_new("x")), SET_ADD_OK);
+            }
+            eq_custom_matches_int_one(a, b)
+        }
+        let _hooks = install_identity_hash_hook();
+        install_compares_by_identity_hook(&_hooks);
+        _hooks.set_eq_w(Some(eq_switch_to_object_on_int_one));
+        INSTANCE_HASH.with(|cell| cell.set(1));
+        unsafe {
+            let key_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_NO));
+            let obj = crate::w_instance_new(key_type);
+
+            let ints = w_set_new();
+            assert_eq!(w_set_add_checked(ints, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints, crate::w_int_new(2)), SET_ADD_OK);
+            assert_eq!(strategy_kind(ints), SetStrategyKind::Int);
+
+            let objs = w_set_new();
+            assert_eq!(w_set_add_checked(objs, obj), SET_ADD_OK);
+            assert_eq!(strategy_kind(objs), SetStrategyKind::Object);
+
+            // Switching `ints` from `IntegerSetStrategy` to `ObjectSetStrategy`
+            // during `w_set_difference` must not tag the `IntegerSetStrategy`
+            // result storage as `ObjectSetStrategy` (`[3.15-spec]` + memory safety).
+            SWITCH_TARGET.with(|cell| cell.set(ints));
+            let res = w_set_difference(ints, objs).ok().unwrap();
+            assert_eq!(strategy_kind(ints), SetStrategyKind::Object);
+            assert_eq!(strategy_kind(res), SetStrategyKind::Int);
+            assert_eq!(w_set_len(res), 1);
+            let keys = w_set_items(res);
+            assert_eq!(keys.len(), 1);
+            assert_eq!(crate::w_int_get_value(keys[0]), 2);
+            SWITCH_TARGET.with(|cell| cell.set(std::ptr::null_mut()));
+        }
+    }
+
+    #[test]
+    fn strategy_difference_update_preserves_strategy_and_reentrant_clear() {
+        let _hooks = install_identity_hash_hook();
+        install_compares_by_identity_hook(&_hooks);
+        _hooks.set_eq_w(Some(eq_custom_matches_int_one));
+        unsafe {
+            let key_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_NO));
+            let a = crate::w_instance_new(key_type);
+            let b = crate::w_instance_new(key_type);
+            let c = crate::w_instance_new(key_type);
+            let d = crate::w_instance_new(key_type);
+
+            // small int -= big int keeps IntegerSetStrategy.
+            let s_small = w_set_new();
+            assert_eq!(w_set_add_checked(s_small, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(s_small, crate::w_int_new(2)), SET_ADD_OK);
+            let s_big = w_set_new();
+            for v in [2, 3, 4] {
+                assert_eq!(w_set_add_checked(s_big, crate::w_int_new(v)), SET_ADD_OK);
+            }
+            assert!(w_set_difference_update_from_set(s_small, s_big).is_ok());
+            assert_eq!(strategy_kind(s_small), SetStrategyKind::Int);
+            assert_eq!(w_set_len(s_small), 1);
+
+            // big int -= small int keeps IntegerSetStrategy.
+            assert!(w_set_difference_update_from_set(s_big, s_small).is_ok());
+            assert_eq!(strategy_kind(s_big), SetStrategyKind::Int);
+            assert_eq!(w_set_len(s_big), 3);
+
+            // Self difference_update empties while keeping strategy.
+            assert!(w_set_difference_update_from_set(s_small, s_small).is_ok());
+            assert_eq!(strategy_kind(s_small), SetStrategyKind::Int);
+            assert_eq!(w_set_len(s_small), 0);
+
+            // Incompatible small int -= big ascii keeps IntegerSetStrategy.
+            let ints = w_set_new();
+            assert_eq!(w_set_add_checked(ints, crate::w_int_new(1)), SET_ADD_OK);
+            let ascii = w_set_new();
+            for ch in ["a", "b", "c"] {
+                assert_eq!(w_set_add_checked(ascii, crate::w_str_new(ch)), SET_ADD_OK);
+            }
+            assert!(w_set_difference_update_from_set(ints, ascii).is_ok());
+            assert_eq!(strategy_kind(ints), SetStrategyKind::Int);
+            assert_eq!(w_set_len(ints), 1);
+
+            // small int -= big obj uses _difference_base and keeps IntegerSetStrategy.
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            let ints2 = w_set_new();
+            assert_eq!(w_set_add_checked(ints2, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints2, crate::w_int_new(2)), SET_ADD_OK);
+            let objs3 = w_set_new();
+            assert_eq!(w_set_add_checked(objs3, a), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(3));
+            assert_eq!(w_set_add_checked(objs3, b), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(4));
+            assert_eq!(w_set_add_checked(objs3, c), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            assert!(w_set_difference_update_from_set(ints2, objs3).is_ok());
+            assert_eq!(strategy_kind(ints2), SetStrategyKind::Int);
+            assert_eq!(w_set_len(ints2), 1);
+
+            // big int -= small obj switches to ObjectSetStrategy and reuses
+            // `objs1`'s stored hash without calling `__hash__` ([3.15-spec]).
+            let ints3 = w_set_new();
+            assert_eq!(w_set_add_checked(ints3, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints3, crate::w_int_new(2)), SET_ADD_OK);
+            let objs1 = w_set_new();
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            assert_eq!(w_set_add_checked(objs1, d), SET_ADD_OK);
+            RAISE_INSTANCE_HASH.with(|cell| cell.set(true));
+            assert!(w_set_difference_update_from_set(ints3, objs1).is_ok());
+            RAISE_INSTANCE_HASH.with(|cell| cell.set(false));
+            assert_eq!(strategy_kind(ints3), SetStrategyKind::Object);
+            assert_eq!(w_set_len(ints3), 1);
+
+            // small obj -= big obj with reentrant left.clear() uses captured
+            // storage via _difference_base (no ChangedSize error).
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            let small_obj = w_set_new();
+            assert_eq!(w_set_add_checked(small_obj, a), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(2));
+            assert_eq!(w_set_add_checked(small_obj, b), SET_ADD_OK);
+            let big_int = w_set_new();
+            for v in [1, 3, 4] {
+                assert_eq!(w_set_add_checked(big_int, crate::w_int_new(v)), SET_ADD_OK);
+            }
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            CLEAR_SET.with(|cell| cell.set(small_obj));
+            assert!(w_set_difference_update_from_set(small_obj, big_int).is_ok());
+            assert_eq!(strategy_kind(small_obj), SetStrategyKind::Object);
+            assert_eq!(w_set_len(small_obj), 0);
+
+            // big obj -= small obj with reentrant right.clear() during `__eq__`
+            // walks captured right storage (no ChangedSize error). Same-strategy
+            // `Object -= Object` uses `iterkeys_with_hash` + `delitem_with_hash`,
+            // so `__hash__` is not called.
+            unsafe fn eq_clear_and_match_int_one(a: PyObjectRef, b: PyObjectRef) -> bool {
+                let clear = EQ_CLEAR_SET.with(|cell| cell.replace(std::ptr::null_mut()));
+                if !clear.is_null() {
+                    w_set_clear(clear);
+                }
+                eq_custom_matches_int_one(a, b)
+            }
+            let big_obj = w_set_new();
+            assert_eq!(w_set_add_checked(big_obj, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(big_obj, crate::w_int_new(2)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(big_obj, crate::w_int_new(3)), SET_ADD_OK);
+            switch_to_object_strategy(big_obj).unwrap();
+            let small_other = w_set_new();
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            assert_eq!(w_set_add_checked(small_other, c), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(9));
+            assert_eq!(w_set_add_checked(small_other, d), SET_ADD_OK);
+            _hooks.set_eq_w(Some(eq_clear_and_match_int_one));
+            EQ_CLEAR_SET.with(|c| c.set(small_other));
+            assert!(w_set_difference_update_from_set(big_obj, small_other).is_ok());
+            assert_eq!(strategy_kind(small_other), SetStrategyKind::Empty);
+            assert_eq!(strategy_kind(big_obj), SetStrategyKind::Object);
+            assert_eq!(w_set_len(big_obj), 2);
+
+            EQ_CLEAR_SET.with(|c| c.set(std::ptr::null_mut()));
             CLEAR_SET.with(|cell| cell.set(std::ptr::null_mut()));
         }
     }

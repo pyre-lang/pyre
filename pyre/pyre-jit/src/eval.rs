@@ -6821,6 +6821,7 @@ fn walk_rescan_tls_exception_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)
     walk_jit_exc_value(visitor);
     walk_bh_last_exc_value(visitor);
     walk_guard_exc_value(visitor);
+    pyre_interpreter::baseobjspace::walk_pending_callback_carrier(visitor);
 }
 
 /// The exceptions no thread owns, as one root source.
@@ -23264,13 +23265,11 @@ fn materialize_virtual_from_rd(
                 .expect("OS_RAW_MALLOC_VARSIZE_CHAR calldescr must downcast to CallDescr");
             let bh_calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(cd);
             // resume.py:1456: self.cpu.bh_call_i(func, [size], None, None, calldescr)
-            let buffer = driver.shared_meta().backend().bh_call_i(
-                *func,
-                &[*size as i64],
-                &[],
-                &[],
-                &bh_calldescr,
-            );
+            let buffer =
+                driver
+                    .shared_meta()
+                    .backend()
+                    .bh_call_i(*func, &[*size], &[], &[], &bh_calldescr);
             // resume.py:704: cache BEFORE filling fields.
             let result = Value::Int(buffer);
             virtuals_cache.insert(vidx, result.clone());

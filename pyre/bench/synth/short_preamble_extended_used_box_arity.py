@@ -2,13 +2,16 @@
 # A core cranelift build has no `pyre-module`, so it has no `math`.
 # Skip that build by the missing module. A build that links `math` still runs.
 # pyre-check: jitstats-band=guard_failures=12
-# dynasm guard_failures reads 347 on macOS arm64, 345 on ubuntu and 335 on
-# windows for the same source (CI runs 36401570302 and 39130712147); the
-# width is the 347 -> 335 distance.
+# CI run 53062147630 measured 715 guard failures on both macOS backends,
+# 735 on Linux Dynasm, 734 on Wasm and 753 on Windows Dynasm. Preserve
+# the existing 12-count band within each build instead of widening it.
 # The loop over `cdf(invcdf(p))` reads each lambda's closure cell, a heap
 # short box whose receiver is another short box.  The loop's own close adds
 # that box to the LABEL through `ExtendedShortPreambleBuilder`; a bridge back
 # onto the loop must carry it too, or its JUMP is one arg short of the LABEL.
+# The sample crosses the central and tail branches of normal_dist_inv_cdf_impl.
+# BuiltinCode.funcrun_obj exposes that arithmetic to the tracer. Restricting p
+# to the central interval removes the extra bridge and entry loop.
 from statistics import NormalDist
 
 

@@ -5084,6 +5084,9 @@ pub(crate) struct CrateLoweringState {
     value_type_by_id: std::cell::RefCell<Vec<Option<crate::model::ValueType>>>,
     /// [`string_return_class_of`] results of this crate lowering, indexed by `def_id`.
     string_return_classes: lltype::StringReturnClasses,
+    /// Memoized `call_names_defining_crate_body` results indexed by `FunDecl::def_id`
+    /// (`0` = unknown, `1` = false, `2` = true).
+    defining_crate_body_by_fun_id: std::cell::RefCell<Vec<u8>>,
     /// This artefact's own `_exception_class_<Enum>` markers, cloned from
     /// the seeded program-wide set. Bodies do not read them. `finish`
     /// copies the vec; earlier crates stay out so
@@ -5514,6 +5517,7 @@ impl CrateLoweringState {
             raw_alloc_flavor_structs,
             value_type_by_id: std::cell::RefCell::new(Vec::new()),
             string_return_classes: std::cell::RefCell::new(Vec::new()),
+            defining_crate_body_by_fun_id: std::cell::RefCell::new(Vec::new()),
             exception_class_hints,
             immutable_fields,
             dont_look_inside,
@@ -5578,6 +5582,7 @@ impl CrateLoweringState {
         cross: std::rc::Rc<dyn crate::front::clause_spec::CrossCrateLookup>,
     ) {
         self.cross_crate = Some(cross);
+        self.defining_crate_body_by_fun_id.borrow_mut().clear();
     }
 
     pub(crate) fn spec_queue(&self) -> &std::cell::RefCell<crate::front::clause_spec::SpecQueue> {
@@ -6103,7 +6108,7 @@ impl<'l> CrateLowering<'l> {
         } = *self;
         let accum = AccumulatorFacts::build(llbc, body);
         let builder_mode = accum.has_builder;
-        match lower_unstructured_with_static_addrs_and_attrs(
+        match lower_unstructured_with_defining_crate_cache(
             llbc,
             fd,
             body,
@@ -6128,6 +6133,7 @@ impl<'l> CrateLowering<'l> {
             None,
             Some(value_type_by_id),
             Some(&self.state.string_return_classes),
+            Some(&self.state.defining_crate_body_by_fun_id),
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
@@ -6609,7 +6615,7 @@ impl<'l> CrateLowering<'l> {
         {
             return Some(cached);
         }
-        let mut graph = match lower_unstructured_with_static_addrs_and_attrs(
+        let mut graph = match lower_unstructured_with_defining_crate_cache(
             llbc,
             fd,
             body,
@@ -6634,6 +6640,7 @@ impl<'l> CrateLowering<'l> {
             Some(graph_name.clone()),
             Some(value_type_by_id),
             Some(&self.state.string_return_classes),
+            Some(&self.state.defining_crate_body_by_fun_id),
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
@@ -12970,6 +12977,8 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
     immutable_fields: &ImmutableFieldsTable,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     inline_variant_fields: &[lltype::InlineVariantField],
+    root_stack: &RootStackState,
+    always_inline: &std::collections::HashSet<String>,
     gc_root_effects: Option<&gc_root_registration::EffectMemo>,
     func_hints: &std::collections::HashMap<String, Vec<String>>,
     input_bindings: crate::front::repr_binding::BindingKey,
@@ -12995,10 +13004,8 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         })?,
     };
     elaborate_drops(llbc, &mut u);
-    let always_inline = always_inline_from_hints(func_hints);
-    let root_stack = RootStackState::new(llbc);
-    let u = shadow_stack_erase::erase_or_keep_with_root_stack(fd, u, llbc, &root_stack, &|cfd| {
-        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
+    let u = shadow_stack_erase::erase_or_keep_with_root_stack(fd, u, llbc, root_stack, &|cfd| {
+        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
     });
     let accum = AccumulatorFacts::build(llbc, &u);
     let builder_mode = accum.has_builder;
@@ -13021,7 +13028,7 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         inline_variant_fields,
         builder_mode,
         &accum,
-        &RootStackAnalyzer::new(llbc, &root_stack),
+        &RootStackAnalyzer::new(llbc, root_stack),
         spec,
         spec_body,
         graph_name,
@@ -13332,6 +13339,8 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
             immutable_fields,
             raw_alloc_flavor_structs,
             inline_variant_fields,
+            root_stack_state,
+            &always_inline,
             Some(gc_root_effects),
             func_hints,
             key.bindings,
@@ -13869,6 +13878,78 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         graph_name,
         value_type_by_id,
         string_return_classes,
+        None,
+        cross_crate,
+        gc_root_effects,
+        func_hints,
+        input_bindings,
+        binding_graphs,
+        cache_leaf,
+        spec_instantiation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_unstructured_with_defining_crate_cache(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    u: &Unstructured,
+    static_addrs: crate::HostStaticAddrs<'_>,
+    jitdriver_receiver_roots: &[String],
+    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
+    struct_fields: &crate::front::semantic::StructFieldRegistry,
+    struct_layouts: crate::codewriter::call::StructLayoutTable,
+    dont_look_inside: &std::collections::HashSet<String>,
+    specialize_memo: &std::collections::HashSet<String>,
+    program_oopspec: &std::collections::HashSet<String>,
+    tombstoned_leaves: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    inline_variant_fields: &[lltype::InlineVariantField],
+    builder_mode: bool,
+    accum: &AccumulatorFacts,
+    root_stack: &RootStackAnalyzer<'_>,
+    spec: Option<&std::cell::RefCell<crate::front::clause_spec::SpecQueue>>,
+    spec_body: bool,
+    graph_name: Option<String>,
+    value_type_by_id: Option<&std::cell::RefCell<Vec<Option<ValueType>>>>,
+    string_return_classes: Option<&lltype::StringReturnClasses>,
+    defining_crate_body_cache: Option<&std::cell::RefCell<Vec<u8>>>,
+    cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
+    gc_root_effects: Option<&gc_root_registration::EffectMemo>,
+    func_hints: &std::collections::HashMap<String, Vec<String>>,
+    input_bindings: crate::front::repr_binding::BindingKey,
+    binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
+    cache_leaf: String,
+    spec_instantiation: Option<(&[serde_json::Value], &[serde_json::Value])>,
+) -> Result<FunctionGraph, LowerError> {
+    lower_unstructured_body(
+        llbc,
+        fd,
+        u,
+        static_addrs,
+        jitdriver_receiver_roots,
+        struct_field_attrs,
+        struct_fields,
+        struct_layouts,
+        dont_look_inside,
+        specialize_memo,
+        program_oopspec,
+        tombstoned_leaves,
+        gc_struct_ids,
+        immutable_fields,
+        raw_alloc_flavor_structs,
+        inline_variant_fields,
+        builder_mode,
+        accum,
+        root_stack,
+        spec,
+        spec_body,
+        graph_name,
+        value_type_by_id,
+        string_return_classes,
+        defining_crate_body_cache,
         cross_crate,
         gc_root_effects,
         func_hints,
@@ -13909,6 +13990,7 @@ fn lower_unstructured_body(
     graph_name: Option<String>,
     value_type_by_id: Option<&std::cell::RefCell<Vec<Option<ValueType>>>>,
     string_return_classes: Option<&lltype::StringReturnClasses>,
+    defining_crate_body_cache: Option<&std::cell::RefCell<Vec<u8>>>,
     cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
     gc_root_effects: Option<&gc_root_registration::EffectMemo>,
     func_hints: &std::collections::HashMap<String, Vec<String>>,
@@ -14120,6 +14202,9 @@ fn lower_unstructured_body(
                 lo.graph.name, site.call_once_owner
             )));
         }
+        // Before simplify: a merged block would put other operations beside
+        // the test.
+        crate::front::rpyexc_check::rewire_rpyexc_checks(&mut lo.graph);
         // `residual.map_err(...)?` fuses onto the rbigint residual's typed
         // catch before simplify and `result_exc`: the carrier map_err rewrite
         // below would FieldRead `__discriminant` of the reminted payload.
@@ -15034,6 +15119,9 @@ fn lower_unstructured_body(
         }
         if let Some(classes) = string_return_classes {
             lo.set_string_return_classes(classes);
+        }
+        if let Some(cache) = defining_crate_body_cache {
+            lo.set_defining_crate_body_cache(cache);
         }
         if let Some((types, consts)) = spec_instantiation {
             lo.set_spec_instantiation(types, consts);

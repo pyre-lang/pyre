@@ -5939,7 +5939,7 @@ pub(in crate::front::mir) fn opkind_is_byte_payload_view(kind: &OpKind) -> bool 
 
 /// `from_raw_parts(ptr, len)` where `ptr` is
 /// `(base as *const u8).add(LOWLEVEL_STRING_CHARS_OFFSET)` and `len` is
-/// `bh_lowlevel_string_len(base)` on that same `base`.
+/// `(*base).length` or `bh_lowlevel_string_len(base)` on that same `base`.
 ///
 /// `rstr.py` `STR` stores `chars` as an inline `Array(Char)`. `ll_strlen`
 /// is `len(s.chars)` and `strgetitem` is `s.chars[i]`; the slice is the
@@ -5967,6 +5967,9 @@ pub(in crate::front::mir) fn str_chars_view_base(
         return None;
     }
     let ptr_base = peel_copy_and_cast(llbc, body, operand_local(add.args.first())?)?;
+    if let Some(header) = local_bytes_block_length_header(llbc, body, len_local) {
+        return (peel_copy_and_cast(llbc, body, header)? == ptr_base).then_some(ptr_base);
+    }
     let len_local = peel_copies(llbc, body, len_local)?;
     let len_call = defining_call(llbc, body, len_local)?;
     let CallFunc::Regular(len_reg) = &len_call.func else {
@@ -5977,6 +5980,23 @@ pub(in crate::front::mir) fn str_chars_view_base(
     }
     let len_base = peel_copy_and_cast(llbc, body, operand_local(len_call.args.first())?)?;
     (ptr_base == len_base).then_some(ptr_base)
+}
+
+/// Whether `op` is `(s as *const u8).add(LOWLEVEL_STRING_CHARS_OFFSET)` of an
+/// rstr `STR` header `s`. The add is lowered to `s` itself
+/// (`is_string_header_chars_byte_ptr_add`), so an address made from its
+/// variable still lacks the displacement of `chars`.
+pub(in crate::front::mir) fn operand_is_string_header_chars_ptr(
+    body: &Unstructured,
+    llbc: &Llbc,
+    op: &Operand,
+) -> bool {
+    operand_ptr_add_chars_offset_header(llbc, body, op)
+        .and_then(|header| body.locals.locals.get(header))
+        .is_some_and(|decl| {
+            tyref_is_lowlevel_string_header_ptr(&decl.ty, llbc)
+                || tyref_is_bytes_block_ptr(&decl.ty, llbc)
+        })
 }
 
 pub(in crate::front::mir) fn regular_call_is_slice_from_raw_parts(

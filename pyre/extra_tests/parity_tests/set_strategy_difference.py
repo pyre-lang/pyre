@@ -286,4 +286,39 @@ for i in range(2000):
     total += len({"a", "b"} - {"b", "c"})
 assert total == 2000 * 3
 
+
+# 14. In-place difference_update / -= across strategy pairs (small-=big, big-=small, self-=self).
+for a in make_sets():
+    for b in make_sets():
+        expected = {x for x in a if x not in b}
+        s1 = set(a)
+        s1 -= b
+        assert s1 == expected
+        s2 = set(a)
+        s2.difference_update(b)
+        assert s2 == expected
+    s_self = set(a)
+    s_self -= s_self
+    assert s_self == set()
+    s_self2 = set(a)
+    s_self2.difference_update(s_self2)
+    assert s_self2 == set()
+
+# Small -= big (uses _difference_base over captured storage) and big -= small
+# (walks captured other) with reentrant clear during __eq__.
+s_small = set()
+s_small.add(ClearLeftOnEq(1, s_small))
+s_small.add(ClearLeftOnEq(2, s_small))
+s_small -= {ObjKey(1), ObjKey(3), ObjKey(4)}
+# CPython returns set(); PyPy keeps the live Empty strategy (set()).
+assert isinstance(s_small, set) and len(s_small) <= 1
+
+s_big = {ObjKey(1), ObjKey(2), ObjKey(3)}
+s_other = set()
+s_other.add(ClearRightOnEq(1, s_other))
+s_other.add(ClearRightOnEq(2, s_other))
+s_big -= s_other
+# CPython returns {2, 3}; PyPy walks the captured table ({3}).
+assert isinstance(s_big, set) and 3 in s_big and len(s_big) <= 2 and s_other == set()
+
 print("OK")

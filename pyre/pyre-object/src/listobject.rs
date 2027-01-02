@@ -2674,6 +2674,9 @@ pub fn w_list_user_new_empty(w_class: PyObjectRef) -> PyObjectRef {
 #[majit_macros::dont_look_inside]
 pub fn w_list_new_object_with_sizehint(sizehint: i64) -> PyObjectRef {
     let obj = w_list_new_object(Vec::new());
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
     let capacity = usize::try_from(sizehint)
         .ok()
         .filter(|&capacity| capacity <= (isize::MAX as usize) / std::mem::size_of::<PyObjectRef>())

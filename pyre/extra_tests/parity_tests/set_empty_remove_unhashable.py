@@ -6,6 +6,10 @@
 # membership, the same as a populated one.
 #
 # parity-tests reason: the empty arm silently answered instead of raising.
+#
+# The second half repeats each operation in a loop long enough to compile: the
+# message names the container in every iteration, and an error raised by
+# `__eq__` is left as it is.
 
 
 def outcome(fn, arg):
@@ -28,5 +32,81 @@ assert outcome(s.discard, {}) == "TypeError"
 # A set argument is retried as a frozenset and stays a miss.
 assert outcome(set().remove, {1}) == "KeyError"
 assert outcome(set().discard, {1}) == "None"
+
+LOOP = """
+def loop(n):
+    messages = {}
+    for i in range(n):
+        try:
+            %s
+        except TypeError as e:
+            message = str(e)
+            messages[message] = messages.get(message, 0) + 1
+    return messages
+"""
+
+
+class RaisingEq:
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        raise TypeError("eq")
+
+
+stored = RaisingEq()
+env = {
+    "bad": [],
+    "probe": RaisingEq(),
+    "d": {},
+    "s": set(),
+    "one_key": {stored: 1},
+    "one_element": {stored},
+}
+statements = {
+    "dict key": [
+        "d[bad] = 1",
+        "d[bad]",
+        "del d[bad]",
+        "bad in d",
+        "d.get(bad)",
+        "d.setdefault(bad, 1)",
+        "{bad: 1}",
+        "[1 for _ in (1,) if {bad: 1}]",
+        "{x: 1 for x in (bad,)}",
+    ],
+    "set element": [
+        "s.add(bad)",
+        "bad in s",
+        "s.discard(bad)",
+        "s.remove(bad)",
+        "{bad}",
+        "{x for x in (bad,)}",
+    ],
+    "eq": [
+        "one_key[probe] = 1",
+        "one_key[probe]",
+        "del one_key[probe]",
+        "probe in one_element",
+        "one_element.add(probe)",
+    ],
+}
+try:
+    env["fd"] = frozendict({1: 2})
+except NameError:
+    pass
+else:
+    statements["frozendict key"] = ["fd[bad]"]
+
+for operand, sources in statements.items():
+    if operand == "eq":
+        message = "eq"
+    else:
+        message = "cannot use 'list' as a %s (unhashable type: 'list')" % operand
+    for source in sources:
+        namespace = dict(env)
+        exec(LOOP % source, namespace)
+        got = namespace["loop"](3000)
+        assert got == {message: 3000}, (source, got)
 
 print("OK")

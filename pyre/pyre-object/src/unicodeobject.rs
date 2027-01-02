@@ -511,6 +511,16 @@ pub fn w_str_from_storage_and_length(
     } else {
         unsafe { utf8_payload_bytes(value) }.len()
     };
+    w_str_from_storage_and_lengths(value, byte_len, length)
+}
+
+/// `W_UnicodeObject.__init__` with both lengths already available. The byte
+/// count belongs to the same STR as the validated code-point count.
+pub fn w_str_from_storage_and_lengths(
+    value: *mut UnicodeValueStorage,
+    byte_len: usize,
+    length: usize,
+) -> *mut PyObject {
     crate::lltype::malloc_typed_managed(W_UnicodeObject {
         ob_header: PyObject {
             ob_type: &STR_TYPE as *const PyType,
@@ -693,16 +703,36 @@ pub unsafe fn w_str_from_wtf8_managed_collecting(value: Wtf8Buf) -> PyObjectRef 
         return w_str_from_wtf8_immortal(value);
     }
     let byte_len = value.len();
-    let char_len = utf8_codepoint_len(&value);
+    let length = utf8_codepoint_len(&value);
     let payload = mallocstr(byte_len);
     if payload.is_null() {
         crate::lowlevel_string::raise_ll_memory_error();
         return crate::PY_NULL;
     }
     let payload = fill_utf8_payload_chars(payload, value.as_bytes());
+    unsafe { w_str_from_storage_and_length_collecting(payload, length) }
+}
+
+/// [`w_str_from_storage_and_length`] at a terminal, GC-safe return site. Null
+/// for a null `value`, an allocation that failed with a MemoryError.
+///
+/// # Safety
+/// The contract of [`w_str_from_wtf8_managed_collecting`]. `value` is rooted
+/// here.
+pub unsafe fn w_str_from_storage_and_length_collecting(
+    value: *mut UnicodeValueStorage,
+    length: usize,
+) -> PyObjectRef {
+    if value.is_null() {
+        return crate::PY_NULL;
+    }
+    if !crate::gc_interp::enabled() || lowlevel_str_gc_type_id() == 0 {
+        return w_str_from_storage_and_length(value, length);
+    }
+    let byte_len = unsafe { utf8_payload_bytes(value) }.len();
     let roots = crate::gc_roots::push_roots();
     let value_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(payload as PyObjectRef);
+    let _ = crate::gc_roots::pin_root(value as PyObjectRef);
     let class_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(get_instantiate(&STR_TYPE));
     let raw = crate::gc_hook::try_gc_alloc_collecting(W_UNICODE_GC_TYPE_ID, W_UNICODE_OBJECT_SIZE);
@@ -716,7 +746,7 @@ pub unsafe fn w_str_from_wtf8_managed_collecting(value: Wtf8Buf) -> PyObjectRef 
         },
         value: roots.get(value_slot) as *mut UnicodeValueStorage,
         byte_len,
-        len: char_len,
+        len: length,
         index_storage: std::ptr::null_mut(),
         hash: 0,
     };
@@ -780,6 +810,10 @@ pub unsafe fn w_str_new_managed_collecting(s: &str) -> PyObjectRef {
 /// here.  Check which helper the upstream arm resolves to before routing a new
 /// call site through this function.
 ///
+/// The allocation may collect: the contract of
+/// [`w_str_from_wtf8_managed_collecting`] applies, and `piece` must not point
+/// into a movable block.
+///
 /// # Safety
 /// `recv` must point to a valid `W_UnicodeObject`, and `piece` must be a
 /// contiguous cut of its WTF-8 storage.
@@ -789,7 +823,7 @@ pub unsafe fn w_str_cut(recv: PyObjectRef, piece: &Wtf8) -> PyObjectRef {
     {
         return recv;
     }
-    w_str_from_wtf8_managed(piece.to_wtf8_buf())
+    unsafe { w_str_from_wtf8_managed_collecting(piece.to_wtf8_buf()) }
 }
 
 /// Immortal `w_str_from_wtf8`: `malloc_typed_immortal` /

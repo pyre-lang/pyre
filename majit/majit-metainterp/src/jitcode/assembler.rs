@@ -6932,6 +6932,7 @@ impl JitCodeBuilder {
             reloc_consts_r: Vec::new(),
             empty_array_consts: Vec::new(),
             prebuilt_instance_consts: Vec::new(),
+            prebuilt_gcarray_consts: Vec::new(),
             // `jitcode.py JitCode.setup`: the three register counts are
             // stored as one `chr` apiece.  The gate above proves these casts
             // lossless; keeping the builder counters wide is useful only
@@ -7757,7 +7758,6 @@ pub fn live_slots_for_state_field_jit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blackhole::{BlackholeInterpBuilder, wire_bhimpl_handlers};
     use majit_jitcode::codewriter::assembler::Assembler;
 
     fn assert_resulttype_after(emit: impl FnOnce(&mut JitCodeBuilder), kind: char) {
@@ -8264,11 +8264,14 @@ mod tests {
         ));
     }
 
-    fn switch_return_jitcode() -> JitCode {
+    fn switch_return_jitcode() -> (JitCode, usize) {
         let mut builder = JitCodeBuilder::new();
         let case_a = builder.new_label();
         let case_b = builder.new_label();
         let case_c = builder.new_label();
+        // Restarting at entry would overwrite the resumed switch operand.
+        builder.load_const_i_value(0, 7);
+        let switch_pc = builder.current_pos();
         builder.switch(0, &[(-3, case_a), (7, case_b), (42, case_c)]);
         builder.load_const_i_value(1, 10);
         builder.int_return(1);
@@ -8281,38 +8284,32 @@ mod tests {
         builder.mark_label(case_c);
         builder.load_const_i_value(1, 40);
         builder.int_return(1);
-        builder.finish()
-    }
-
-    fn run_switch_blackhole(input: i64) -> i64 {
-        let mut entries: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
-        entries.insert("switch/id".to_string(), jitcode::insns::BC_SWITCH);
-        entries.insert("int_copy/i>i".to_string(), jitcode::insns::BC_MOVE_I);
-        // `load_const_i_value` emits the `USE_C_FORM` short encoding for
-        // byte-sized constants, so wire both `int_copy` variants.
-        entries.insert("int_copy/c>i".to_string(), jitcode::insns::BC_MOVE_I_C);
-        entries.insert("int_copy/d>i".to_string(), jitcode::insns::BC_MOVE_I_D);
-        entries.insert("int_return/i".to_string(), jitcode::insns::BC_INT_RETURN);
-        let mut builder = BlackholeInterpBuilder::new();
-        builder.setup_insns(&entries);
-        wire_bhimpl_handlers(&mut builder);
-        let mut bh = builder.acquire_interp();
-        bh.setposition(std::sync::Arc::new(switch_return_jitcode()), 0);
-        bh.registers_i[0] = input;
-        let _ = bh.run();
-        bh.tmpreg_i
+        (builder.finish(), switch_pc)
     }
 
     #[test]
     fn switch_builder_patches_descr_labels_for_blackhole() {
+        use crate::blackhole::{build_inline_call_only_bh_builder, convert_and_run_from_pyjitpl};
+        use crate::jitexc::JitException;
+        use crate::pyjitpl::{MIFrame, MIFrameStack};
+        use majit_ir::OpRef;
+
         let _test_gil = crate::test_gil();
-        // RPython `flatten.py:270-308` + `blackhole.py:954-960` parity:
-        // matching keys jump to attached label positions; misses fall
-        // through to the default path immediately after the switch.
-        assert_eq!(run_switch_blackhole(-3), 20);
-        assert_eq!(run_switch_blackhole(7), 30);
-        assert_eq!(run_switch_blackhole(42), 40);
-        assert_eq!(run_switch_blackhole(99), 10);
+        let (jitcode, switch_pc) = switch_return_jitcode();
+        let jitcode = std::sync::Arc::new(jitcode);
+        // Exercise the resume builder's own switch/id registration. As in
+        // BlackholeInterpreter.bhimpl_switch, a miss continues past the descr.
+        let mut builder = build_inline_call_only_bh_builder(&[]);
+        for (input, expected) in [(-3, 20), (7, 30), (42, 40), (99, 10)] {
+            let mut frame = MIFrame::new(jitcode.clone(), switch_pc);
+            frame.int_regs[0] = Some(OpRef::const_int(input));
+            let frames = MIFrameStack::new(frame);
+            assert_eq!(
+                convert_and_run_from_pyjitpl(&mut builder, &frames, 0, false, None, None),
+                JitException::DoneWithThisFrameInt(expected),
+                "switch input {input}"
+            );
+        }
     }
 
     #[test]

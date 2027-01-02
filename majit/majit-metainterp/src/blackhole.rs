@@ -4253,16 +4253,16 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
     // instead of rescanning every remaining frame on each `run()` step
     // (O(depth) instead of O(depth²)). `setup_return_value_r` roots any
     // newly-returned old virtualizable arriving into a caller register.
-    struct ResumeRefRootsGuard(usize);
-    impl Drop for ResumeRefRootsGuard {
-        fn drop(&mut self) {
-            majit_gc::shadow_stack::pop_resume_ref_roots_to(self.0);
-        }
-    }
-    let _vable_roots_guard = ResumeRefRootsGuard(majit_gc::shadow_stack::resume_ref_roots_depth());
+    // SAFETY: this local drops before the current thread's TLS is destroyed.
+    let _vable_roots_guard = unsafe { majit_gc::shadow_stack::ResumeRefRootsDepthGuard::enter() };
+    // `blackhole.py _run_forever` only removes frames. Once the token-bearing
+    // virtualizables below are rooted, only an unregistered interpreter can
+    // require explicit register roots for this chain or any of its suffixes.
+    let mut explicit_roots = false;
     unsafe {
         let mut current = Some(&mut *bh);
         while let Some(frame) = current {
+            explicit_roots |= !frame.rooted();
             if !frame.vable_regs_rooted && !frame.virtualizable_info.is_null() {
                 let vinfo = &*frame.virtualizable_info;
                 if vinfo.has_vable_token() {
@@ -4282,10 +4282,7 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
             current = frame.nextblackholeinterp.as_deref_mut();
         }
     }
-    // The chain only shrinks inside this loop (`nextblackholeinterp.take()`
-    // and the portal frame `handle_jitexception` returns are both members
-    // of it), so the answer for the whole chain covers every later level.
-    let explicit_roots = bh.chain_needs_run_rooting();
+    debug_assert_eq!(explicit_roots, bh.chain_needs_run_rooting());
     // `rlib/jit.py` `we_are_jitted`: true across the blackhole chain. Hold one
     // guard and one `BhProbePhase` for the loop and restore `we_are_jitted`
     // around external callbacks (`on_enter_level`, `on_leave_level`,
@@ -5935,6 +5932,54 @@ mod tests {
             assert!(bh.rooted());
             assert!(bh.virtualizable_info.is_null());
             assert!(!bh.chain_needs_run_rooting());
+        }
+
+        #[test]
+        fn run_forever_roots_the_callers_virtualizable_before_entering_the_helper() {
+            let _test_gil = crate::test_gil();
+            let mut builder = build_test_bh_builder();
+            let mut state = [0usize; 2];
+            let mut info = crate::virtualizable::VirtualizableInfo::new(0);
+            info.add_field("value", majit_ir::Type::Ref, std::mem::size_of::<usize>());
+            let mut code = JitCodeBuilder::default();
+            code.inline_call_r_i(0, &[], Some(0));
+            let resume_pc = code.current_pos();
+            code.int_return(0);
+            let code = code.finish();
+            code.set_jitdriver_sd(0);
+            let mut caller = builder.acquire_interp();
+            caller.setposition(std::sync::Arc::new(code), resume_pc);
+            caller.virtualizable_info = &info;
+            caller.virtualizable_ptr = state.as_mut_ptr() as i64;
+
+            let mut helper = JitCodeBuilder::default();
+            helper.load_const_i_value(0, 42);
+            helper.int_return(0);
+            let mut inner = builder.acquire_interp();
+            inner.setposition(std::sync::Arc::new(helper.finish()), 0);
+            inner.nextblackholeinterp = Some(caller);
+
+            let depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+            let entered = std::cell::Cell::new(0);
+            let on_enter = |_| {
+                assert_eq!(majit_gc::shadow_stack::resume_ref_roots_depth(), depth + 1);
+                entered.set(entered.get() + 1);
+            };
+            let outcome = super::run_forever_with_portal(
+                &mut builder,
+                inner,
+                0,
+                None,
+                Some(&on_enter),
+                None,
+                None,
+            );
+            assert!(matches!(
+                outcome,
+                crate::jitexc::JitException::DoneWithThisFrameInt(42)
+            ));
+            assert_eq!(entered.get(), 2);
+            assert_eq!(majit_gc::shadow_stack::resume_ref_roots_depth(), depth);
         }
 
         #[test]

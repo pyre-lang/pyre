@@ -10004,143 +10004,98 @@ fn init_str_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "join",
-            crate::gateway::make_builtin_function_with_arity_and_text_signature(
-                "join",
-                crate::type_methods::str_method_join,
-                2,
-                "($self, iterable, /)",
-            )
+            crate::interp2app!(method "join", crate::type_methods::str_method_join)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "split",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "split",
-                    crate::type_methods::str_method_split,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "maxsplit"],
-                        None,
-                        None,
-                        0,
-                        1,
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "split", crate::type_methods::str_method_split)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rsplit",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "rsplit",
-                    crate::type_methods::str_method_rsplit,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "maxsplit"],
-                        None,
-                        None,
-                        0,
-                        1,
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "rsplit", crate::type_methods::str_method_rsplit)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "splitlines",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "splitlines",
-                    crate::type_methods::str_method_splitlines,
-                    crate::gateway::Signature::new(vec!["self", "keepends"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "splitlines", crate::type_methods::str_method_splitlines)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "partition",
-            make_builtin_function("partition", crate::type_methods::descr_partition)
+            crate::interp2app!(method "partition", crate::type_methods::descr_partition)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rpartition",
-            make_builtin_function("rpartition", crate::type_methods::descr_rpartition)
+            crate::interp2app!(method "rpartition", crate::type_methods::descr_rpartition)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "zfill",
-            make_builtin_function("zfill", crate::type_methods::str_method_zfill)
+            crate::interp2app!(method "zfill", crate::type_methods::str_method_zfill)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "casefold",
-            make_builtin_function("casefold", crate::type_methods::str_method_casefold)
+            crate::interp2app!(method "casefold", crate::type_methods::str_method_casefold)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "swapcase",
-            make_builtin_function("swapcase", crate::type_methods::descr_swapcase)
+            crate::interp2app!(method "swapcase", crate::type_methods::descr_swapcase)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "expandtabs",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "expandtabs",
-                    crate::type_methods::descr_expandtabs,
-                    crate::gateway::Signature::new(vec!["self", "tabsize"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "expandtabs", crate::type_methods::descr_expandtabs)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "format_map",
-            make_builtin_function("format_map", crate::type_methods::descr_format_map)
+            crate::interp2app!(method "format_map", crate::type_methods::descr_format_map)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "strip",
-            make_builtin_function("strip", crate::type_methods::str_method_strip)
+            crate::interp2app!(method "strip", crate::type_methods::str_method_strip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "lstrip",
-            make_builtin_function("lstrip", crate::type_methods::str_method_lstrip)
+            crate::interp2app!(method "lstrip", crate::type_methods::str_method_lstrip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rstrip",
-            make_builtin_function("rstrip", crate::type_methods::str_method_rstrip)
+            crate::interp2app!(method "rstrip", crate::type_methods::str_method_rstrip)
         )
     };
     unsafe {
@@ -10167,20 +10122,7 @@ fn init_str_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "replace",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "replace",
-                    crate::type_methods::str_method_replace,
-                    crate::gateway::Signature::new(
-                        vec!["self", "old", "new", "count"],
-                        None,
-                        None,
-                        0,
-                        3,
-                    ),
-                ),
-                1,
-            )
+            crate::interp2app!(method "replace", crate::type_methods::str_method_replace)
         )
     };
     unsafe {
@@ -10201,29 +10143,21 @@ fn init_str_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "rindex",
-            make_builtin_function("rindex", crate::type_methods::descr_rindex)
+            crate::interp2app!(method "rindex", crate::type_methods::descr_rindex)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "upper",
-            crate::make_method_descriptor_with_arity(
-                "upper",
-                crate::type_methods::str_method_upper,
-                1,
-            )
+            crate::interp2app!(method "upper", crate::type_methods::str_method_upper)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "lower",
-            crate::make_method_descriptor_with_arity(
-                "lower",
-                crate::type_methods::str_method_lower,
-                1,
-            )
+            crate::interp2app!(method "lower", crate::type_methods::str_method_lower)
         )
     };
     unsafe {
@@ -10241,81 +10175,49 @@ fn init_str_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "encode",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "encode",
-                    crate::type_methods::str_method_encode,
-                    crate::gateway::Signature::new(
-                        vec!["self", "encoding", "errors"],
-                        None,
-                        None,
-                        0,
-                        1,
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "encode", crate::type_methods::str_method_encode)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isdigit",
-            make_builtin_function_with_arity("isdigit", crate::type_methods::str_method_isdigit, 1,)
+            crate::interp2app!(method "isdigit", crate::type_methods::str_method_isdigit)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isdecimal",
-            make_builtin_function_with_arity(
-                "isdecimal",
-                crate::type_methods::str_method_isdecimal,
-                1,
-            )
+            crate::interp2app!(method "isdecimal", crate::type_methods::str_method_isdecimal)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isnumeric",
-            make_builtin_function_with_arity(
-                "isnumeric",
-                crate::type_methods::str_method_isnumeric,
-                1,
-            )
+            crate::interp2app!(method "isnumeric", crate::type_methods::str_method_isnumeric)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "istitle",
-            make_builtin_function_with_arity("istitle", crate::type_methods::str_method_istitle, 1,)
+            crate::interp2app!(method "istitle", crate::type_methods::str_method_istitle)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isalpha",
-            make_builtin_function_with_arity("isalpha", crate::type_methods::str_method_isalpha, 1,)
+            crate::interp2app!(method "isalpha", crate::type_methods::str_method_isalpha)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isidentifier",
-            make_builtin_function_with_arity(
-                "isidentifier",
-                crate::type_methods::descr_isidentifier,
-                1,
-            )
-        )
-    };
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "zfill",
-            make_builtin_function_with_arity("zfill", crate::type_methods::str_method_zfill, 2)
+            crate::interp2app!(method "isidentifier", crate::type_methods::descr_isidentifier)
         )
     };
     unsafe {
@@ -10329,178 +10231,105 @@ fn init_str_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "index",
-            make_builtin_function("index", crate::type_methods::str_method_index)
+            crate::interp2app!(method "index", crate::type_methods::str_method_index)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "title",
-            make_builtin_function_with_arity("title", crate::type_methods::descr_title, 1)
+            crate::interp2app!(method "title", crate::type_methods::descr_title)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "capitalize",
-            make_builtin_function_with_arity(
-                "capitalize",
-                crate::type_methods::descr_capitalize,
-                1,
-            )
-        )
-    };
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "swapcase",
-            make_builtin_function_with_arity("swapcase", crate::type_methods::descr_swapcase, 1,)
+            crate::interp2app!(method "capitalize", crate::type_methods::descr_capitalize)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "center",
-            make_builtin_function("center", crate::type_methods::str_method_center)
+            crate::interp2app!(method "center", crate::type_methods::str_method_center)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "ljust",
-            make_builtin_function("ljust", crate::type_methods::descr_ljust)
+            crate::interp2app!(method "ljust", crate::type_methods::descr_ljust)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rjust",
-            make_builtin_function("rjust", crate::type_methods::descr_rjust)
+            crate::interp2app!(method "rjust", crate::type_methods::descr_rjust)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isspace",
-            make_builtin_function_with_arity("isspace", crate::type_methods::descr_isspace, 1)
+            crate::interp2app!(method "isspace", crate::type_methods::descr_isspace)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isprintable",
-            make_builtin_function_with_arity(
-                "isprintable",
-                crate::type_methods::descr_isprintable,
-                1,
-            )
+            crate::interp2app!(method "isprintable", crate::type_methods::descr_isprintable)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isupper",
-            make_builtin_function_with_arity("isupper", crate::type_methods::descr_isupper, 1)
+            crate::interp2app!(method "isupper", crate::type_methods::descr_isupper)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "islower",
-            make_builtin_function_with_arity("islower", crate::type_methods::descr_islower, 1)
+            crate::interp2app!(method "islower", crate::type_methods::descr_islower)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isalnum",
-            make_builtin_function_with_arity("isalnum", crate::type_methods::descr_isalnum, 1)
+            crate::interp2app!(method "isalnum", crate::type_methods::descr_isalnum)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isascii",
-            make_builtin_function_with_arity("isascii", crate::type_methods::descr_isascii, 1)
-        )
-    };
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "partition",
-            make_builtin_function_with_arity("partition", crate::type_methods::descr_partition, 2,)
-        )
-    };
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "rpartition",
-            make_builtin_function_with_arity(
-                "rpartition",
-                crate::type_methods::descr_rpartition,
-                2,
-            )
-        )
-    };
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "splitlines",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "splitlines",
-                    crate::type_methods::str_method_splitlines,
-                    crate::gateway::Signature::new(vec!["self", "keepends"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "isascii", crate::type_methods::descr_isascii)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "removeprefix",
-            make_builtin_function_with_arity(
-                "removeprefix",
-                crate::type_methods::descr_removeprefix,
-                2,
-            )
+            crate::interp2app!(method "removeprefix", crate::type_methods::descr_removeprefix)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "removesuffix",
-            make_builtin_function_with_arity(
-                "removesuffix",
-                crate::type_methods::descr_removesuffix,
-                2,
-            )
-        )
-    };
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "expandtabs",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "expandtabs",
-                    crate::type_methods::descr_expandtabs,
-                    crate::gateway::Signature::new(vec!["self", "tabsize"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "removesuffix", crate::type_methods::descr_removesuffix)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "translate",
-            make_builtin_function_with_arity(
-                "translate",
-                crate::type_methods::str_method_translate,
-                2,
-            )
+            crate::interp2app!(method "translate", crate::type_methods::str_method_translate)
         )
     };
     // str dunder methods
@@ -29046,20 +28875,7 @@ fn init_bytes_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "decode",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "decode",
-                    descr_decode,
-                    crate::gateway::Signature::new(
-                        vec!["self", "encoding", "errors"],
-                        None,
-                        None,
-                        0,
-                        1,
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "decode", bytes_descr_decode)
         )
     };
     unsafe {
@@ -29080,352 +28896,273 @@ fn init_bytes_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "hex",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "hex",
-                    descr_hex,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "bytes_per_sep"],
-                        None,
-                        None,
-                        0,
-                        1,
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "hex", bytes_descr_hex)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "find",
-            make_builtin_function("find", bytes_method_find)
+            crate::interp2app!(method "find", bytes_descr_find)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rfind",
-            make_builtin_function("rfind", bytes_method_rfind)
+            crate::interp2app!(method "rfind", bytes_descr_rfind)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "index",
-            make_builtin_function("index", bytes_method_index)
+            crate::interp2app!(method "index", bytes_descr_index)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rindex",
-            make_builtin_function("rindex", bytes_method_rindex)
+            crate::interp2app!(method "rindex", bytes_descr_rindex)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "count",
-            make_builtin_function("count", bytes_method_count)
+            crate::interp2app!(method "count", bytes_descr_count)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "startswith",
-            make_builtin_function("startswith", bytes_method_startswith)
+            crate::interp2app!(method "startswith", bytes_descr_startswith)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "endswith",
-            make_builtin_function("endswith", bytes_method_endswith)
+            crate::interp2app!(method "endswith", bytes_descr_endswith)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "upper",
-            make_builtin_function("upper", bytes_method_upper)
+            crate::interp2app!(method "upper", bytes_descr_upper)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "lower",
-            make_builtin_function("lower", descr_lower)
+            crate::interp2app!(method "lower", bytes_descr_lower)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "strip",
-            make_builtin_function("strip", bytes_method_strip)
+            crate::interp2app!(method "strip", bytes_descr_strip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "lstrip",
-            make_builtin_function("lstrip", bytes_method_lstrip)
+            crate::interp2app!(method "lstrip", bytes_descr_lstrip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rstrip",
-            make_builtin_function("rstrip", bytes_method_rstrip)
+            crate::interp2app!(method "rstrip", bytes_descr_rstrip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "replace",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "replace",
-                    bytes_method_replace,
-                    crate::gateway::Signature::new(
-                        vec!["self", "old", "new", "count"],
-                        None,
-                        None,
-                        0,
-                        3,
-                    ),
-                ),
-                1,
-            )
+            crate::interp2app!(method "replace", bytes_descr_replace)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "split",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "split",
-                    bytes_method_split,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "maxsplit"],
-                        None,
-                        None,
-                        0,
-                        1
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "split", bytes_descr_split)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rsplit",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "rsplit",
-                    bytes_method_rsplit,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "maxsplit"],
-                        None,
-                        None,
-                        0,
-                        1
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "rsplit", bytes_descr_rsplit)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "join",
-            make_builtin_function("join", bytes_method_join)
+            crate::interp2app!(method "join", bytes_descr_join)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "partition",
-            make_builtin_function("partition", bytes_method_partition)
+            crate::interp2app!(method "partition", bytes_descr_partition)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rpartition",
-            make_builtin_function("rpartition", bytes_method_rpartition)
+            crate::interp2app!(method "rpartition", bytes_descr_rpartition)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "translate",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "translate",
-                    bytes_method_translate,
-                    crate::gateway::Signature::new(
-                        vec!["self", "table", "delete"],
-                        None,
-                        None,
-                        0,
-                        2
-                    ),
-                ),
-                1,
-            )
+            crate::interp2app!(method "translate", bytes_descr_translate)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isdigit",
-            make_builtin_function("isdigit", bytes_method_isdigit)
+            crate::interp2app!(method "isdigit", bytes_descr_isdigit)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isalpha",
-            make_builtin_function("isalpha", bytes_method_isalpha)
+            crate::interp2app!(method "isalpha", bytes_descr_isalpha)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isalnum",
-            make_builtin_function("isalnum", bytes_method_isalnum)
+            crate::interp2app!(method "isalnum", bytes_descr_isalnum)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isspace",
-            make_builtin_function("isspace", bytes_method_isspace)
+            crate::interp2app!(method "isspace", bytes_descr_isspace)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isascii",
-            make_builtin_function("isascii", descr_isascii)
+            crate::interp2app!(method "isascii", bytes_descr_isascii)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isupper",
-            make_builtin_function("isupper", bytes_method_isupper)
+            crate::interp2app!(method "isupper", bytes_descr_isupper)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "islower",
-            make_builtin_function("islower", bytes_method_islower)
+            crate::interp2app!(method "islower", bytes_descr_islower)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "istitle",
-            make_builtin_function("istitle", bytes_method_istitle)
+            crate::interp2app!(method "istitle", bytes_descr_istitle)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "title",
-            make_builtin_function("title", bytes_method_title)
+            crate::interp2app!(method "title", bytes_descr_title)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "capitalize",
-            make_builtin_function("capitalize", bytes_method_capitalize)
+            crate::interp2app!(method "capitalize", bytes_descr_capitalize)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "swapcase",
-            make_builtin_function("swapcase", bytes_method_swapcase)
+            crate::interp2app!(method "swapcase", bytes_descr_swapcase)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "removeprefix",
-            make_builtin_function_with_arity("removeprefix", bytes_method_removeprefix, 2)
+            crate::interp2app!(method "removeprefix", bytes_descr_removeprefix)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "removesuffix",
-            make_builtin_function_with_arity("removesuffix", bytes_method_removesuffix, 2)
+            crate::interp2app!(method "removesuffix", bytes_descr_removesuffix)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "ljust",
-            make_builtin_function("ljust", bytes_method_ljust)
+            crate::interp2app!(method "ljust", bytes_descr_ljust)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rjust",
-            make_builtin_function("rjust", bytes_method_rjust)
+            crate::interp2app!(method "rjust", bytes_descr_rjust)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "center",
-            make_builtin_function("center", bytes_method_center)
+            crate::interp2app!(method "center", bytes_descr_center)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "zfill",
-            make_builtin_function("zfill", bytes_method_zfill)
+            crate::interp2app!(method "zfill", bytes_descr_zfill)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "splitlines",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "splitlines",
-                    bytes_method_splitlines,
-                    crate::gateway::Signature::new(vec!["self", "keepends"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "splitlines", bytes_descr_splitlines)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "expandtabs",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "expandtabs",
-                    bytes_method_expandtabs,
-                    crate::gateway::Signature::new(vec!["self", "tabsize"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "expandtabs", bytes_descr_expandtabs)
         )
     };
     unsafe {
@@ -29707,6 +29444,201 @@ fn bytes_descr_repeat(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     unsafe { crate::objspace::descroperation::bytes_repeat(w_self, count) }
 }
 
+/// `stringmethods.py descr_decode`. The arguments are null when omitted.
+///
+/// `decode_object`'s fast path for strict UTF-8 wraps the block of the `bytes`
+/// itself: `space.newutf8(s, check_utf8_or_raise(space, s))`.
+fn bytes_decode(
+    w_self: PyObjectRef,
+    w_encoding: PyObjectRef,
+    w_errors: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if w_errors.is_null()
+        && unsafe { pyre_object::bytesobject::is_bytes(w_self) }
+        && (w_encoding.is_null()
+            || unsafe { pyre_object::is_str(w_encoding) }
+                && is_utf8_name(unsafe { pyre_object::w_str_storage(w_encoding) }))
+    {
+        let value = unsafe { bytes_value(w_self) };
+        let length = utf8_length_or_negative(value);
+        if length >= 0 {
+            // unicodeobject.py decode_object wraps the same validated STR.
+            // W_BytesObject already holds its byte length. No new STR was
+            // allocated here, so there is no allocation failure to check.
+            let byte_len = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) };
+            return Ok(pyre_object::unicodeobject::w_str_from_storage_and_lengths(
+                value,
+                byte_len,
+                length as usize,
+            ));
+        }
+    }
+    bytes_decode_object(w_self, w_encoding, w_errors)
+}
+
+/// `encoding == 'utf-8' or encoding == 'utf8'`.
+#[majit_macros::elidable_cannot_raise]
+fn is_utf8_name(encoding: *mut pyre_object::unicodeobject::Utf8Str) -> bool {
+    matches!(
+        unsafe { pyre_object::unicodeobject::utf8_payload_bytes(encoding) },
+        b"utf-8" | b"utf8"
+    )
+}
+
+/// `rutf8.py _check_utf8(s, allow_surrogates=False)`: the number of code
+/// points, or a negative number when `s` is not well formed.
+#[majit_macros::elidable_cannot_raise]
+fn utf8_length_or_negative(value: *mut pyre_object::unicodeobject::Utf8Str) -> i64 {
+    let bytes = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    match pyre_object::rutf8::check_utf8(bytes, false) {
+        Ok(length) => length,
+        Err(error) => !error.pos,
+    }
+}
+
+#[majit_macros::dont_look_inside]
+fn bytes_decode_object(
+    w_self: PyObjectRef,
+    w_encoding: PyObjectRef,
+    w_errors: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    descr_decode(&[w_self, w_encoding, w_errors])
+}
+
+/// `bytesobject.py descr_hex` / `bytearrayobject.py descr_hex`. The arguments
+/// are null when omitted.
+fn bytes_hex(
+    w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    w_bytes_per_sep: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if w_sep.is_null()
+        && w_bytes_per_sep.is_null()
+        && unsafe { pyre_object::bytesobject::is_bytes(w_self) }
+    {
+        let length = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) };
+        return crate::type_methods::newutf8(hex_block(unsafe { bytes_value(w_self) }), length * 2);
+    }
+    bytes_hex_sep(w_self, w_sep, w_bytes_per_sep)
+}
+
+/// Two lowercase hexadecimal digits a byte. Null after an allocation that failed
+/// with a MemoryError.
+#[majit_macros::elidable_or_memerror]
+fn hex_block(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+) -> *mut pyre_object::unicodeobject::Utf8Str {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let value = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    let mut out = Vec::new();
+    if out
+        .try_reserve_exact(value.len().saturating_mul(2))
+        .is_err()
+    {
+        return pyre_object::lowlevel_string::raise_ll_memory_error();
+    }
+    for &byte in value {
+        out.push(DIGITS[usize::from(byte >> 4)]);
+        out.push(DIGITS[usize::from(byte & 15)]);
+    }
+    pyre_object::unicodeobject::alloc_utf8_payload(&out, true)
+}
+
+#[majit_macros::dont_look_inside]
+fn bytes_hex_sep(
+    w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    w_bytes_per_sep: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    descr_hex(&[w_self, w_sep, w_bytes_per_sep])
+}
+
+/// The methods `W_BytesObject` and `W_BytearrayObject` both take from
+/// `StringMethods`: `import_from_mixin` gives each class its own function, so
+/// each has its own receiver check.
+macro_rules! bytes_like_methods {
+    ($($name:tt $bytes:ident $bytearray:ident ($w_self:ident $(, $($params:tt)+)?) => $body:expr;)+) => {
+        $(
+            #[crate::pyre_function]
+            fn $bytes(
+                #[receiver(pyre_object::bytesobject::is_bytes, "bytes", $name)] $w_self: PyObjectRef,
+                $($($params)+)?
+            ) -> Result<PyObjectRef, crate::PyError> {
+                $body
+            }
+
+            #[crate::pyre_function]
+            fn $bytearray(
+                #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", $name)] $w_self: PyObjectRef,
+                $($($params)+)?
+            ) -> Result<PyObjectRef, crate::PyError> {
+                $body
+            }
+        )+
+    };
+}
+
+/// `StringMethods._is_generic`: a single byte is asked directly, and the loop
+/// over more than one is `_is_generic_loop`. The bytes of a `bytearray` are a
+/// native vector, which the loop reads.
+macro_rules! bytes_is_generic {
+    ($w_self:ident, $func:ident, $generic_loop:ident) => {
+        if unsafe { pyre_object::bytesobject::is_bytes($w_self) } {
+            let value = unsafe { bytes_value($w_self) };
+            match unsafe { (*value).length } {
+                0 => false,
+                1 => $func(pyre_object::lowlevel_string::ll_first_char(value)),
+                _ => $generic_loop($w_self),
+            }
+        } else {
+            $generic_loop($w_self)
+        }
+    };
+}
+
+bytes_like_methods! {
+    "upper" bytes_descr_upper bytearray_descr_upper (w_self) => bytes_upper(w_self);
+    "lower" bytes_descr_lower bytearray_descr_lower (w_self) => bytes_lower(w_self);
+    "title" bytes_descr_title bytearray_descr_title (w_self) => bytes_title(w_self);
+    "capitalize" bytes_descr_capitalize bytearray_descr_capitalize (w_self) => bytes_capitalize(w_self);
+    "swapcase" bytes_descr_swapcase bytearray_descr_swapcase (w_self) => bytes_swapcase(w_self);
+    "isdigit" bytes_descr_isdigit bytearray_descr_isdigit (w_self) => Ok(pyre_object::w_bool_from(bytes_is_generic!(w_self, byte_isdigit, bytes_isdigit)));
+    "isalpha" bytes_descr_isalpha bytearray_descr_isalpha (w_self) => Ok(pyre_object::w_bool_from(bytes_is_generic!(w_self, byte_isalpha, bytes_isalpha)));
+    "isalnum" bytes_descr_isalnum bytearray_descr_isalnum (w_self) => Ok(pyre_object::w_bool_from(bytes_is_generic!(w_self, byte_isalnum, bytes_isalnum)));
+    "isspace" bytes_descr_isspace bytearray_descr_isspace (w_self) => Ok(pyre_object::w_bool_from(bytes_is_generic!(w_self, byte_isspace, bytes_isspace)));
+    "isascii" bytes_descr_isascii bytearray_descr_isascii (w_self) => Ok(pyre_object::w_bool_from(bytes_isascii(w_self)));
+    "isupper" bytes_descr_isupper bytearray_descr_isupper (w_self) => Ok(pyre_object::w_bool_from(bytes_is_generic!(w_self, byte_isupper, bytes_isupper)));
+    "islower" bytes_descr_islower bytearray_descr_islower (w_self) => Ok(pyre_object::w_bool_from(bytes_is_generic!(w_self, byte_islower, bytes_islower)));
+    "istitle" bytes_descr_istitle bytearray_descr_istitle (w_self) => Ok(pyre_object::w_bool_from(bytes_istitle(w_self)));
+    "find" bytes_descr_find bytearray_descr_find (w_self, w_sub: PyObjectRef, #[default(w_none())] w_start: PyObjectRef, #[default(w_none())] w_end: PyObjectRef, __slash__: ()) => Ok(pyre_object::w_int_new(bytes_search(w_self, w_sub, w_start, w_end, true)?));
+    "rfind" bytes_descr_rfind bytearray_descr_rfind (w_self, w_sub: PyObjectRef, #[default(w_none())] w_start: PyObjectRef, #[default(w_none())] w_end: PyObjectRef, __slash__: ()) => Ok(pyre_object::w_int_new(bytes_search(w_self, w_sub, w_start, w_end, false)?));
+    "index" bytes_descr_index bytearray_descr_index (w_self, w_sub: PyObjectRef, #[default(w_none())] w_start: PyObjectRef, #[default(w_none())] w_end: PyObjectRef, __slash__: ()) => bytes_index(w_self, w_sub, w_start, w_end, true);
+    "rindex" bytes_descr_rindex bytearray_descr_rindex (w_self, w_sub: PyObjectRef, #[default(w_none())] w_start: PyObjectRef, #[default(w_none())] w_end: PyObjectRef, __slash__: ()) => bytes_index(w_self, w_sub, w_start, w_end, false);
+    "count" bytes_descr_count bytearray_descr_count (w_self, w_sub: PyObjectRef, #[default(w_none())] w_start: PyObjectRef, #[default(w_none())] w_end: PyObjectRef, __slash__: ()) => Ok(pyre_object::w_int_new(bytes_count(w_self, w_sub, w_start, w_end)?));
+    "startswith" bytes_descr_startswith bytearray_descr_startswith (w_self, w_prefix: PyObjectRef, #[default(w_none())] w_start: PyObjectRef, #[default(w_none())] w_end: PyObjectRef, __slash__: ()) => Ok(pyre_object::w_bool_from(bytes_prefix_match(w_self, w_prefix, w_start, w_end, true)?));
+    "endswith" bytes_descr_endswith bytearray_descr_endswith (w_self, w_suffix: PyObjectRef, #[default(w_none())] w_start: PyObjectRef, #[default(w_none())] w_end: PyObjectRef, __slash__: ()) => Ok(pyre_object::w_bool_from(bytes_prefix_match(w_self, w_suffix, w_start, w_end, false)?));
+    "strip" bytes_descr_strip bytearray_descr_strip (w_self, #[default(w_none())] w_bytes: PyObjectRef, __slash__: ()) => bytes_strip(w_self, w_bytes, true, true);
+    "lstrip" bytes_descr_lstrip bytearray_descr_lstrip (w_self, #[default(w_none())] w_bytes: PyObjectRef, __slash__: ()) => bytes_strip(w_self, w_bytes, true, false);
+    "rstrip" bytes_descr_rstrip bytearray_descr_rstrip (w_self, #[default(w_none())] w_bytes: PyObjectRef, __slash__: ()) => bytes_strip(w_self, w_bytes, false, true);
+    "split" bytes_descr_split bytearray_descr_split (w_self, #[default(w_none())] w_sep: PyObjectRef, #[default(-1i64)] maxsplit: PyIndexSsize) => bytes_split(w_self, w_sep, maxsplit, true);
+    "rsplit" bytes_descr_rsplit bytearray_descr_rsplit (w_self, #[default(w_none())] w_sep: PyObjectRef, #[default(-1i64)] maxsplit: PyIndexSsize) => bytes_split(w_self, w_sep, maxsplit, false);
+    "replace" bytes_descr_replace bytearray_descr_replace (w_self, w_old: PyObjectRef, w_new: PyObjectRef, __slash__: (), w_count: Option<PyObjectRef>) => bytes_replace(w_self, w_old, w_new, w_count.unwrap_or(pyre_object::PY_NULL));
+    "join" bytes_descr_join bytearray_descr_join (w_self, w_iterable_of_bytes: PyObjectRef, __slash__: ()) => bytes_join(w_self, w_iterable_of_bytes);
+    "partition" bytes_descr_partition bytearray_descr_partition (w_self, w_sep: PyObjectRef, __slash__: ()) => bytes_partition(w_self, w_sep, true);
+    "rpartition" bytes_descr_rpartition bytearray_descr_rpartition (w_self, w_sep: PyObjectRef, __slash__: ()) => bytes_partition(w_self, w_sep, false);
+    "ljust" bytes_descr_ljust bytearray_descr_ljust (w_self, width: PyIndexSsize, w_fillchar: Option<PyObjectRef>, __slash__: ()) => bytes_ljust(w_self, width, w_fillchar.unwrap_or(pyre_object::PY_NULL));
+    "rjust" bytes_descr_rjust bytearray_descr_rjust (w_self, width: PyIndexSsize, w_fillchar: Option<PyObjectRef>, __slash__: ()) => bytes_rjust(w_self, width, w_fillchar.unwrap_or(pyre_object::PY_NULL));
+    "center" bytes_descr_center bytearray_descr_center (w_self, width: PyIndexSsize, w_fillchar: Option<PyObjectRef>, __slash__: ()) => bytes_center(w_self, width, w_fillchar.unwrap_or(pyre_object::PY_NULL));
+    "zfill" bytes_descr_zfill bytearray_descr_zfill (w_self, width: PyIndexSsize, __slash__: ()) => bytes_zfill(w_self, width);
+    "removeprefix" bytes_descr_removeprefix bytearray_descr_removeprefix (w_self, w_prefix: PyObjectRef, __slash__: ()) => bytes_removeprefix(w_self, w_prefix);
+    "removesuffix" bytes_descr_removesuffix bytearray_descr_removesuffix (w_self, w_suffix: PyObjectRef, __slash__: ()) => bytes_removesuffix(w_self, w_suffix);
+    "translate" bytes_descr_translate bytearray_descr_translate (w_self, w_table: PyObjectRef, __slash__: (), w_delete: Option<PyObjectRef>) => bytes_translate(w_self, w_table, w_delete.unwrap_or(pyre_object::PY_NULL));
+    "splitlines" bytes_descr_splitlines bytearray_descr_splitlines (w_self, #[default(false)] keepends: bool) => bytes_splitlines(w_self, keepends);
+    "decode" bytes_descr_decode bytearray_descr_decode (w_self, w_encoding: Option<PyObjectRef>, w_errors: Option<PyObjectRef>) => bytes_decode(w_self, w_encoding.unwrap_or(pyre_object::PY_NULL), w_errors.unwrap_or(pyre_object::PY_NULL));
+    "hex" bytes_descr_hex bytearray_descr_hex (w_self, w_sep: Option<PyObjectRef>, w_bytes_per_sep: Option<PyObjectRef>) => bytes_hex(w_self, w_sep.unwrap_or(pyre_object::PY_NULL), w_bytes_per_sep.unwrap_or(pyre_object::PY_NULL));
+    "expandtabs" bytes_descr_expandtabs bytearray_descr_expandtabs (w_self, #[default(8i32)] tabsize: PyIndexCInt) => bytes_expandtabs(w_self, tabsize);
+}
+
 /// `stringmethods.py:_op_val(space, w_sub, allow_char=True)` — the
 /// `sub` argument of a bytes search/count method is either a bytes-like
 /// object or a single integer in `range(0, 256)` standing for one byte.
@@ -29771,20 +29703,17 @@ fn bytes_buffer_arg(mut w_obj: PyObjectRef) -> Result<Vec<u8>, crate::PyError> {
 /// Argument-clinic `slice_index` conversion for bytes/bytearray search
 /// methods.  Conversion precedes the bytearray implementation's receiver
 /// export, so a re-entrant `__index__` may resize the receiver.
-fn bytes_idx_args(base: usize, len: usize) -> Result<(Option<i64>, Option<i64>), crate::PyError> {
+fn bytes_idx_args(base: usize) -> Result<(Option<i64>, Option<i64>), crate::PyError> {
     // Converted one bound at a time: the first `__index__` can collect, so
     // the second bound (and the receiver the caller still holds) are read
-    // from the caller's pinned slots `base..base + len`.
-    let start = bytes_idx_arg(base, len, 2)?;
-    let end = bytes_idx_arg(base, len, 3)?;
+    // from the caller's pinned slots `base..base + 4`.
+    let start = bytes_idx_arg(base + 2)?;
+    let end = bytes_idx_arg(base + 3)?;
     Ok((start, end))
 }
 
-fn bytes_idx_arg(base: usize, len: usize, index: usize) -> Result<Option<i64>, crate::PyError> {
-    if len <= index {
-        return Ok(None);
-    }
-    let value = pyre_object::gc_roots::shadow_stack_get(base + index);
+fn bytes_idx_arg(slot: usize) -> Result<Option<i64>, crate::PyError> {
+    let value = pyre_object::gc_roots::shadow_stack_get(slot);
     if unsafe { pyre_object::is_none(value) } {
         Ok(None)
     } else {
@@ -29850,13 +29779,43 @@ fn bytes_count_subslices(hay: &[u8], needle: &[u8]) -> usize {
     ) as usize
 }
 
+/// `stringmethods.py descr_find` / `descr_rfind`.
+fn bytes_search(
+    w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+    forward: bool,
+) -> Result<i64, crate::PyError> {
+    if bytes_search_is_direct(w_self, w_sub, w_start, w_end) {
+        let value = unsafe { bytes_value(w_self) };
+        let sub = unsafe { bytes_value(w_sub) };
+        let size = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64;
+        let start = bytes_bound(w_start, 0, size);
+        let end = bytes_bound(w_end, size, size);
+        return Ok(if forward {
+            pyre_object::lowlevel_string::ll_find(value, sub, start, end)
+        } else {
+            pyre_object::lowlevel_string::ll_rfind(value, sub, start, end)
+        });
+    }
+    bytes_search_buffer(w_self, w_sub, w_start, w_end, forward)
+}
+
 /// `stringmethods.py:descr_find` / `descr_rfind` — search a bytes-like
 /// over the codepoint-irrelevant byte window selected by start / end.
-fn bytes_search(args: &[PyObjectRef], forward: bool) -> Result<i64, crate::PyError> {
+#[majit_macros::dont_look_inside]
+fn bytes_search_buffer(
+    w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+    forward: bool,
+) -> Result<i64, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(args);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_sub, w_start, w_end]);
     let load = |i: usize| pyre_object::gc_roots::shadow_stack_get(base + i);
-    let bounds = bytes_idx_args(base, args.len())?;
+    let bounds = bytes_idx_args(base)?;
     // CPython 3.14 bytearray search methods acquire the receiver before
     // converting `sub` (gh-142560), so re-entrant buffer conversion cannot
     // resize the storage under a borrowed slice.  Argument-clinic converted
@@ -29893,45 +29852,52 @@ fn bytes_search(args: &[PyObjectRef], forward: bool) -> Result<i64, crate::PyErr
     result
 }
 
-fn bytes_method_find(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_at_least(args, "find", 1)?;
-    crate::type_methods::arity_at_most(args, "find", 3)?;
-    Ok(pyre_object::w_int_new(bytes_search(args, true)?))
-}
-
-fn bytes_method_rfind(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_at_least(args, "rfind", 1)?;
-    crate::type_methods::arity_at_most(args, "rfind", 3)?;
-    Ok(pyre_object::w_int_new(bytes_search(args, false)?))
-}
-
-fn bytes_method_index(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_at_least(args, "index", 1)?;
-    crate::type_methods::arity_at_most(args, "index", 3)?;
-    let res = bytes_search(args, true)?;
+/// `stringmethods.py descr_index` / `descr_rindex`.
+fn bytes_index(
+    w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+    forward: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    let res = bytes_search(w_self, w_sub, w_start, w_end, forward)?;
     if res < 0 {
         return Err(crate::PyError::value_error("subsection not found"));
     }
     Ok(pyre_object::w_int_new(res))
 }
 
-fn bytes_method_rindex(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_at_least(args, "rindex", 1)?;
-    crate::type_methods::arity_at_most(args, "rindex", 3)?;
-    let res = bytes_search(args, false)?;
-    if res < 0 {
-        return Err(crate::PyError::value_error("subsection not found"));
+/// `stringmethods.py descr_count`.
+fn bytes_count(
+    w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+) -> Result<i64, crate::PyError> {
+    if bytes_search_is_direct(w_self, w_sub, w_start, w_end) {
+        let value = unsafe { bytes_value(w_self) };
+        let sub = unsafe { bytes_value(w_sub) };
+        let size = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64;
+        let start = bytes_bound(w_start, 0, size);
+        let end = bytes_bound(w_end, size, size);
+        return Ok(pyre_object::lowlevel_string::ll_count(
+            value, sub, start, end,
+        ));
     }
-    Ok(pyre_object::w_int_new(res))
+    bytes_count_buffer(w_self, w_sub, w_start, w_end)
 }
 
-fn bytes_method_count(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_at_least(args, "count", 1)?;
-    crate::type_methods::arity_at_most(args, "count", 3)?;
+#[majit_macros::dont_look_inside]
+fn bytes_count_buffer(
+    w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+) -> Result<i64, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(args);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_sub, w_start, w_end]);
     let load = |i: usize| pyre_object::gc_roots::shadow_stack_get(base + i);
-    let bounds = bytes_idx_args(base, args.len())?;
+    let bounds = bytes_idx_args(base)?;
     // CPython 3.14 bytearray search methods acquire the receiver before
     // converting `sub` (gh-142560), so re-entrant buffer conversion cannot
     // resize the storage under a borrowed slice.  Argument-clinic converted
@@ -29959,7 +29925,7 @@ fn bytes_method_count(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
         }
     };
     receiver.releasebuffer();
-    Ok(pyre_object::w_int_new(n))
+    Ok(n)
 }
 
 /// A `startswith` / `endswith` prefix's bytes, or `None` when it exports no
@@ -29974,18 +29940,47 @@ fn bytes_prefix_arg(mut w_prefix: PyObjectRef) -> Result<Option<Vec<u8>>, crate:
         .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))
 }
 
+/// `stringmethods.py descr_startswith` / `descr_endswith`.
+fn bytes_prefix_match(
+    w_self: PyObjectRef,
+    w_prefix: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+    forward: bool,
+) -> Result<bool, crate::PyError> {
+    if bytes_search_is_direct(w_self, w_prefix, w_start, w_end) {
+        let value = unsafe { bytes_value(w_self) };
+        let prefix = unsafe { bytes_value(w_prefix) };
+        let size = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64;
+        let start = bytes_bound(w_start, 0, size);
+        let end = bytes_bound(w_end, size, size);
+        if start > size {
+            return Ok(false);
+        }
+        return Ok(if forward {
+            pyre_object::lowlevel_string::ll_startswith_bounds(value, prefix, start, end)
+        } else {
+            pyre_object::lowlevel_string::ll_endswith_bounds(value, prefix, start, end)
+        });
+    }
+    bytes_prefix_match_buffer(w_self, w_prefix, w_start, w_end, forward)
+}
+
 /// `stringmethods.py:descr_startswith` / `descr_endswith` — test the
 /// byte window `[start, end)` against a single bytes-like prefix or a
 /// tuple of bytes-like prefixes.  `forward` selects starts/ends.
-fn bytes_prefix_match(
-    args: &[PyObjectRef],
-    method: &str,
+#[majit_macros::dont_look_inside]
+fn bytes_prefix_match_buffer(
+    w_self: PyObjectRef,
+    w_prefix: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
     forward: bool,
 ) -> Result<bool, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(args);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_prefix, w_start, w_end]);
     let load = |i: usize| pyre_object::gc_roots::shadow_stack_get(base + i);
-    let bounds = bytes_idx_args(base, args.len())?;
+    let bounds = bytes_idx_args(base)?;
     let mut receiver = crate::baseobjspace::val_bytes(load(0))?;
     let result = (|| {
         // `start > len(value)` collapses the window to None → no match.
@@ -30029,7 +30024,8 @@ fn bytes_prefix_match(
             }
             let Some(prefix) = pyre_object::with_roots!(needle => bytes_prefix_arg(needle))? else {
                 return Err(crate::PyError::type_error(format!(
-                    "{method} first arg must be bytes or a tuple of bytes, not {}",
+                    "{} first arg must be bytes or a tuple of bytes, not {}",
+                    if forward { "startswith" } else { "endswith" },
                     type_name_of(needle)
                 )));
             };
@@ -30041,26 +30037,82 @@ fn bytes_prefix_match(
     result
 }
 
-fn bytes_method_startswith(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_at_least(args, "startswith", 1)?;
-    crate::type_methods::arity_at_most(args, "startswith", 3)?;
-    Ok(pyre_object::w_bool_from(bytes_prefix_match(
-        args,
-        "startswith",
-        true,
-    )?))
+/// The `_use_rstr_ops` test: an exact `bytes` operand, read through its block.
+/// A subclass can answer `__buffer__` with other bytes.
+fn is_exact_bytes(w_obj: PyObjectRef) -> bool {
+    unsafe { pyre_object::pyobject::is_exact_type(w_obj, &pyre_object::bytesobject::BYTES_TYPE) }
 }
 
-fn bytes_method_endswith(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_at_least(args, "endswith", 1)?;
-    crate::type_methods::arity_at_most(args, "endswith", 3)?;
-    Ok(pyre_object::w_bool_from(bytes_prefix_match(
-        args, "endswith", false,
-    )?))
+/// `self._value`.
+unsafe fn bytes_value(w_obj: PyObjectRef) -> *mut pyre_object::unicodeobject::Utf8Str {
+    unsafe {
+        pyre_object::bytesobject::w_bytes_block(w_obj) as *mut pyre_object::unicodeobject::Utf8Str
+    }
 }
 
-/// `bytesobject.py descr_upper` — ASCII-only case mapping (bytes
-/// outside `a`-`z` / `A`-`Z`, including non-ASCII, are unchanged).
+/// `W_BytesObject(value)`. A null block is an allocation that failed with a
+/// MemoryError.
+#[inline]
+fn newbytes(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_bytes = pyre_object::bytesobject::w_bytes_from_storage(value);
+    if w_bytes.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(w_bytes)
+}
+
+/// `self._new(value)` for a result equal to a `bytes` receiver.
+///
+/// [3.15-spec] An exact `bytes` is returned itself (`return_self` in
+/// v3.15.2 Objects/stringlib/transmogrify.h); `W_BytesObject(value)` is a new
+/// wrapper of the same block.
+fn bytes_result_unchanged(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    if is_exact_bytes(w_self) {
+        return Ok(w_self);
+    }
+    newbytes(unsafe { bytes_value(w_self) })
+}
+
+/// `bytesobject.py _sliced` of a `bytes` receiver.
+fn bytes_sliced(w_self: PyObjectRef, start: i64, stop: i64) -> Result<PyObjectRef, crate::PyError> {
+    if stop - start == unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64 {
+        return bytes_result_unchanged(w_self);
+    }
+    newbytes(pyre_object::lowlevel_string::ll_stringslice_startstop(
+        unsafe { bytes_value(w_self) },
+        start,
+        stop,
+    ))
+}
+
+/// `sliceobject.py adapt_lower_bound` of a bound that is `None` or an exact
+/// `int`.
+fn bytes_bound(w_bound: PyObjectRef, default: i64, size: i64) -> i64 {
+    let bound = crate::type_methods::str_search_bound_int(w_bound, default);
+    if bound >= 0 {
+        return bound;
+    }
+    let bound = bound + size;
+    if bound < 0 { 0 } else { bound }
+}
+
+/// Whether the search of a `bytes` receiver needs no conversion of `w_sub` or
+/// of a bound.
+fn bytes_search_is_direct(
+    w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+) -> bool {
+    let is_bytes = unsafe { pyre_object::bytesobject::is_bytes(w_self) };
+    is_bytes
+        && is_exact_bytes(w_sub)
+        && crate::type_methods::bound_is_none_or_exact_int(w_start)
+        && crate::type_methods::bound_is_none_or_exact_int(w_end)
+}
+
 /// `stringmethods.py:_new` — the StringMethods mixin builds its result
 /// with `self._new(...)`, which each subclass overrides to produce its
 /// own kind.  So a transform on a `bytearray` receiver yields a
@@ -30111,65 +30163,131 @@ fn cut_bytes_like(recv: PyObjectRef, piece: &[u8]) -> PyObjectRef {
     new_bytes_like(recv, piece)
 }
 
-/// `interpindirect2app(W_AbstractBytesObject.descr_*)` /
-/// `interp2app(W_BytearrayObject.descr_*)` gateway arity for methods whose
-/// upstream signature is only `(self, space)`.
-fn bytes_require_no_args(args: &[PyObjectRef], name: &str) -> Result<(), crate::PyError> {
-    crate::type_methods::require_receiver(args, name)?;
-    let owner = if unsafe { pyre_object::bytearrayobject::is_bytearray(args[0]) } {
-        "bytearray"
-    } else {
-        "bytes"
-    };
-    // The declaring class, not the receiver's own type: a `bytes` subclass
-    // instance still reports `bytes.capitalize`.
-    crate::type_methods::arity_no_args_of(Some(owner), args, name)
+/// `bytesobject.py descr_upper`: `W_BytesObject(self._value.upper())`.
+fn bytes_upper(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) } {
+        return newbytes(pyre_object::lowlevel_string::ll_upper(unsafe {
+            bytes_value(w_self)
+        }));
+    }
+    bytes_upper_buffer(w_self)
 }
 
-fn bytes_method_upper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "upper")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) }.to_vec();
+#[majit_macros::dont_look_inside]
+fn bytes_upper_buffer(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) }.to_vec();
     let out: Vec<u8> = data.iter().map(|b| b.to_ascii_uppercase()).collect();
-    Ok(new_bytes_like(args[0], &out))
+    Ok(new_bytes_like(w_self, &out))
+}
+
+/// `bytesobject.py descr_lower`: `W_BytesObject(self._value.lower())`.
+fn bytes_lower(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) } {
+        return newbytes(pyre_object::lowlevel_string::ll_lower(unsafe {
+            bytes_value(w_self)
+        }));
+    }
+    bytes_lower_buffer(w_self)
 }
 
 /// `bytesobject.py descr_lower` — ASCII-only case mapping.
-fn descr_lower(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "lower")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) }.to_vec();
+#[majit_macros::dont_look_inside]
+fn bytes_lower_buffer(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) }.to_vec();
     let out: Vec<u8> = data.iter().map(|b| b.to_ascii_lowercase()).collect();
-    Ok(new_bytes_like(args[0], &out))
+    Ok(new_bytes_like(w_self, &out))
+}
+
+/// `stringmethods.py _strip` / `_strip_none`.
+fn bytes_strip(
+    w_self: PyObjectRef,
+    w_chars: PyObjectRef,
+    left: bool,
+    right: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) }
+        && (unsafe { pyre_object::is_none(w_chars) } || is_exact_bytes(w_chars))
+    {
+        let value = unsafe { bytes_value(w_self) };
+        let chars = if unsafe { pyre_object::is_none(w_chars) } {
+            std::ptr::null_mut()
+        } else {
+            unsafe { bytes_value(w_chars) }
+        };
+        let mut lpos = 0;
+        let mut rpos = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64;
+        if left {
+            lpos = bytes_strip_left(value, chars);
+        }
+        if right {
+            rpos = bytes_strip_right(value, chars, lpos);
+        }
+        return bytes_sliced(w_self, lpos, rpos);
+    }
+    bytes_strip_buffer(w_self, w_chars, left, right)
+}
+
+/// Whether a byte is stripped: a member of `chars`, or whitespace when `chars`
+/// is null.
+#[majit_macros::elidable_cannot_raise]
+fn bytes_strip_byte(byte: u8, chars: *mut pyre_object::unicodeobject::Utf8Str) -> bool {
+    if chars.is_null() {
+        return matches!(byte, 0x09..=0x0d | 0x20);
+    }
+    unsafe { pyre_object::unicodeobject::utf8_payload_bytes(chars) }.contains(&byte)
+}
+
+/// `stringmethods.py _strip_bytes_unboxed_left` /
+/// `_strip_none_bytes_unboxed_left`.
+#[majit_macros::elidable_cannot_raise]
+fn bytes_strip_left(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+    chars: *mut pyre_object::unicodeobject::Utf8Str,
+) -> i64 {
+    let value = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    let mut lpos = 0;
+    while lpos < value.len() && bytes_strip_byte(value[lpos], chars) {
+        lpos += 1;
+    }
+    lpos as i64
+}
+
+/// `stringmethods.py _strip_bytes_unboxed_right` /
+/// `_strip_none_bytes_unboxed_right`.
+#[majit_macros::elidable_cannot_raise]
+fn bytes_strip_right(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+    chars: *mut pyre_object::unicodeobject::Utf8Str,
+    lpos: i64,
+) -> i64 {
+    let value = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    let mut rpos = value.len();
+    while rpos as i64 > lpos && bytes_strip_byte(value[rpos - 1], chars) {
+        rpos -= 1;
+    }
+    rpos as i64
 }
 
 /// `stringmethods.py:_strip` / `_strip_none` — trim bytes from the
 /// ends.  With no / `None` `chars` arg the default ASCII-whitespace set
 /// is stripped (` \t\n\r\x0b\x0c`); with a bytes-like arg any byte in
 /// that set is trimmed.  `left` / `right` select the sides.
-fn bytes_strip(
-    args: &[PyObjectRef],
+#[majit_macros::dont_look_inside]
+fn bytes_strip_buffer(
+    w_self: PyObjectRef,
+    w_chars: PyObjectRef,
     left: bool,
     right: bool,
 ) -> Result<PyObjectRef, crate::PyError> {
     // Cuts allocate, and `require_bytes_like` can snapshot a memoryview, so
-    // pin the receiver and optional chars together and copy the payload off.
+    // pin the receiver and copy the payloads off.
     let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = if args.len() > 1 && !args[1].is_null() {
-        pyre_object::gc_roots::pin_roots(&[args[0], args[1]])
-    } else {
-        let recv_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(args[0]);
-        recv_slot
-    };
+    let recv_slot = pyre_object::gc_roots::pin_roots(&[w_self]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let chars: Option<Vec<u8>> = if args.len() > 1 {
-        let a = pyre_object::gc_roots::shadow_stack_get(recv_slot + 1);
-        if !a.is_null() && unsafe { !pyre_object::is_none(a) } {
-            Some(require_bytes_like(a)?.to_vec())
-        } else {
-            None
-        }
-    } else {
+    let chars: Option<Vec<u8>> = if unsafe { pyre_object::is_none(w_chars) } {
         None
+    } else {
+        Some(require_bytes_like(w_chars)?.to_vec())
     };
     // `_strip` reads `self._val(space)` after `_op_val(chars)`, whose
     // `__buffer__` can write a bytearray receiver.
@@ -30191,24 +30309,6 @@ fn bytes_strip(
         }
     }
     Ok(cut_bytes_like(recv(), &data[lo..hi]))
-}
-
-fn bytes_method_strip(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "strip")?;
-    crate::type_methods::arity_at_most(args, "strip", 1)?;
-    bytes_strip(args, true, true)
-}
-
-fn bytes_method_lstrip(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "lstrip")?;
-    crate::type_methods::arity_at_most(args, "lstrip", 1)?;
-    bytes_strip(args, true, false)
-}
-
-fn bytes_method_rstrip(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "rstrip")?;
-    crate::type_methods::arity_at_most(args, "rstrip", 1)?;
-    bytes_strip(args, false, true)
 }
 
 /// `space.buffer_w(w_obj, space.BUF_SIMPLE)` for an operand read as one byte
@@ -30465,32 +30565,16 @@ fn rsplit_bytes_ws(data: &[u8], maxsplit: i64) -> Vec<Vec<u8>> {
 /// `sep` is absent / `None`, on runs of ASCII whitespace with empty
 /// fields dropped.  `maxsplit < 0` means unlimited.  `forward` selects
 /// split vs rsplit.
-fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate::PyError> {
-    // Bound scope: `self`, `sep`, `maxsplit` (`PY_NULL` omitted). `maxsplit`
-    // routes through `__index__` (`space_index_w`), so a non-integer
-    // (including `None`) raises rather than silently defaulting.
-    let sep_arg = args.get(1).copied().filter(|o| !o.is_null());
-    let maxsplit_arg = args.get(2).copied().filter(|o| !o.is_null());
-    // Argument clinic converts maxsplit before bytearray_split_impl acquires
-    // the receiver export; a re-entrant __index__ may therefore resize it.
-    // Publish recv/sep/maxsplit first so that conversion cannot move them.
+#[majit_macros::dont_look_inside]
+fn bytes_split(
+    w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    maxsplit: i64,
+    forward: bool,
+) -> Result<PyObjectRef, crate::PyError> {
     let _split_roots = pyre_object::gc_roots::push_roots();
-    let mut live = vec![args[0]];
-    let sep_idx = sep_arg.map(|s| {
-        live.push(s);
-        live.len() - 1
-    });
-    let max_idx = maxsplit_arg.filter(|m| !m.is_null()).map(|m| {
-        live.push(m);
-        live.len() - 1
-    });
-    let recv_slot = pyre_object::gc_roots::pin_roots(&live);
-    let maxsplit = match max_idx {
-        Some(i) => {
-            crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + i))?
-        }
-        None => -1,
-    };
+    let recv_slot = pyre_object::gc_roots::pin_roots(&[w_self, w_sep]);
+    let w_sep = || pyre_object::gc_roots::shadow_stack_get(recv_slot + 1);
     // CPython 3.14 bytearray split keeps the receiver export across separator
     // buffer acquisition (gh-142560).
     let mut receiver =
@@ -30498,26 +30582,21 @@ fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate
     let mut sep_buffer = None;
     let result = (|| {
         let _roots = pyre_object::gc_roots::push_roots();
-        if let Some(i) = sep_idx {
-            let o = pyre_object::gc_roots::shadow_stack_get(recv_slot + i);
-            if !o.is_null() && unsafe { !pyre_object::is_none(o) } {
-                sep_buffer = match crate::baseobjspace::simple_buffer_bytes(
-                    pyre_object::gc_roots::shadow_stack_get(recv_slot + i),
-                )
+        if unsafe { !pyre_object::is_none(w_sep()) } {
+            sep_buffer = match crate::baseobjspace::simple_buffer_bytes(w_sep())
                 .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes))?
-                {
-                    Some(sep) => Some(sep),
-                    None => {
-                        return Err(crate::PyError::type_error(format!(
-                            "a bytes-like object is required, not '{}'",
-                            type_name_of(pyre_object::gc_roots::shadow_stack_get(recv_slot + i))
-                        )));
-                    }
-                };
-                // The held export refuses a resize; an in-place write by the
-                // separator's `__buffer__` is still visible to the search.
-                receiver.recopy_live_storage();
-            }
+            {
+                Some(sep) => Some(sep),
+                None => {
+                    return Err(crate::PyError::type_error(format!(
+                        "a bytes-like object is required, not '{}'",
+                        type_name_of(w_sep())
+                    )));
+                }
+            };
+            // The held export refuses a resize; an in-place write by the
+            // separator's `__buffer__` is still visible to the search.
+            receiver.recopy_live_storage();
         }
         let data = receiver.as_bytes();
         let parts = match sep_buffer.as_deref() {
@@ -30561,46 +30640,56 @@ fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate
     result
 }
 
-fn bytes_method_split(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "split")?;
-    bytes_split(args, true)
-}
-
-fn bytes_method_rsplit(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "rsplit")?;
-    bytes_split(args, false)
+/// `stringmethods.py descr_replace`. `w_count` is null when omitted.
+fn bytes_replace(
+    mut w_self: PyObjectRef,
+    w_old: PyObjectRef,
+    w_new: PyObjectRef,
+    w_count: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) }
+        && is_exact_bytes(w_old)
+        && is_exact_bytes(w_new)
+        && (w_count.is_null()
+            || unsafe {
+                pyre_object::is_exact_type(w_count, &pyre_object::INT_TYPE)
+                    && !pyre_object::is_long(w_count)
+            })
+    {
+        let count = crate::type_methods::str_search_bound_int(w_count, -1);
+        let value = pyre_object::with_roots!(w_self =>
+            pyre_object::rstring::replace_count(
+                unsafe { bytes_value(w_self) },
+                unsafe { bytes_value(w_old) },
+                unsafe { bytes_value(w_new) },
+                count,
+                false,
+            )
+        );
+        if std::ptr::eq(value, unsafe { bytes_value(w_self) }) {
+            return bytes_result_unchanged(w_self);
+        }
+        return newbytes(value);
+    }
+    bytes_replace_buffer(w_self, w_old, w_new, w_count)
 }
 
 /// `stringmethods.py:descr_replace` — replace occurrences of `old` with
 /// `new` (both bytes-like); optional `count` caps the replacements (a
 /// negative or absent count means "no limit").
-fn bytes_method_replace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    // Positional-only Signature pad fills omitted later slots with
-    // PY_NULL; count the caller-supplied args after self so a padded
-    // 4-slot slice still reports `replace expected at least 2 arguments,
-    // got 0`.  Keywords are rejected at parse_obj.
-    let given = args.iter().skip(1).filter(|a| !a.is_null()).count();
-    if given < 2 {
-        return Err(crate::PyError::type_error(format!(
-            "replace expected at least 2 arguments, got {given}"
-        )));
-    }
-    if given > 3 {
-        return Err(crate::PyError::type_error(format!(
-            "replace expected at most 3 arguments, got {given}"
-        )));
-    }
+#[majit_macros::dont_look_inside]
+fn bytes_replace_buffer(
+    w_self: PyObjectRef,
+    w_old: PyObjectRef,
+    w_new: PyObjectRef,
+    w_count: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     // `old` and `new` are rejected before `count` is coerced: the clinic
     // signature converts the two buffers ahead of the integer, so
     // `b"".replace(1, b"y", idx)` raises the TypeError without running
     // `idx.__index__`.
     let _roots = pyre_object::gc_roots::push_roots();
-    let has_count = args.len() > 3 && !args[3].is_null();
-    let src_base = if has_count {
-        pyre_object::gc_roots::pin_roots(&[args[0], args[1], args[2], args[3]])
-    } else {
-        pyre_object::gc_roots::pin_roots(&[args[0], args[1], args[2]])
-    };
+    let src_base = pyre_object::gc_roots::pin_roots(&[w_self, w_old, w_new, w_count]);
     let old_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(require_bytes_like_source(
         pyre_object::gc_roots::shadow_stack_get(src_base + 1),
@@ -30609,14 +30698,14 @@ fn bytes_method_replace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     let _ = pyre_object::gc_roots::pin_root(require_bytes_like_source(
         pyre_object::gc_roots::shadow_stack_get(src_base + 2),
     )?);
-    let limit = if has_count {
+    let limit = if !w_count.is_null() {
         let c =
-            crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(src_base + 3))?;
+            crate::builtins::index_ssize_w(pyre_object::gc_roots::shadow_stack_get(src_base + 3))?;
         if c < 0 { usize::MAX } else { c as usize }
     } else {
         usize::MAX
     };
-    // Copied after the coercion, as `bytes_method_ljust`: all three operands
+    // Copied after the coercion: all three operands
     // may be bytearrays, and the `__index__` above can resize any of them.
     // The two sources come back off their root slots, since a snapshot minted
     // by `require_bytes_like_source` had nothing else holding it.
@@ -30646,12 +30735,58 @@ fn bytes_method_replace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     Ok(new_bytes_like(recv(), &out))
 }
 
+/// `bytesobject.py descr_join`: the join of a `listview_bytes`; anything else
+/// is `StringMethods.descr_join`.
+fn bytes_join(
+    mut w_self: PyObjectRef,
+    mut w_iterable: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) } {
+        let value = pyre_object::with_roots!(w_self, w_iterable =>
+            bytes_join_listview(w_self, w_iterable)
+        )?;
+        if !value.is_null() {
+            return newbytes(value);
+        }
+    }
+    bytes_join_buffer(w_self, w_iterable)
+}
+
+/// `self._val(space).join(space.listview_bytes(w_list))`, or null when
+/// `w_list` is not a list of the bytes strategy.
+#[majit_macros::dont_look_inside]
+fn bytes_join_listview(
+    w_self: PyObjectRef,
+    w_list: PyObjectRef,
+) -> Result<*mut pyre_object::unicodeobject::Utf8Str, crate::PyError> {
+    if !unsafe { pyre_object::is_exact_list(w_list) } {
+        return Ok(std::ptr::null_mut());
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_self]);
+    let Some(items) = (unsafe { pyre_object::listobject::w_list_getitems_bytes(w_list) }) else {
+        return Ok(std::ptr::null_mut());
+    };
+    if let &[item] = &items[..] {
+        return Ok(item as *mut pyre_object::unicodeobject::Utf8Str);
+    }
+    let sep = unsafe { bytes_value(roots.get(base)) };
+    let value = pyre_object::lowlevel_string::ll_join(sep, &items);
+    if value.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(value)
+}
+
 /// `stringmethods.py:descr_join` — concatenate the bytes-like elements
 /// of an iterable, inserting the receiver between them.  A non-bytes
 /// element raises the CPython `sequence item N: expected a bytes-like
 /// object, <T> found` TypeError.
-fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_exact(args, "join", 1)?;
+#[majit_macros::dont_look_inside]
+fn bytes_join_buffer(
+    w_self: PyObjectRef,
+    w_iterable: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     // Python 3.14's bytearray join holds a buffer export on the separator
     // while materialising the iterable and copying its items (GH-112625).
     // A re-entrant iterator therefore cannot resize/clear the separator out
@@ -30659,19 +30794,25 @@ fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     // The export lock does not pin the separator against collection, so
     // copy its payload off the rooted receiver before later mints.
     let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
+    let recv_slot = pyre_object::gc_roots::pin_roots(&[w_self, w_iterable]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
     let acquired_export = unsafe { crate::builtins::buffer_export_incref(recv()) };
     let result = (|| {
         let sep = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
-        let iterable = pyre_object::gc_roots::shadow_stack_get(recv_slot + 1);
+        let load_iterable = || pyre_object::gc_roots::shadow_stack_get(recv_slot + 1);
+        let iterable = load_iterable();
         let items: Vec<PyObjectRef> = unsafe {
-            if pyre_object::is_list(iterable) {
-                let n = pyre_object::w_list_len(iterable);
-                (0..n)
-                    .filter_map(|i| pyre_object::w_list_getitem(iterable, i as i64))
-                    .collect()
-            } else if pyre_object::is_tuple(iterable) {
+            if pyre_object::is_exact_list(iterable) {
+                // An item of a list with a strategy is boxed when it is read,
+                // so the items already read are roots.
+                let mut items = pyre_object::gc_roots::RootedItems::new();
+                for i in 0..pyre_object::w_list_len(iterable) {
+                    if let Some(item) = pyre_object::w_list_getitem(load_iterable(), i as i64) {
+                        items.push(item);
+                    }
+                }
+                items.take()
+            } else if pyre_object::is_exact_tuple(iterable) {
                 let n = pyre_object::w_tuple_len(iterable);
                 (0..n)
                     .filter_map(|i| pyre_object::w_tuple_getitem(iterable, i as i64))
@@ -30736,16 +30877,67 @@ fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     result
 }
 
+/// `stringmethods.py descr_partition` / `descr_rpartition`.
+fn bytes_partition(
+    mut w_self: PyObjectRef,
+    mut w_sep: PyObjectRef,
+    forward: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::bytesobject::is_bytes(w_self) } || !is_exact_bytes(w_sep) {
+        return bytes_partition_buffer(w_self, w_sep, forward);
+    }
+    let sublen = unsafe { pyre_object::bytesobject::w_bytes_len(w_sep) } as i64;
+    if sublen == 0 {
+        return Err(crate::PyError::value_error("empty separator"));
+    }
+    let length = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64;
+    let value = unsafe { bytes_value(w_self) };
+    let sub = unsafe { bytes_value(w_sep) };
+    let pos = if forward {
+        pyre_object::lowlevel_string::ll_find(value, sub, 0, length)
+    } else {
+        pyre_object::lowlevel_string::ll_rfind(value, sub, 0, length)
+    };
+    if pos < 0 {
+        let w_empty = pyre_object::with_roots!(w_self =>
+            newbytes(pyre_object::lowlevel_string::emptystrfun())
+        )?;
+        return Ok(if forward {
+            pyre_object::w_tuple_new_from_slice(&[w_self, w_empty, w_empty])
+        } else {
+            pyre_object::w_tuple_new_from_slice(&[w_empty, w_empty, w_self])
+        });
+    }
+    let mut w_left = pyre_object::with_roots!(w_self, w_sep =>
+        newbytes(pyre_object::lowlevel_string::ll_stringslice_startstop(value, 0, pos))
+    )?;
+    let w_right = pyre_object::with_roots!(w_sep, w_left =>
+        newbytes(pyre_object::lowlevel_string::ll_stringslice_startstop(
+            unsafe { bytes_value(w_self) },
+            pos + sublen,
+            length,
+        ))
+    )?;
+    Ok(pyre_object::w_tuple_new_from_slice(&[
+        w_left, w_sep, w_right,
+    ]))
+}
+
 /// `stringmethods.py:descr_partition` / `descr_rpartition` — split once
 /// at the first / last occurrence of a non-empty bytes-like separator,
 /// returning a 3-tuple `(head, sep, tail)`.  Empty separator raises
 /// ValueError; when not found the whole value lands in the first
 /// (partition) or last (rpartition) slot with empty siblings.
-fn bytes_partition(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate::PyError> {
+#[majit_macros::dont_look_inside]
+fn bytes_partition_buffer(
+    w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    forward: bool,
+) -> Result<PyObjectRef, crate::PyError> {
     // Cuts allocate, so pin the receiver and separator first and copy
     // their payloads off the objects before any mint.
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_sep]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(base);
     let sep = require_bytes_like(pyre_object::gc_roots::shadow_stack_get(base + 1))?.to_vec();
     // [3.15-spec] `bytearray_partition_impl` (v3.15.2
@@ -30810,24 +31002,34 @@ fn bytes_partition(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, c
     }
 }
 
-fn bytes_method_partition(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() != 2 {
-        return Err(crate::PyError::type_error(format!(
-            "partition() takes exactly one argument ({} given)",
-            args.len().saturating_sub(1)
-        )));
-    }
-    bytes_partition(args, true)
+/// `rstr.py ll_char_isupper`.
+fn byte_isupper(ch: u8) -> bool {
+    b'A' <= ch && ch <= b'Z'
 }
 
-fn bytes_method_rpartition(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() != 2 {
-        return Err(crate::PyError::type_error(format!(
-            "rpartition() takes exactly one argument ({} given)",
-            args.len().saturating_sub(1)
-        )));
-    }
-    bytes_partition(args, false)
+/// `rstr.py ll_char_islower`.
+fn byte_islower(ch: u8) -> bool {
+    b'a' <= ch && ch <= b'z'
+}
+
+/// `rstr.py ll_char_isdigit`.
+fn byte_isdigit(ch: u8) -> bool {
+    b'0' <= ch && ch <= b'9'
+}
+
+/// `rstr.py ll_char_isalpha`.
+fn byte_isalpha(ch: u8) -> bool {
+    byte_isupper(ch) || byte_islower(ch)
+}
+
+/// `rstr.py ll_char_isalnum`.
+fn byte_isalnum(ch: u8) -> bool {
+    byte_isalpha(ch) || byte_isdigit(ch)
+}
+
+/// `rstr.py ll_char_isspace`.
+fn byte_isspace(ch: u8) -> bool {
+    ch == b' ' || (9 <= ch && ch <= 13)
 }
 
 /// Non-empty and every byte satisfies `pred` — the shape shared by
@@ -30836,95 +31038,87 @@ fn bytes_all_nonempty(data: &[u8], pred: impl Fn(u8) -> bool) -> bool {
     !data.is_empty() && data.iter().all(|&b| pred(b))
 }
 
-fn bytes_method_isdigit(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "isdigit")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
-    Ok(pyre_object::w_bool_from(bytes_all_nonempty(data, |b| {
-        b.is_ascii_digit()
-    })))
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_isdigit(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
+    bytes_all_nonempty(data, byte_isdigit)
 }
 
-fn bytes_method_isalpha(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "isalpha")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
-    Ok(pyre_object::w_bool_from(bytes_all_nonempty(data, |b| {
-        b.is_ascii_alphabetic()
-    })))
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_isalpha(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
+    bytes_all_nonempty(data, byte_isalpha)
 }
 
-fn bytes_method_isalnum(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "isalnum")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
-    Ok(pyre_object::w_bool_from(bytes_all_nonempty(data, |b| {
-        b.is_ascii_alphanumeric()
-    })))
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_isalnum(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
+    bytes_all_nonempty(data, byte_isalnum)
 }
 
-fn bytes_method_isspace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "isspace")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
-    Ok(pyre_object::w_bool_from(bytes_all_nonempty(data, |b| {
-        BYTES_WHITESPACE.contains(&b)
-    })))
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_isspace(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
+    bytes_all_nonempty(data, byte_isspace)
 }
 
 /// `bytes.isascii` / `bytearray.isascii` — every byte is <= 0x7F.
 /// An empty buffer is ASCII (`descr_isascii` returns True on no bytes).
-fn descr_isascii(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "isascii")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
-    Ok(pyre_object::w_bool_from(data.is_ascii()))
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_isascii(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
+    data.is_ascii()
 }
 
 /// `bytes.isupper` — at least one cased byte and no lowercase byte.
-fn bytes_method_isupper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "isupper")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_isupper(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
     let mut cased = false;
     for &b in data {
         if b.is_ascii_lowercase() {
-            return Ok(pyre_object::w_bool_from(false));
+            return false;
         }
         if b.is_ascii_uppercase() {
             cased = true;
         }
     }
-    Ok(pyre_object::w_bool_from(cased))
+    cased
 }
 
 /// `bytes.islower` — at least one cased byte and no uppercase byte.
-fn bytes_method_islower(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "islower")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_islower(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
     let mut cased = false;
     for &b in data {
         if b.is_ascii_uppercase() {
-            return Ok(pyre_object::w_bool_from(false));
+            return false;
         }
         if b.is_ascii_lowercase() {
             cased = true;
         }
     }
-    Ok(pyre_object::w_bool_from(cased))
+    cased
 }
 
 /// `bytes.istitle` — titlecased: every run of cased bytes starts with an
 /// uppercase byte followed by lowercase, with at least one cased byte.
-fn bytes_method_istitle(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "istitle")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) };
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytes_istitle(w_self: PyObjectRef) -> bool {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) };
     let mut cased = false;
     let mut prev_cased = false;
     for &b in data {
         if b.is_ascii_uppercase() {
             if prev_cased {
-                return Ok(pyre_object::w_bool_from(false));
+                return false;
             }
             prev_cased = true;
             cased = true;
         } else if b.is_ascii_lowercase() {
             if !prev_cased {
-                return Ok(pyre_object::w_bool_from(false));
+                return false;
             }
             prev_cased = true;
             cased = true;
@@ -30932,168 +31126,191 @@ fn bytes_method_istitle(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             prev_cased = false;
         }
     }
-    Ok(pyre_object::w_bool_from(cased))
+    cased
 }
 
-/// `stringmethods.py` justification fill char — a non-length-1 bytes-like
-/// raises `<method>() argument 2 must be a single character`.
+/// The fill argument of `center` / `ljust` / `rjust`: one byte. An omitted
+/// argument is null and stands for a space.
 ///
-/// `w_fillchar=WrappedDefault(' ')` supplies the space only for an *omitted*
-/// argument; a supplied `None` reaches `_op_val` like any other value and is
-/// refused there, so it must not be read as "absent" here.
-fn bytes_fill_char(args: &[PyObjectRef], idx: usize, method: &str) -> Result<u8, crate::PyError> {
-    match args.get(idx) {
-        Some(&f) if !f.is_null() => {
-            let d = require_bytes_like(f)?;
-            if d.len() != 1 {
-                return Err(crate::PyError::type_error(format!(
-                    "{method}() argument 2 must be a single character"
-                )));
-            }
-            Ok(d[0])
-        }
-        _ => Ok(b' '),
+/// [3.15-spec] The `c` converter (v3.15.2 Python/getargs.c `convertsimple`)
+/// takes a `bytes` or a `bytearray` of length one and nothing else;
+/// `_op_val(w_fillchar)` takes any buffer.
+fn bytes_fill_block(
+    w_fillchar: PyObjectRef,
+    method: &'static str,
+) -> Result<*mut pyre_object::unicodeobject::Utf8Str, crate::PyError> {
+    if w_fillchar.is_null() {
+        return Ok(std::ptr::null_mut());
+    }
+    if unsafe {
+        pyre_object::bytesobject::is_bytes(w_fillchar)
+            && pyre_object::bytesobject::w_bytes_len(w_fillchar) == 1
+    } {
+        return Ok(unsafe { bytes_value(w_fillchar) });
+    }
+    bytes_fill_block_slow(w_fillchar, method)
+}
+
+#[majit_macros::dont_look_inside]
+fn bytes_fill_block_slow(
+    w_fillchar: PyObjectRef,
+    method: &'static str,
+) -> Result<*mut pyre_object::unicodeobject::Utf8Str, crate::PyError> {
+    if !unsafe { pyre_object::bytesobject::is_bytes_like(w_fillchar) } {
+        return Err(crate::PyError::type_error(format!(
+            "{method}() argument 2 must be a byte string of length 1, not {}",
+            crate::type_methods::clinic_arg_type_name(w_fillchar)
+        )));
+    }
+    let fill = unsafe { pyre_object::bytesobject::bytes_like_data(w_fillchar) };
+    if fill.len() != 1 {
+        let kind = if unsafe { pyre_object::bytesobject::is_bytes(w_fillchar) } {
+            "bytes"
+        } else {
+            "bytearray"
+        };
+        return Err(crate::PyError::type_error(format!(
+            "{method}(): argument 2 must be a byte string of length 1, \
+             not a {kind} object of length {}",
+            fill.len()
+        )));
+    }
+    let fill = pyre_object::unicodeobject::alloc_utf8_payload(fill, true);
+    if fill.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(fill)
+}
+
+/// The receiver between `left` and `right` fill bytes. `fillchar` is null for a
+/// space.
+fn bytes_pad(
+    w_self: PyObjectRef,
+    fillchar: *mut pyre_object::unicodeobject::Utf8Str,
+    left: i64,
+    right: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) } {
+        return newbytes(crate::type_methods::pad_block(
+            unsafe { bytes_value(w_self) },
+            fillchar,
+            left,
+            right,
+        ));
+    }
+    bytearray_pad(w_self, fillchar, left, right)
+}
+
+#[majit_macros::dont_look_inside]
+fn bytearray_pad(
+    w_self: PyObjectRef,
+    fillchar: *mut pyre_object::unicodeobject::Utf8Str,
+    left: i64,
+    right: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    let fill = if fillchar.is_null() {
+        b' '
+    } else {
+        let fillchar = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(fillchar) };
+        fillchar[0]
+    };
+    let data = unsafe { pyre_object::bytearrayobject::w_bytearray_data(w_self) };
+    let width = (left as usize)
+        .saturating_add(right as usize)
+        .saturating_add(data.len());
+    let mut out = crate::builtins::try_vec_with_capacity(width)?;
+    out.resize(left as usize, fill);
+    out.extend_from_slice(data);
+    out.resize(width, fill);
+    Ok(new_bytes_like(w_self, &out))
+}
+
+/// `len(self._val(space))`.
+fn bytes_like_len(w_self: PyObjectRef) -> i64 {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) } {
+        (unsafe { pyre_object::bytesobject::w_bytes_len(w_self) }) as i64
+    } else {
+        (unsafe { pyre_object::bytearrayobject::w_bytearray_len(w_self) }) as i64
     }
 }
 
-/// `stringmethods.py:descr_ljust` — left-justify within `width`.
-fn bytes_method_ljust(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_between(args, "ljust", 1, 2)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?;
-    let fill = if args.len() > 2 {
-        bytes_fill_char(
-            &[
-                recv(),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 1),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 2),
-            ],
-            2,
-            "ljust",
-        )?
-    } else {
-        bytes_fill_char(
-            &[
-                recv(),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 1),
-            ],
-            2,
-            "ljust",
-        )?
-    };
-    // Copied after the coercions, not before: `__index__` on `width` runs
-    // Python, and a `bytearray` receiver resized there reallocates the buffer
-    // this slice would otherwise point into.
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
-    let len = data.len() as i64;
-    if width <= len {
-        return Ok(new_bytes_like(recv(), &data));
+/// `self._new(self._val(space))`: a `bytearray` is copied.
+fn bytes_like_unchanged(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) } {
+        return bytes_result_unchanged(w_self);
     }
-    let mut out = crate::builtins::try_vec_with_capacity(width as usize)?;
-    out.extend_from_slice(&data);
-    out.resize(width as usize, fill);
-    Ok(new_bytes_like(recv(), &out))
+    bytearray_copy(w_self)
 }
 
-/// `stringmethods.py:descr_rjust` — right-justify within `width`.
-fn bytes_method_rjust(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_between(args, "rjust", 1, 2)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?;
-    let fill = if args.len() > 2 {
-        bytes_fill_char(
-            &[
-                recv(),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 1),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 2),
-            ],
-            2,
-            "rjust",
-        )?
-    } else {
-        bytes_fill_char(
-            &[
-                recv(),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 1),
-            ],
-            2,
-            "rjust",
-        )?
-    };
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
-    let len = data.len() as i64;
-    if width <= len {
-        return Ok(new_bytes_like(recv(), &data));
+/// `stringmethods.py descr_ljust`.
+fn bytes_ljust(
+    w_self: PyObjectRef,
+    width: i64,
+    w_fillchar: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let fillchar = bytes_fill_block(w_fillchar, "ljust")?;
+    let length = bytes_like_len(w_self);
+    if width <= length {
+        return bytes_like_unchanged(w_self);
     }
-    let mut out = crate::builtins::try_vec_with_capacity(width as usize)?;
-    out.resize((width - len) as usize, fill);
-    out.extend_from_slice(&data);
-    Ok(new_bytes_like(recv(), &out))
+    let d = width - length;
+    bytes_pad(w_self, fillchar, 0, d)
 }
 
-/// `stringmethods.py:descr_center` — center within `width`; the extra
-/// fill byte (for odd padding) follows PyPy's `d//2 + (d & width & 1)`
-/// left-offset.
-fn bytes_method_center(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_between(args, "center", 1, 2)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?;
-    let fill = if args.len() > 2 {
-        bytes_fill_char(
-            &[
-                recv(),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 1),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 2),
-            ],
-            2,
-            "center",
-        )?
-    } else {
-        bytes_fill_char(
-            &[
-                recv(),
-                pyre_object::gc_roots::shadow_stack_get(recv_slot + 1),
-            ],
-            2,
-            "center",
-        )?
-    };
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
-    let len = data.len() as i64;
-    if width <= len {
-        return Ok(new_bytes_like(recv(), &data));
+/// `stringmethods.py descr_rjust`.
+fn bytes_rjust(
+    w_self: PyObjectRef,
+    width: i64,
+    w_fillchar: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let fillchar = bytes_fill_block(w_fillchar, "rjust")?;
+    let length = bytes_like_len(w_self);
+    if width <= length {
+        return bytes_like_unchanged(w_self);
     }
-    let d = width - len;
-    let offset = (d / 2 + (d & width & 1)) as usize;
-    let mut out = crate::builtins::try_vec_with_capacity(width as usize)?;
-    out.resize(offset, fill);
-    out.extend_from_slice(&data);
-    out.resize(width as usize, fill);
-    Ok(new_bytes_like(recv(), &out))
+    let d = width - length;
+    bytes_pad(w_self, fillchar, d, 0)
+}
+
+/// `stringmethods.py descr_center`.
+fn bytes_center(
+    w_self: PyObjectRef,
+    width: i64,
+    w_fillchar: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let fillchar = bytes_fill_block(w_fillchar, "center")?;
+    let length = bytes_like_len(w_self);
+    if width <= length {
+        return bytes_like_unchanged(w_self);
+    }
+    let d = width - length;
+    let left = d / 2 + (d & width & 1);
+    bytes_pad(w_self, fillchar, left, d - left)
+}
+
+/// `stringmethods.py descr_zfill`.
+fn bytes_zfill(w_self: PyObjectRef, width: i64) -> Result<PyObjectRef, crate::PyError> {
+    let length = bytes_like_len(w_self);
+    if width <= length {
+        return bytes_like_unchanged(w_self);
+    }
+    if unsafe { pyre_object::bytesobject::is_bytes(w_self) } {
+        return newbytes(crate::type_methods::zfill_block(
+            unsafe { bytes_value(w_self) },
+            width - length,
+        ));
+    }
+    bytes_zfill_buffer(w_self, width)
 }
 
 /// `bytesobject.py:descr_zfill` — left-pad with `b'0'` to `width`,
 /// keeping a leading `+`/`-` sign ahead of the zeros.
-fn bytes_method_zfill(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_exact(args, "zfill", 1)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
+#[majit_macros::dont_look_inside]
+fn bytes_zfill_buffer(w_self: PyObjectRef, width: i64) -> Result<PyObjectRef, crate::PyError> {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) }.to_vec();
     let len = data.len() as i64;
     if width <= len {
-        return Ok(new_bytes_like(recv(), &data));
+        return Ok(new_bytes_like(w_self, &data));
     }
     let pad = (width - len) as usize;
     let mut out = crate::builtins::try_vec_with_capacity(width as usize)?;
@@ -31106,15 +31323,15 @@ fn bytes_method_zfill(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     };
     out.resize(out.len() + pad, b'0');
     out.extend_from_slice(rest);
-    Ok(new_bytes_like(recv(), &out))
+    Ok(new_bytes_like(w_self, &out))
 }
 
 /// `bytes.title` — ASCII titlecase: the first alphabetic byte of each
 /// run is uppercased, the rest lowercased; non-alphabetic bytes reset
 /// the run.
-fn bytes_method_title(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "title")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) }.to_vec();
+#[majit_macros::dont_look_inside]
+fn bytes_title(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) }.to_vec();
     let mut prev_cased = false;
     let out: Vec<u8> = data
         .iter()
@@ -31133,14 +31350,14 @@ fn bytes_method_title(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
             }
         })
         .collect();
-    Ok(new_bytes_like(args[0], &out))
+    Ok(new_bytes_like(w_self, &out))
 }
 
 /// `bytes.capitalize` — ASCII: first byte uppercased, the rest
 /// lowercased.
-fn bytes_method_capitalize(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "capitalize")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) }.to_vec();
+#[majit_macros::dont_look_inside]
+fn bytes_capitalize(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) }.to_vec();
     let out: Vec<u8> = data
         .iter()
         .enumerate()
@@ -31152,13 +31369,13 @@ fn bytes_method_capitalize(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
             }
         })
         .collect();
-    Ok(new_bytes_like(args[0], &out))
+    Ok(new_bytes_like(w_self, &out))
 }
 
 /// `bytes.swapcase` — ASCII: swap the case of each cased byte.
-fn bytes_method_swapcase(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    bytes_require_no_args(args, "swapcase")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) }.to_vec();
+#[majit_macros::dont_look_inside]
+fn bytes_swapcase(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) }.to_vec();
     let out: Vec<u8> = data
         .iter()
         .map(|&b| {
@@ -31171,16 +31388,41 @@ fn bytes_method_swapcase(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
             }
         })
         .collect();
-    Ok(new_bytes_like(args[0], &out))
+    Ok(new_bytes_like(w_self, &out))
+}
+
+/// `stringmethods.py descr_removeprefix`.
+fn bytes_removeprefix(
+    w_self: PyObjectRef,
+    w_prefix: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::bytesobject::is_bytes(w_self) } || !is_exact_bytes(w_prefix) {
+        return bytes_removeprefix_buffer(w_self, w_prefix);
+    }
+    let length = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64;
+    let affix = unsafe { pyre_object::bytesobject::w_bytes_len(w_prefix) } as i64;
+    if !pyre_object::lowlevel_string::ll_startswith_bounds(
+        unsafe { bytes_value(w_self) },
+        unsafe { bytes_value(w_prefix) },
+        0,
+        length,
+    ) {
+        return bytes_result_unchanged(w_self);
+    }
+    bytes_sliced(w_self, affix, length)
 }
 
 /// `bytes.removeprefix` — drop a leading bytes-like prefix if present.
-fn bytes_method_removeprefix(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[majit_macros::dont_look_inside]
+fn bytes_removeprefix_buffer(
+    w_self: PyObjectRef,
+    w_prefix: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     // Cuts allocate, so pin the receiver and prefix first and copy their
     // payloads off. `descr_removeprefix`: `prefix = self._op_val(space,
     // w_prefix)` then `selfval = self._val(space)`.
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_prefix]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(base);
     let prefix = bytes_buffer_arg(pyre_object::gc_roots::shadow_stack_get(base + 1))?;
     let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
@@ -31195,10 +31437,35 @@ fn bytes_method_removeprefix(args: &[PyObjectRef]) -> Result<PyObjectRef, crate:
     }
 }
 
+/// `stringmethods.py descr_removesuffix`.
+fn bytes_removesuffix(
+    w_self: PyObjectRef,
+    w_suffix: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::bytesobject::is_bytes(w_self) } || !is_exact_bytes(w_suffix) {
+        return bytes_removesuffix_buffer(w_self, w_suffix);
+    }
+    let length = unsafe { pyre_object::bytesobject::w_bytes_len(w_self) } as i64;
+    let affix = unsafe { pyre_object::bytesobject::w_bytes_len(w_suffix) } as i64;
+    if !pyre_object::lowlevel_string::ll_endswith_bounds(
+        unsafe { bytes_value(w_self) },
+        unsafe { bytes_value(w_suffix) },
+        0,
+        length,
+    ) {
+        return bytes_result_unchanged(w_self);
+    }
+    bytes_sliced(w_self, 0, length - affix)
+}
+
 /// `bytes.removesuffix` — drop a trailing bytes-like suffix if present.
-fn bytes_method_removesuffix(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[majit_macros::dont_look_inside]
+fn bytes_removesuffix_buffer(
+    w_self: PyObjectRef,
+    w_suffix: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_suffix]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(base);
     // `descr_removesuffix`: `suffix = self._op_val(space, w_suffix)` then
     // `selfval = self._val(space)`.
@@ -31219,28 +31486,21 @@ fn bytes_method_removesuffix(args: &[PyObjectRef]) -> Result<PyObjectRef, crate:
 /// delete=b'')`: `table` is positional-only, `delete` takes either the
 /// second positional slot or the `delete=` keyword, and an explicit
 /// `delete` must be bytes-like — `None` is not "no deletion".
-fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    // Bound scope: pos-only `self`/`table`, optional `delete` (`PY_NULL` omitted).
-    // Table / delete lookups can snapshot a memoryview, so publish every
-    // bound slot first and copy the receiver payload off the object.
+#[majit_macros::dont_look_inside]
+fn bytes_translate(
+    w_self: PyObjectRef,
+    w_table: PyObjectRef,
+    w_delete: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    // Table / delete lookups can snapshot a memoryview, so publish the
+    // receiver and `delete` first.
     let _roots = pyre_object::gc_roots::push_roots();
-    let n = args.len();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
+    let recv_slot = pyre_object::gc_roots::pin_roots(&[w_self, w_delete]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let table_obj = if n > 1 {
-        pyre_object::gc_roots::shadow_stack_get(recv_slot + 1)
-    } else {
-        pyre_object::PY_NULL
-    };
-    if table_obj.is_null() {
-        return Err(crate::PyError::type_error(
-            "translate() takes at least 1 positional argument (0 given)",
-        ));
-    }
-    let table: Option<Vec<u8>> = if unsafe { pyre_object::is_none(table_obj) } {
+    let table: Option<Vec<u8>> = if unsafe { pyre_object::is_none(w_table) } {
         None
     } else {
-        let t = require_bytes_like(table_obj)?.to_vec();
+        let t = require_bytes_like(w_table)?.to_vec();
         if t.len() != 256 {
             return Err(crate::PyError::value_error(
                 "translation table must be 256 characters long",
@@ -31248,14 +31508,9 @@ fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
         }
         Some(t)
     };
-    let delete_obj = if n > 2 {
-        pyre_object::gc_roots::shadow_stack_get(recv_slot + 2)
-    } else {
-        pyre_object::PY_NULL
-    };
     let mut deleted = [false; 256];
-    if !delete_obj.is_null() {
-        for &b in require_bytes_like(delete_obj)? {
+    if !w_delete.is_null() {
+        for &b in require_bytes_like(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))? {
             deleted[b as usize] = true;
         }
     }
@@ -31271,6 +31526,11 @@ fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             None => b,
         });
     }
+    // [3.15-spec] An exact `bytes` that the translation leaves unchanged is
+    // returned itself; `descr_translate` always builds a new object.
+    if is_exact_bytes(recv()) && out == data {
+        return Ok(recv());
+    }
     Ok(new_bytes_like(recv(), &out))
 }
 
@@ -31279,26 +31539,10 @@ fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
 /// terminators are str-only).  `keepends=True` retains the terminator
 /// on each emitted line, and a trailing terminator does not produce an
 /// extra empty entry.
-fn bytes_method_splitlines(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "splitlines")?;
-    // Bound scope: `self`, `keepends` (`PY_NULL` omitted).
-    // `is_true` on `keepends` can collect; pin the receiver first so the
-    // later `bytes_like_data` / `cut_bytes_like` reads see the forwarded word.
-    let recv = args[0];
-    let keepends_obj = args.get(1).copied().filter(|o| !o.is_null());
+#[majit_macros::dont_look_inside]
+fn bytes_splitlines(w_self: PyObjectRef, keepends: bool) -> Result<PyObjectRef, crate::PyError> {
     let recv_roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = recv_roots.pin_roots(&[recv, keepends_obj.unwrap_or(pyre_object::PY_NULL)]);
-    let keepends = {
-        let o = recv_roots.get(recv_slot + 1);
-        if o.is_null() {
-            false
-        } else {
-            crate::baseobjspace::is_true(o)?
-        }
-    };
-    // The gateway's `unwrap_spec(keepends=bool)` conversion runs before
-    // `descr_splitlines` calls `_val`; observe any bytearray resize performed
-    // by a re-entrant `__bool__`.
+    let recv_slot = recv_roots.pin_roots(&[w_self]);
     // Own the scan bytes before the first cut: `bytes_like_data` borrows the
     // receiver's payload, which a collection may relocate.  The receiver is
     // rooted separately because `cut_bytes_like` preserves its concrete kind
@@ -31333,32 +31577,14 @@ fn bytes_method_splitlines(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
 /// up to the next multiple of `tabsize`, measured from the start of the
 /// current line (the column resets on `\n` / `\r`); a non-positive
 /// `tabsize` drops tabs entirely.
-fn bytes_method_expandtabs(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "expandtabs")?;
-    // Bound scope: `self`, `tabsize` (`PY_NULL` omitted).
+#[majit_macros::dont_look_inside]
+fn bytes_expandtabs(w_self: PyObjectRef, tabsize: i32) -> Result<PyObjectRef, crate::PyError> {
     // [3.14-spec] PyPy `StringMethods.descr_expandtabs` uses
     // `@unwrap_spec(tabsize=int)`, while CPython's `stringlib_expandtabs`
     // clinic wrapper uses `PyLong_AsInt`.  The latter is observable before
-    // the body even for an empty receiver, so narrow through the shared
-    // index-protocol C-int converter here.
-    let w_tabsize = args.get(1).copied().filter(|t| !t.is_null());
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = if let Some(t) = w_tabsize {
-        pyre_object::gc_roots::pin_roots(&[args[0], t])
-    } else {
-        pyre_object::gc_roots::pin_roots(&[args[0]])
-    };
-    let tabsize = i64::from(match w_tabsize {
-        Some(_) => crate::baseobjspace::index_c_int_w(pyre_object::gc_roots::shadow_stack_get(
-            recv_slot + 1,
-        ))?,
-        None => 8,
-    });
-    // `unwrap_spec(tabsize=int)` converts before `descr_expandtabs` calls
-    // `_val`; a re-entrant `__index__` can therefore resize a bytearray and
-    // the method must read the resulting value.
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
+    // the body even for an empty receiver, so `tabsize` is a C int.
+    let tabsize = i64::from(tabsize);
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_self) }.to_vec();
     // `StringMethods.descr_expandtabs`: split at tabs, append the first
     // token, then compute each following indentation from the previous token
     // (back to its last CR/LF).  RPython's builder turns an unsatisfiable
@@ -31410,7 +31636,7 @@ fn bytes_method_expandtabs(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         out.extend_from_slice(tokens[index]);
         index += 1;
     }
-    Ok(new_bytes_like(recv(), &out))
+    Ok(new_bytes_like(w_self, &out))
 }
 
 /// `bytesobject.py:descr_maketrans` — build a 256-byte translation table
@@ -31742,7 +31968,7 @@ pub(crate) fn descr_hex(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
         // `_Py_strhex_impl`'s clinic `int bytes_per_sep` converter reads
         // `__index__`, so a non-index argument is named in the error.
         Some(i) => {
-            crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + i))?
+            crate::builtins::index_ssize_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + i))?
         }
         None => 1,
     };
@@ -32809,44 +33035,65 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     }
 }
 
-/// `space.byte_w` — extract a single byte (`0 <= v < 256`) from an index
-/// argument; an invalid index raises TypeError, an out-of-range value ValueError.
+/// `space.byte_w`: `getindex_w`, then the range `0 <= v < 256`.
 fn bytearray_byte_arg(obj: PyObjectRef) -> Result<u8, crate::PyError> {
-    // byte_w: getindex_w then range-check to [0, 256).
     let value = crate::baseobjspace::getindex_w(obj)?;
     if !(0..=255).contains(&value) {
-        return Err(crate::PyError::value_error("byte must be in range(0, 256)"));
+        return Err(byte_range_error());
     }
     Ok(value as u8)
 }
 
-/// `bytearrayobject.py:descr_append` — append one byte in place.
-fn descr_append(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_exact(args, "append", 1)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(args);
-    unsafe {
-        crate::builtins::bytearray_check_exports(pyre_object::gc_roots::shadow_stack_get(base))?;
-    }
-    let b = bytearray_byte_arg(pyre_object::gc_roots::shadow_stack_get(base + 1))?;
-    let ba = pyre_object::gc_roots::shadow_stack_get(base);
-    unsafe {
-        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(ba);
-        let old_size = vec.len();
-        vec.push(b);
-        pyre_object::bytearrayobject::w_bytearray_sync_alloc(ba, old_size);
-    };
+#[cold]
+#[majit_macros::dont_look_inside]
+fn byte_range_error() -> crate::PyError {
+    crate::PyError::value_error("byte must be in range(0, 256)")
+}
+
+/// `bytearrayobject.py descr_append`.
+#[crate::pyre_function]
+fn bytearray_descr_append(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "append")]
+    w_self: PyObjectRef,
+    w_item: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let mut w_self = w_self;
+    let byte = pyre_object::with_roots!(w_self => bytearray_byte_arg(w_item))?;
+    bytearray_insert_at(w_self, i64::MAX, byte)?;
     Ok(pyre_object::w_none())
+}
+
+/// `data.insert(get_positive_index(where, len(data)), val)`.
+///
+/// [3.15-spec] The exports are checked by the resize
+/// (`bytearray_resize_lock_held`, v3.15.2 Objects/bytearrayobject.c), after the
+/// arguments are converted; `descr_append` calls `_check_exports` first.
+#[majit_macros::dont_look_inside]
+fn bytearray_insert_at(w_self: PyObjectRef, index: i64, byte: u8) -> Result<(), crate::PyError> {
+    unsafe {
+        crate::builtins::bytearray_check_exports(w_self)?;
+        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(w_self);
+        let old_size = vec.len();
+        let len = old_size as i64;
+        let index = if index < 0 { index + len } else { index };
+        vec.insert(index.clamp(0, len) as usize, byte);
+        pyre_object::bytearrayobject::w_bytearray_sync_alloc(w_self, old_size);
+    }
+    Ok(())
 }
 
 /// `bytearrayobject.py:descr_extend` — append a bytes-like object's
 /// bytes, or each integer yielded by an iterable.
-fn bytearray_method_extend(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_exact(args, "extend", 1)?;
+#[majit_macros::dont_look_inside]
+fn bytearray_extend(
+    w_self: PyObjectRef,
+    w_iterable: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(args);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_iterable]);
     // Materialize the new bytes before mutating so `x.extend(x)` is safe.
-    // Reload `args[1]` from its pin for every use so a raw `PyObjectRef`
+    // Reload the operand from its pin for every use so a raw `PyObjectRef`
     // local is not live across `type_error_matched` (`shadowstack.py pop_roots`).
     let appended: Vec<u8> = unsafe {
         // bytearrayobject.py:561-569 `makebytearraydata_w` asks for
@@ -32938,82 +33185,79 @@ fn bytearray_method_extend(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
     Ok(pyre_object::w_none())
 }
 
-/// `bytearrayobject.py:descr_insert` — insert one byte before `index`,
-/// clamping out-of-range indices (negative counts from the end).
-fn bytearray_method_insert(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_exact_unpack(args, "insert", 2)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1], args[2]]);
+/// `bytearrayobject.py descr_extend`.
+#[crate::pyre_function]
+fn bytearray_descr_extend(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "extend")]
+    w_self: PyObjectRef,
+    w_iterable_of_ints: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    bytearray_extend(w_self, w_iterable_of_ints)
+}
+
+/// `bytearrayobject.py descr_insert`.
+#[crate::pyre_function]
+fn bytearray_descr_insert(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "insert")]
+    w_self: PyObjectRef,
+    index: PyIndexSsize,
+    w_item: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let mut w_self = w_self;
+    let byte = pyre_object::with_roots!(w_self => bytearray_byte_arg(w_item))?;
+    bytearray_insert_at(w_self, index, byte)?;
+    Ok(pyre_object::w_none())
+}
+
+/// `bytearrayobject.py descr_remove`.
+#[crate::pyre_function]
+fn bytearray_descr_remove(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "remove")]
+    w_self: PyObjectRef,
+    w_value: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let mut w_self = w_self;
+    let byte = pyre_object::with_roots!(w_self => bytearray_byte_arg(w_value))?;
+    bytearray_remove_byte(w_self, byte)?;
+    Ok(pyre_object::w_none())
+}
+
+/// `del _data[index]` of the first `byte`. The exports are checked by the
+/// resize, as in [`bytearray_insert_at`].
+#[majit_macros::dont_look_inside]
+fn bytearray_remove_byte(w_self: PyObjectRef, byte: u8) -> Result<(), crate::PyError> {
     unsafe {
-        crate::builtins::bytearray_check_exports(pyre_object::gc_roots::shadow_stack_get(base))?
-    };
-    let index = crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(base + 1))?;
-    let b = bytearray_byte_arg(pyre_object::gc_roots::shadow_stack_get(base + 2))?;
-    unsafe {
-        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(
-            pyre_object::gc_roots::shadow_stack_get(base),
-        );
+        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(w_self);
+        let Some(pos) = vec.iter().position(|&x| x == byte) else {
+            return Err(crate::PyError::value_error("value not found in bytearray"));
+        };
+        crate::builtins::bytearray_check_exports(w_self)?;
         let old_size = vec.len();
-        let len = vec.len() as i64;
-        let i = if index < 0 { index + len } else { index };
-        vec.insert(i.clamp(0, len) as usize, b);
-        pyre_object::bytearrayobject::w_bytearray_sync_alloc(
-            pyre_object::gc_roots::shadow_stack_get(base),
-            old_size,
-        );
+        vec.remove(pos);
+        pyre_object::bytearrayobject::w_bytearray_sync_alloc(w_self, old_size);
     }
-    Ok(pyre_object::w_none())
+    Ok(())
 }
 
-/// `bytearrayobject.py:descr_remove` — remove the first byte equal to
-/// `value`; ValueError when absent.
-fn bytearray_method_remove(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::arity_exact(args, "remove", 1)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(args);
-    unsafe {
-        crate::builtins::bytearray_check_exports(pyre_object::gc_roots::shadow_stack_get(base))?;
-    }
-    let b = bytearray_byte_arg(pyre_object::gc_roots::shadow_stack_get(base + 1))?;
-    let ba = pyre_object::gc_roots::shadow_stack_get(base);
-    unsafe {
-        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(ba);
-        match vec.iter().position(|&x| x == b) {
-            Some(pos) => {
-                let old_size = vec.len();
-                vec.remove(pos);
-                pyre_object::bytearrayobject::w_bytearray_sync_alloc(ba, old_size);
-            }
-            None => {
-                return Err(crate::PyError::value_error("value not found in bytearray"));
-            }
-        };
-    }
-    Ok(pyre_object::w_none())
+/// `bytearrayobject.py descr_pop`. `space.int_w(w_idx)` precedes the check for
+/// an empty receiver.
+#[crate::pyre_function]
+fn bytearray_descr_pop(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "pop")] w_self: PyObjectRef,
+    #[default(-1i64)] index: PyIndexSsize,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(pyre_object::w_int_new(bytearray_pop_at(w_self, index)?))
 }
 
-/// `bytearrayobject.py:descr_pop` — remove and return the byte at
-/// `index` (default last); IndexError when empty or out of range.
-fn bytearray_method_pop(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "pop")?;
-    crate::type_methods::arity_at_most(args, "pop", 1)?;
-    // `space_index_w` runs `__index__`. Root the gateway copies and reload
-    // the receiver after, matching `bytearray_method_insert`.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(base);
+/// `self._data.pop(self._fixindex(index))`.
+#[majit_macros::dont_look_inside]
+fn bytearray_pop_at(w_self: PyObjectRef, index: i64) -> Result<i64, crate::PyError> {
     unsafe {
-        crate::builtins::bytearray_check_exports(recv())?;
-        // `w_idx=WrappedDefault(-1)` supplies the default only for an omitted
-        // argument; a supplied `None` reaches `space.int_w` and is refused
-        // there.  That read precedes the empty-receiver check, and it can run
-        // user code, so it also has to precede taking the storage borrow.
-        let index = if args.len() > 1 {
-            crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(base + 1))?
-        } else {
-            -1
-        };
-        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(recv());
+        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(w_self);
         let len = vec.len() as i64;
         if len == 0 {
             return Err(crate::PyError::new(
@@ -33021,25 +33265,33 @@ fn bytearray_method_pop(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
                 "pop from empty bytearray",
             ));
         }
-        let i = if index < 0 { index + len } else { index };
-        if i < 0 || i >= len {
+        let index = if index < 0 { index + len } else { index };
+        if index < 0 || index >= len {
             return Err(crate::PyError::new(
                 crate::PyErrorKind::IndexError,
                 "pop index out of range",
             ));
         }
-        let value = vec.remove(i as usize);
-        pyre_object::bytearrayobject::w_bytearray_sync_alloc(recv(), len as usize);
-        Ok(pyre_object::w_int_new(value as i64))
+        crate::builtins::bytearray_check_exports(w_self)?;
+        let value = vec.remove(index as usize);
+        pyre_object::bytearrayobject::w_bytearray_sync_alloc(w_self, len as usize);
+        Ok(i64::from(value))
     }
 }
 
-/// `bytearrayobject.py:descr_reverse` — reverse the bytes in place.
-fn descr_reverse(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "reverse")?;
-    crate::type_methods::arity_no_args(args, "reverse")?;
-    unsafe { pyre_object::bytearrayobject::w_bytearray_vec_mut(args[0]).reverse() };
+/// `bytearrayobject.py descr_reverse`.
+#[crate::pyre_function]
+fn bytearray_descr_reverse(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "reverse")]
+    w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    bytearray_reverse(w_self);
     Ok(pyre_object::w_none())
+}
+
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytearray_reverse(w_self: PyObjectRef) {
+    unsafe { pyre_object::bytearrayobject::w_bytearray_vec_mut(w_self) }.reverse();
 }
 
 /// `bytearray_take_bytes_impl` — take the first *n* bytes (or all, when *n*
@@ -33129,26 +33381,42 @@ fn bytearray_method_take_bytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crat
     Ok(pyre_object::bytesobject::w_bytes_from_bytes(&taken))
 }
 
-/// `bytearrayobject.py:descr_clear` — empty the bytearray in place.
-fn descr_clear(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "clear")?;
-    crate::type_methods::arity_no_args(args, "clear")?;
-    unsafe { crate::builtins::bytearray_check_exports(args[0])? };
-    unsafe {
-        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(args[0]);
-        let old_size = vec.len();
-        vec.clear();
-        pyre_object::bytearrayobject::w_bytearray_sync_alloc(args[0], old_size);
-    };
+/// `bytearrayobject.py descr_clear`.
+#[crate::pyre_function]
+fn bytearray_descr_clear(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "clear")]
+    w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    // An empty bytearray is not resized.
+    if unsafe { pyre_object::bytearrayobject::w_bytearray_len(w_self) } != 0 {
+        unsafe { crate::builtins::bytearray_check_exports(w_self) }?;
+        bytearray_clear(w_self);
+    }
     Ok(pyre_object::w_none())
 }
 
-/// `bytearrayobject.py:descr_copy` — return a new bytearray with the
-/// same bytes.
-fn bytearray_method_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_receiver(args, "copy")?;
-    crate::type_methods::arity_no_args(args, "copy")?;
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(args[0]) }.to_vec();
+#[majit_macros::dont_look_inside_cannot_raise]
+fn bytearray_clear(w_self: PyObjectRef) {
+    unsafe {
+        let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(w_self);
+        let old_size = vec.len();
+        vec.clear();
+        pyre_object::bytearrayobject::w_bytearray_sync_alloc(w_self, old_size);
+    }
+}
+
+/// `bytearrayobject.py descr_copy`.
+#[crate::pyre_function]
+fn bytearray_descr_copy(
+    #[receiver(pyre_object::bytearrayobject::is_bytearray, "bytearray", "copy")]
+    w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    bytearray_copy(w_self)
+}
+
+#[majit_macros::dont_look_inside]
+fn bytearray_copy(w_self: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let data = unsafe { pyre_object::bytearrayobject::w_bytearray_data(w_self) }.to_vec();
     Ok(pyre_object::bytearrayobject::w_bytearray_from_bytes(&data))
 }
 
@@ -33326,7 +33594,7 @@ fn bytearray_descr_resize(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     crate::type_methods::arity_slot(args, 1)?;
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-    let size = crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(base + 1))?;
+    let size = crate::builtins::index_ssize_w(pyre_object::gc_roots::shadow_stack_get(base + 1))?;
     if size < 0 {
         return Err(crate::PyError::value_error(format!(
             "Can only resize to positive sizes, got {size}"
@@ -33521,20 +33789,7 @@ fn init_bytearray_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "decode",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "decode",
-                    descr_decode,
-                    crate::gateway::Signature::new(
-                        vec!["self", "encoding", "errors"],
-                        None,
-                        None,
-                        0,
-                        1,
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "decode", bytearray_descr_decode)
         )
     };
     // The scalar-returning read-only methods (int / bool results) read
@@ -33544,105 +33799,105 @@ fn init_bytearray_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "find",
-            make_builtin_function("find", bytes_method_find)
+            crate::interp2app!(method "find", bytearray_descr_find)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rfind",
-            make_builtin_function("rfind", bytes_method_rfind)
+            crate::interp2app!(method "rfind", bytearray_descr_rfind)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "index",
-            make_builtin_function("index", bytes_method_index)
+            crate::interp2app!(method "index", bytearray_descr_index)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rindex",
-            make_builtin_function("rindex", bytes_method_rindex)
+            crate::interp2app!(method "rindex", bytearray_descr_rindex)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "count",
-            make_builtin_function("count", bytes_method_count)
+            crate::interp2app!(method "count", bytearray_descr_count)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "startswith",
-            make_builtin_function("startswith", bytes_method_startswith)
+            crate::interp2app!(method "startswith", bytearray_descr_startswith)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "endswith",
-            make_builtin_function("endswith", bytes_method_endswith)
+            crate::interp2app!(method "endswith", bytearray_descr_endswith)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isdigit",
-            make_builtin_function("isdigit", bytes_method_isdigit)
+            crate::interp2app!(method "isdigit", bytearray_descr_isdigit)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isalpha",
-            make_builtin_function("isalpha", bytes_method_isalpha)
+            crate::interp2app!(method "isalpha", bytearray_descr_isalpha)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isalnum",
-            make_builtin_function("isalnum", bytes_method_isalnum)
+            crate::interp2app!(method "isalnum", bytearray_descr_isalnum)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isspace",
-            make_builtin_function("isspace", bytes_method_isspace)
+            crate::interp2app!(method "isspace", bytearray_descr_isspace)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isascii",
-            make_builtin_function("isascii", descr_isascii)
+            crate::interp2app!(method "isascii", bytearray_descr_isascii)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "isupper",
-            make_builtin_function("isupper", bytes_method_isupper)
+            crate::interp2app!(method "isupper", bytearray_descr_isupper)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "islower",
-            make_builtin_function("islower", bytes_method_islower)
+            crate::interp2app!(method "islower", bytearray_descr_islower)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "istitle",
-            make_builtin_function("istitle", bytes_method_istitle)
+            crate::interp2app!(method "istitle", bytearray_descr_istitle)
         )
     };
     unsafe {
@@ -33704,247 +33959,168 @@ fn init_bytearray_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "translate",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "translate",
-                    bytes_method_translate,
-                    crate::gateway::Signature::new(
-                        vec!["self", "table", "delete"],
-                        None,
-                        None,
-                        0,
-                        2
-                    ),
-                ),
-                1,
-            )
+            crate::interp2app!(method "translate", bytearray_descr_translate)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "upper",
-            make_builtin_function("upper", bytes_method_upper)
+            crate::interp2app!(method "upper", bytearray_descr_upper)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "lower",
-            make_builtin_function("lower", descr_lower)
+            crate::interp2app!(method "lower", bytearray_descr_lower)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "strip",
-            make_builtin_function("strip", bytes_method_strip)
+            crate::interp2app!(method "strip", bytearray_descr_strip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "lstrip",
-            make_builtin_function("lstrip", bytes_method_lstrip)
+            crate::interp2app!(method "lstrip", bytearray_descr_lstrip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rstrip",
-            make_builtin_function("rstrip", bytes_method_rstrip)
+            crate::interp2app!(method "rstrip", bytearray_descr_rstrip)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "replace",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "replace",
-                    bytes_method_replace,
-                    crate::gateway::Signature::new(
-                        vec!["self", "old", "new", "count"],
-                        None,
-                        None,
-                        0,
-                        3,
-                    ),
-                ),
-                1,
-            )
+            crate::interp2app!(method "replace", bytearray_descr_replace)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "split",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "split",
-                    bytes_method_split,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "maxsplit"],
-                        None,
-                        None,
-                        0,
-                        1
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "split", bytearray_descr_split)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rsplit",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "rsplit",
-                    bytes_method_rsplit,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "maxsplit"],
-                        None,
-                        None,
-                        0,
-                        1
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "rsplit", bytearray_descr_rsplit)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "splitlines",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "splitlines",
-                    bytes_method_splitlines,
-                    crate::gateway::Signature::new(vec!["self", "keepends"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "splitlines", bytearray_descr_splitlines)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "join",
-            make_builtin_function("join", bytes_method_join)
+            crate::interp2app!(method "join", bytearray_descr_join)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "partition",
-            make_builtin_function("partition", bytes_method_partition)
+            crate::interp2app!(method "partition", bytearray_descr_partition)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rpartition",
-            make_builtin_function("rpartition", bytes_method_rpartition)
+            crate::interp2app!(method "rpartition", bytearray_descr_rpartition)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "title",
-            make_builtin_function("title", bytes_method_title)
+            crate::interp2app!(method "title", bytearray_descr_title)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "capitalize",
-            make_builtin_function("capitalize", bytes_method_capitalize)
+            crate::interp2app!(method "capitalize", bytearray_descr_capitalize)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "swapcase",
-            make_builtin_function("swapcase", bytes_method_swapcase)
+            crate::interp2app!(method "swapcase", bytearray_descr_swapcase)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "removeprefix",
-            make_builtin_function_with_arity("removeprefix", bytes_method_removeprefix, 2)
+            crate::interp2app!(method "removeprefix", bytearray_descr_removeprefix)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "removesuffix",
-            make_builtin_function_with_arity("removesuffix", bytes_method_removesuffix, 2)
+            crate::interp2app!(method "removesuffix", bytearray_descr_removesuffix)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "ljust",
-            make_builtin_function("ljust", bytes_method_ljust)
+            crate::interp2app!(method "ljust", bytearray_descr_ljust)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "rjust",
-            make_builtin_function("rjust", bytes_method_rjust)
+            crate::interp2app!(method "rjust", bytearray_descr_rjust)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "center",
-            make_builtin_function("center", bytes_method_center)
+            crate::interp2app!(method "center", bytearray_descr_center)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "zfill",
-            make_builtin_function("zfill", bytes_method_zfill)
+            crate::interp2app!(method "zfill", bytearray_descr_zfill)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "expandtabs",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "expandtabs",
-                    bytes_method_expandtabs,
-                    crate::gateway::Signature::new(vec!["self", "tabsize"], None, None, 0, 1),
-                ),
-                1,
-            )
+            crate::interp2app!(method "expandtabs", bytearray_descr_expandtabs)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "hex",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "hex",
-                    descr_hex,
-                    crate::gateway::Signature::new(
-                        vec!["self", "sep", "bytes_per_sep"],
-                        None,
-                        None,
-                        0,
-                        1,
-                    ),
-                ),
-                2,
-            )
+            crate::interp2app!(method "hex", bytearray_descr_hex)
         )
     };
     unsafe {
@@ -33977,56 +34153,56 @@ fn init_bytearray_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "append",
-            make_builtin_function("append", descr_append)
+            crate::interp2app!(method "append", bytearray_descr_append)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "extend",
-            make_builtin_function("extend", bytearray_method_extend)
+            crate::interp2app!(method "extend", bytearray_descr_extend)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "insert",
-            make_builtin_function("insert", bytearray_method_insert)
+            crate::interp2app!(method "insert", bytearray_descr_insert)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "remove",
-            make_builtin_function("remove", bytearray_method_remove)
+            crate::interp2app!(method "remove", bytearray_descr_remove)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "pop",
-            make_builtin_function("pop", bytearray_method_pop)
+            crate::interp2app!(method "pop", bytearray_descr_pop)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "reverse",
-            make_builtin_function("reverse", descr_reverse)
+            crate::interp2app!(method "reverse", bytearray_descr_reverse)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "clear",
-            make_builtin_function("clear", descr_clear)
+            crate::interp2app!(method "clear", bytearray_descr_clear)
         )
     };
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "copy",
-            make_builtin_function("copy", bytearray_method_copy)
+            crate::interp2app!(method "copy", bytearray_descr_copy)
         )
     };
     unsafe {
@@ -34496,11 +34672,7 @@ fn setlike_descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     if unsafe { pyre_object::is_exact_type(args[0], &pyre_object::setobject::FROZENSET_TYPE) } {
         return Ok(args[0]);
     }
-    let copied = set_copy_real(args[0]);
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && copied.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
-    Ok(copied)
+    set_copy_real(args[0])
 }
 
 macro_rules! setlike_wrapper_gateways {
@@ -35163,10 +35335,7 @@ pub fn set_method_union(
     // run a user `__hash__` answers a pre-move address.
     let _roots = pyre_object::gc_roots::push_roots();
     let operand_base = pyre_object::gc_roots::pin_roots(args);
-    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(operand_base));
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && result.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
+    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(operand_base))?;
     let result_slot = pyre_object::gc_roots::publish_roots(&[result]);
     pyre_object::gc_roots::normalize_roots(operand_base, args.len() + 1);
     for index in 1..args.len() {
@@ -35180,34 +35349,15 @@ pub fn set_method_union(
 
 /// A clone of the set, keeping the digest each element was stored under.
 ///
-/// `setobject.py W_BaseSetObject.copy_real` — "returns a clone of the
-/// set; frozensets storages are also copied". The clone keeps self's class, so
+/// `setobject.py W_BaseSetObject.copy_real` — clones storage before allocating
+/// the destination set (`AbstractUnwrappedSetStrategy.copy_real` /
+/// `EmptySetStrategy.copy_real`). The clone keeps self's base type, so
 /// `frozenset.union` stays a frozenset.
-fn set_copy_real(w_set: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let src_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_set);
-    unsafe {
-        let result = if pyre_object::is_frozenset(pyre_object::gc_roots::shadow_stack_get(src_slot))
-        {
-            pyre_object::w_frozenset_new()
-        } else {
-            pyre_object::w_set_new()
-        };
-        if result.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return pyre_object::PY_NULL;
-        }
-        let result_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(result);
-        pyre_object::w_set_copy_storage_from(
-            pyre_object::gc_roots::shadow_stack_get(result_slot),
-            pyre_object::gc_roots::shadow_stack_get(src_slot),
-        );
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return pyre_object::PY_NULL;
-        }
-        pyre_object::gc_roots::shadow_stack_get(result_slot)
-    }
+fn set_copy_real(
+    w_set: pyre_object::PyObjectRef,
+) -> Result<pyre_object::PyObjectRef, crate::PyError> {
+    unsafe { pyre_object::w_set_copy_real(w_set) }
+        .map_err(crate::baseobjspace::map_set_update_error)
 }
 
 /// Build a set holding `w_iterable`'s elements.
@@ -35425,10 +35575,7 @@ pub fn set_method_difference(
     // copy cannot move a tail argument.
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(args);
-    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(base));
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && result.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
+    let result = set_copy_real(pyre_object::gc_roots::shadow_stack_get(base))?;
     let result_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(result);
     let mut first_slot = base + 1;

@@ -29,6 +29,8 @@ pub struct RawBuffer {
 pub enum InvalidRawOperation {
     InvalidRawWrite(InvalidRawWrite),
     InvalidRawRead(InvalidRawRead),
+    /// info.py RawBufferPtrInfo.getitem_raw / setitem_raw when not virtual.
+    NotVirtual,
 }
 
 /// rawbuffer.py `InvalidRawWrite`.

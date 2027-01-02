@@ -1321,7 +1321,7 @@ pub fn materialize_bridge_virtual(
             // resume.py: ResumeDataBoxReader.allocate_raw_buffer →
             //   execute_and_record_varargs(rop.CALL_I, [ConstInt(func), ConstInt(size)], calldescr)
             let func_ref = ctx.const_int(*func);
-            let size_ref = ctx.const_int(*size as i64);
+            let size_ref = ctx.const_int(*size);
             // resume.py allocate_raw_buffer: calldescr comes from the shared
             // callinfocollection, not a freshly minted synthetic descr. The
             // func is NOT taken from callinfo_for_oopspec (resume.py:1127-1130:

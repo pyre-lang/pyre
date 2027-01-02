@@ -28,6 +28,7 @@ pub mod nonconst;
 pub mod objectmodel;
 pub mod rarithmetic;
 pub mod rbigint;
+pub mod rcomplex;
 #[cfg(any(unix, windows))]
 pub mod rdynload;
 pub mod rffi;
@@ -67,6 +68,7 @@ pub mod rwin32;
 #[cfg(target_os = "windows")]
 #[allow(non_snake_case)]
 pub mod rwin32file;
+pub mod special_value;
 
 /// `lltype.malloc(T, flavor='gc')` (`rpython/rtyper/lltypesystem/lltype.py`)
 /// while no GC owns the heap: a host block with a zeroed header, which no

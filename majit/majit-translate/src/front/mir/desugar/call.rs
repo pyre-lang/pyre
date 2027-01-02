@@ -13986,6 +13986,13 @@ impl<'a> Lowering<'a> {
         self.string_return_classes = Some(classes);
     }
 
+    pub(in crate::front::mir) fn set_defining_crate_body_cache(
+        &mut self,
+        cache: &'a std::cell::RefCell<Vec<u8>>,
+    ) {
+        self.defining_crate_body_cache = Some(cache);
+    }
+
     pub(in crate::front::mir) fn set_spec_body(&mut self) {
         self.spec_body = true;
     }
@@ -14009,11 +14016,11 @@ impl<'a> Lowering<'a> {
         callee_return_binding: Option<&crate::model::GraphReturnBinding>,
         call_bindings: &crate::front::repr_binding::BindingKey,
     ) -> crate::front::repr_binding::BindingKey {
-        if !look_inside_fds.is_empty() || self.call_names_defining_crate_body(func) {
-            if callee_return_binding.is_some() {
-                return call_bindings.clone();
-            }
+        if callee_return_binding.is_none() || call_bindings.is_all_one() {
             return crate::front::repr_binding::BindingKey::all_one();
+        }
+        if !look_inside_fds.is_empty() || self.call_names_defining_crate_body(func) {
+            return call_bindings.clone();
         }
         crate::front::repr_binding::BindingKey::all_one()
     }
@@ -14034,17 +14041,33 @@ impl<'a> Lowering<'a> {
         else {
             return false;
         };
+        let idx = *id as usize;
+        if let Some(cache) = self.defining_crate_body_cache
+            && let Some(&cached) = cache.borrow().get(idx)
+            && cached != 0
+        {
+            return cached == 2;
+        }
         let Some(fd) = self.llbc.fn_by_id(*id) else {
             return false;
         };
-        if self.spec_graph_refused(fd) {
-            return false;
+        let defining = if self.spec_graph_refused(fd) {
+            false
+        } else {
+            let path = fd.item_meta.name_path_str();
+            let mut found = false;
+            cross.with_crates(&mut |crates| {
+                found = self.unique_defining_spec_fun(crates, path).is_ok();
+            });
+            found
+        };
+        if let Some(cache) = self.defining_crate_body_cache {
+            let mut c = cache.borrow_mut();
+            if idx >= c.len() {
+                c.resize(idx + 1, 0);
+            }
+            c[idx] = if defining { 2 } else { 1 };
         }
-        let path = fd.item_meta.name_path();
-        let mut defining = false;
-        cross.with_crates(&mut |crates| {
-            defining = self.unique_defining_spec_fun(crates, &path).is_ok();
-        });
         defining
     }
 

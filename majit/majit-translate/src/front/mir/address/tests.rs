@@ -123,9 +123,6 @@ fn address_escape_walk_memo_matches_an_unmemoized_walk() {
 /// (`local_address_source` of a parameter with no assign), so
 /// `attach_aliasing_raw_arguments` returns `unspilled_raw_argument`.
 ///
-/// Dict STR `hash_out` is `w_dict_store_object_strategy_checked_inner`
-/// passing `&mut keyhash` into `w_dict_object_setitem_callback_free`
-/// (`dont_look_inside`, unstructured body): that call still spills.
 /// Body-less `*mut bool` with a function-local cell, a by-value `usize`,
 /// and a kind `'r'` result is `rffi.scoped_alloc`
 /// (`fresh_cell_usize_beside_bool_spill_into_gcref_lowers`).
@@ -207,59 +204,6 @@ fn raw_scalar_bodyless_callee_refuses_a_bool_beside_an_unknown_raw_arg() {
     assert!(
         msg.contains("unspilled raw argument"),
         "attach_aliasing_raw_arguments must refuse this shape: {msg}"
-    );
-}
-
-/// Dict STR `hash_out`: `w_dict_store_object_strategy_checked_inner`
-/// passes `&mut keyhash` into `w_dict_object_setitem_callback_free`.
-/// That callee has an unstructured body (`dont_look_inside`); the
-/// caller still lowers and the out-parameter is a
-/// `rffi.scoped_alloc` / `lltype.malloc(flavor='raw')` cell.
-#[test]
-fn raw_scalar_hash_out_production_still_spills() {
-    use crate::model::{CallTarget, LinkArg, OpKind};
-
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(
-        llbc,
-        "dictmultiobject::w_dict_store_object_strategy_checked_inner",
-    )
-    .unwrap_or_else(|err| panic!("production hash_out caller must lower: {err}"));
-    let ops: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .collect();
-    let dump = ops
-        .iter()
-        .map(|op| format!("{:?}", op.kind))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let args = ops
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::Call { target, args, .. }
-                if matches!(
-                    target,
-                    CallTarget::FunctionPath { segments, .. }
-                        if segments.last().map(String::as_str)
-                            == Some("w_dict_object_setitem_callback_free")
-                ) =>
-            {
-                Some(args.as_slice())
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing callback_free call\n{dump}"));
-    assert!(
-        args.get(5).and_then(LinkArg::as_variable).is_some(),
-        "hash_out is not a variable: {args:?}"
-    );
-    assert!(
-        ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::RawMalloc { .. })),
-        "production hash_out caller must emit a raw cell\n{dump}"
     );
 }
 

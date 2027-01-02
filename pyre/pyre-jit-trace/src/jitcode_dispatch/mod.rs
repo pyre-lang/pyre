@@ -977,11 +977,11 @@ pub struct WalkSession {
     /// `aborted_tracing` captured, so a single-frame adopt of the caller
     /// declines into entry replay.
     pub crossed_inline_subwalk: bool,
-    /// Raw buffers freed inside a subwalk that did not allocate them. Each
+    /// Raw buffers written or freed inside a subwalk that did not allocate them. Each
     /// is one counted effect, since that subwalk alone cannot run again. A
     /// subwalk that completes takes back the ones its caller's own region
-    /// allocated (`settle_raw_frees_of_completed_subwalk`).
-    pub raw_frees_below_floor: Vec<OpRef>,
+    /// allocated (`settle_raw_effects_of_completed_subwalk`).
+    pub raw_effects_below_floor: Vec<OpRef>,
     /// The frame box of a portal call being executed for its caller, with
     /// the `jit.virtual_ref` box `pyframe.py execute_frame`'s `ec.enter`
     /// recorded for it.  `record_walker_loop_callee_portal_call` sets it for
@@ -1155,7 +1155,7 @@ impl Default for WalkSession {
             root_debug_merge_point_py_pc: None,
             abort_in_subwalk: false,
             crossed_inline_subwalk: false,
-            raw_frees_below_floor: Vec::new(),
+            raw_effects_below_floor: Vec::new(),
             portal_call_frame: None,
             trace_too_long: false,
             keep_recording_too_long_tallied: false,
@@ -9952,7 +9952,10 @@ pub(crate) fn call_result_slot(
     )
 }
 
-impl InlineParentFrame {
+impl InlineParentFrameData {
+    /// MIFrame.setup_call keeps the caller's live banks. Install them before
+    /// sharing the pause so initialization never invokes the copy-on-write
+    /// and snapshot invalidation reserved for a resumed frame.
     #[inline]
     fn attach_live_caller(
         mut self,
@@ -9960,14 +9963,16 @@ impl InlineParentFrame {
         registers_i: &RegisterBank,
         registers_f: &RegisterBank,
         frame_state: &WalkFrameState,
-    ) -> Self {
+    ) -> InlineParentFrame {
         self.registers_r = Some(registers_r.clone());
         self.registers_i = Some(registers_i.clone());
         self.registers_f = Some(registers_f.clone());
         self.frame_state = Some(frame_state.clone());
-        self
+        InlineParentFrame::from(self)
     }
+}
 
+impl InlineParentFrame {
     /// Same paused `MIFrame` image (`WalkFrameState::ptr_eq`).
     ///
     /// `helper_activation_already_on_framestack` / `attach_live_caller`
@@ -10668,37 +10673,26 @@ enum BridgeIterJournalEntry {
 }
 
 thread_local! {
-    /// Undo log for the walked region's eagerly executed list stores:
-    /// `(list, key, displaced_value)` triples pushed by the `STORE_SUBSCR`
-    /// specializations before they mutate the list.  Upstream executes
+    /// Ordered undo log for the walked region's eagerly executed list
+    /// effects, pushed before they mutate the list.  Upstream executes
     /// every traced operation concretely (pyjitpl.py
     /// execute_and_record) and never re-runs the traced region, so the
-    /// walker applies the store at trace time too.  Pyre's transitional
+    /// walker applies the effect at trace time too.  Pyre's transitional
     /// non-commit paths instead RE-RUN the region (the legacy
-    /// replay-from-snapshot), which would re-apply the store against the
-    /// already-mutated heap (a swap re-reads its own output and swaps
-    /// back) — so a walk that does not commit its end state
+    /// replay-from-snapshot), which would re-apply the effect against the
+    /// already-mutated heap — so a walk that does not commit its end state
     /// (`flush_walk_end_state_to_frame`) rolls these entries back in
     /// reverse order, restoring the pre-walk heap the replay expects.  A
     /// committing walk drops the log (the mutation is already applied,
-    /// exactly once).  Dies with the replay paths.  Entries are GC roots
-    /// via [`fbw_store_journal_root_walker`].
-    static FBW_STORE_JOURNAL: std::cell::RefCell<Vec<[pyre_object::PyObjectRef; 3]>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-
-    /// Ordered undo log for eagerly executed list effects. Same transitional
-    /// rationale as [`FBW_STORE_JOURNAL`]: a committing walk drops the log;
-    /// a non-commit walk replays it in reverse push order so several appends
-    /// restore the exact pre-walk list state. Dies with the legacy replay
-    /// paths. Entries' list refs are GC roots via
-    /// [`fbw_store_journal_root_walker`].
+    /// exactly once).  Dies with the replay paths.  Entries' list refs are
+    /// GC roots via [`fbw_store_journal_root_walker`].
     static FBW_LIST_EFFECT_JOURNAL: std::cell::RefCell<Vec<FbwListEffect>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
     /// Undo log for the walked region's eagerly executed module-global
     /// `IntMutableCell` stores: `(cell, intvalue_before)` pairs pushed by the
     /// StoreName/StoreGlobal cell fold before it writes `cell.intvalue` in
-    /// place.  Same rationale as [`FBW_STORE_JOURNAL`] — the walker is the
+    /// place.  Same rationale as [`FBW_LIST_EFFECT_JOURNAL`] — the walker is the
     /// authoritative executor, so a folded store must apply its concrete
     /// effect at walk time (the residual it replaces would have run
     /// `write_cell` via `try_execute_residual_call_via_executor_inner`); a
@@ -10721,7 +10715,7 @@ thread_local! {
     /// from it — advanced, and the replayed tail reports the previous
     /// iteration's data against the next iteration's counters.  Entries restore
     /// the displaced value (or unbind a name the walk created) in reverse push
-    /// order, the way [`FBW_STORE_JOURNAL`] restores list elements.  The
+    /// order, the way [`FBW_LIST_EFFECT_JOURNAL`] rewinds list lengths.  The
     /// displaced value can have lost its only other reference to the store, so
     /// entries are GC roots via [`fbw_store_journal_root_walker`].
     static FBW_NAMESPACE_STORE_JOURNAL: std::cell::RefCell<Vec<FbwNamespaceStore>> =
@@ -10742,7 +10736,7 @@ thread_local! {
     /// applies their concrete effect at walk time
     /// ([`try_walker_lower_exc_info_residual`]) so a following
     /// `get_current_exception` reads the right value.  Same rationale as
-    /// [`FBW_STORE_JOURNAL`]: on a non-commit exit the legacy replay re-runs
+    /// [`FBW_LIST_EFFECT_JOURNAL`]: on a non-commit exit the legacy replay re-runs
     /// the walked region and must find the pre-walk `sys_exc_value`.  Without
     /// this journal an exception that propagates OUT of an except-handler
     /// (the handler body itself raises) aborts the walk BEFORE its paired
@@ -10941,6 +10935,8 @@ enum FbwCellStore {
         size: usize,
         before: Value,
         managed: bool,
+        /// Whether the word is an array item (`setarrayitem_gc`).
+        array_item: bool,
         /// `TracePosition::_count` once the store's op was recorded.  A cut
         /// back past it discards the op, and with it this store
         /// ([`fbw_gc_store_journal_cut`]).
@@ -10994,7 +10990,6 @@ impl FbwNamespaceStore {
 /// [`fbw_state::visit_journalled_frame_roots`], the same helper
 /// [`fbw_state::walk_parked_walk_tls_stack`] calls.
 struct FbwStoreJournalRootArea {
-    stores: *const std::cell::RefCell<Vec<[pyre_object::PyObjectRef; 3]>>,
     list_effects: *const std::cell::RefCell<Vec<FbwListEffect>>,
     cell_stores: *const std::cell::RefCell<Vec<FbwCellStore>>,
     namespace_stores: *const std::cell::RefCell<Vec<FbwNamespaceStore>>,
@@ -11020,7 +11015,6 @@ struct FbwStoreJournalRootArea {
 
 thread_local! {
     static FBW_STORE_JOURNAL_ROOT_AREA: FbwStoreJournalRootArea = FbwStoreJournalRootArea {
-        stores: FBW_STORE_JOURNAL.with(|value| value as *const _),
         list_effects: FBW_LIST_EFFECT_JOURNAL.with(|value| value as *const _),
         cell_stores: FBW_CELL_STORE_JOURNAL.with(|value| value as *const _),
         namespace_stores: FBW_NAMESPACE_STORE_JOURNAL.with(|value| value as *const _),
@@ -11320,12 +11314,6 @@ pub unsafe fn fbw_store_journal_root_walker_area(
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
     let area = unsafe { &*(data as *const FbwStoreJournalRootArea) };
-    let stores = unsafe { &mut *(*area.stores).as_ptr() };
-    for triple in stores.iter_mut() {
-        for slot in triple.iter_mut() {
-            visitor(unsafe { &mut *(slot as *mut pyre_object::PyObjectRef).cast() });
-        }
-    }
     let list_effects = unsafe { &mut *(*area.list_effects).as_ptr() };
     for effect in list_effects.iter_mut() {
         match effect {
@@ -17416,6 +17404,7 @@ fn handle<Sym: WalkSym>(
                     // SAFETY: same contract as the raw_load arm — the walk
                     // executed the residuals that produced `addr`.
                     unsafe { raw_store_int(addr, ad.item_size(), v) };
+                    residual_call::account_raw_store(ctx, base);
                 }
                 _ => {
                     return Err(DispatchError::UnsupportedOpname {
@@ -17461,6 +17450,7 @@ fn handle<Sym: WalkSym>(
                     // SAFETY: same contract as the raw_store_i arm — the walk
                     // executed the residuals that produced `addr`.
                     unsafe { raw_store_float(addr, ad.item_size(), v) };
+                    residual_call::account_raw_store(ctx, base);
                 }
                 _ => {
                     return Err(DispatchError::UnsupportedOpname {

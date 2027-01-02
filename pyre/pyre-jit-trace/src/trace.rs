@@ -6753,7 +6753,7 @@ fn run_perfn_walk<Sym: WalkSym>(
                             "[fbw-end-flush] COMMIT header_pc={header_pc} bridge={} \
                              journal_len={} unjournaled={} outcome={outcome:?}",
                             ctx.is_bridge_trace,
-                            crate::jitcode_dispatch::fbw_store_journal_len(),
+                            crate::jitcode_dispatch::fbw_cell_store_journal_len(),
                             crate::jitcode_dispatch::fbw_has_unjournaled_effect(),
                         );
                     }
@@ -7245,7 +7245,7 @@ fn run_perfn_walk<Sym: WalkSym>(
         eprintln!(
             "[fbw-bridge-epilogue] committed={} store_journal_len={} unjournaled={} outcome={}",
             flush_committed.get(),
-            crate::jitcode_dispatch::fbw_store_journal_len(),
+            crate::jitcode_dispatch::fbw_cell_store_journal_len(),
             crate::jitcode_dispatch::fbw_has_unjournaled_effect(),
             outcome_kind,
         );
@@ -7304,8 +7304,8 @@ fn run_perfn_walk<Sym: WalkSym>(
         }
     }
     let committed = flush_committed.get() || terminate_no_replay || published_abort_continuation;
-    let (jstore, jappend, jcell) = crate::jitcode_dispatch::fbw_journaled_effect_lens();
-    let journaled = jstore + jappend + jcell;
+    let (jappend, jcell) = crate::jitcode_dispatch::fbw_journaled_effect_lens();
+    let journaled = jappend + jcell;
     if committed {
         crate::jitcode_dispatch::fbw_store_journal_commit();
         crate::jitcode_dispatch::fbw_exit_last_instr_commit();
@@ -7410,7 +7410,7 @@ fn run_perfn_walk<Sym: WalkSym>(
             eprintln!(
                 "[fbw-census] end={end} committed={committed} leg={leg} bridge={} \
                  unj_val={unj_val} unj_sym={unj_sym} exec_v={exec_v} exec_mf={exec_mf} \
-                 exec_pl={exec_pl} effects={effects} jstore={jstore} jappend={jappend} \
+                 exec_pl={exec_pl} effects={effects} jappend={jappend} \
                  jcell={jcell} unrecoverable={unrecoverable}{}",
                 is_bridge_trace,
                 cliff.as_deref().unwrap_or(""),
@@ -9161,16 +9161,15 @@ mod tests {
 
     /// `run_perfn_walk` convert-before-rewind: a published abort latch keeps
     /// a store-journal effect; no published continuation rolls it back.
-    fn aborting_walk_list_after_journal(publish: bool) -> i64 {
+    fn aborting_walk_list_len_after_journal(publish: bool) -> usize {
         use crate::jitcode_dispatch::{
-            DispatchError, LatchedSingleFrameBlackhole, fbw_bump_executed_effect,
-            fbw_store_journal_reset, fbw_store_journal_root, relatch_single_frame_blackhole,
-            reset_single_frame_blackhole,
+            DispatchError, LatchedSingleFrameBlackhole, fbw_list_journal_push_append,
+            fbw_store_journal_reset, relatch_single_frame_blackhole, reset_single_frame_blackhole,
         };
         use crate::state::PyreSym;
         use majit_ir::OpRef;
         use pyre_interpreter::{w_code_get_ptr, w_code_new};
-        use pyre_object::{w_int_get_value, w_int_new, w_list_getitem, w_list_new, w_list_setitem};
+        use pyre_object::{w_int_new, w_list_append, w_list_len, w_list_new};
 
         struct WalkTlsCleanup;
         impl Drop for WalkTlsCleanup {
@@ -9238,15 +9237,10 @@ mod tests {
 
         let original = pyre_object::gc_roots::pin_root(w_int_new(10));
         let list = pyre_object::gc_roots::pin_root(w_list_new(vec![original]));
-        let displaced = pyre_object::gc_roots::pin_root(unsafe {
-            w_list_getitem(list, 0).expect("list[0] before store")
-        });
-        let key_box = pyre_object::gc_roots::pin_root(w_int_new(0));
-        let stored = pyre_object::gc_roots::pin_root(w_int_new(99));
-        assert!(unsafe { w_list_setitem(list, 0, stored) });
+        let appended = pyre_object::gc_roots::pin_root(w_int_new(99));
         fbw_store_journal_reset();
-        fbw_store_journal_root(list, key_box, displaced);
-        fbw_bump_executed_effect("store_journal");
+        fbw_list_journal_push_append(list, 1);
+        unsafe { w_list_append(list, appended) };
 
         if publish {
             let latch_jc =
@@ -9295,7 +9289,7 @@ mod tests {
             assert!(!publish, "published continuation needs a live TraceCtx");
         }
 
-        unsafe { w_int_get_value(w_list_getitem(list, 0).expect("list[0] after walk")) }
+        unsafe { w_list_len(list) }
     }
 
     /// The image's words come back at their own indices after the walk rewound
@@ -9344,13 +9338,13 @@ mod tests {
     fn aborting_walk_publish_keeps_store_journal_effects() {
         let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(
-            aborting_walk_list_after_journal(true),
-            99,
+            aborting_walk_list_len_after_journal(true),
+            2,
             "a published abort continuation keeps the store-journal effect"
         );
         assert_eq!(
-            aborting_walk_list_after_journal(false),
-            10,
+            aborting_walk_list_len_after_journal(false),
+            1,
             "without a published continuation the store-journal entry rolls back"
         );
     }
@@ -9390,7 +9384,7 @@ mod tests {
         unsafe {
             assert!(fbw_gc_store_word(obj, 0, 8, Value::Int(99), false));
         }
-        fbw_gc_store_journal_push(obj, 0, 8, Value::Int(10), pre_pos._count + 1);
+        fbw_gc_store_journal_push(obj, 0, 8, Value::Int(10), false, pre_pos._count + 1);
         ctx.set_cut_observer(fbw_gc_store_journal_cut);
 
         let mut sym = PyreSym::new_uninit(OpRef::NONE);
