@@ -406,8 +406,8 @@ pub type GetSetDelFn = fn(PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate
 /// `fget_fn` / `fset_fn` / `fdel_fn` are the interp-level callees
 /// `typedef.py` stores in those slots: `self.fget(self, space, w_obj)` /
 /// `self.fset(self, space, w_obj, w_value)` /
-/// `self.fdel(self, space, w_obj)`. `None` means no interp-level
-/// function; the object slot decides.
+/// `self.fdel(self, space, w_obj)`. The getter and setter still support
+/// object slots. Deletion always calls the wrapper bound at construction.
 #[crate::pyre_class(
     "getset_descriptor",
     type_id = 40,
@@ -419,8 +419,10 @@ pub struct GetSetProperty {
     pub fget: PyObjectRef,
     /// `typedef.py self.fset` — setter callable.
     pub fset: PyObjectRef,
-    /// `typedef.py self.fdel` — deleter callable.
-    pub fdel: PyObjectRef,
+    /// GC-traced environment of the object-backed deletion wrapper only.
+    /// Like typedef.py _make_descr_typecheck_wrapper's captured func,
+    /// this is never consulted to select the deleter at call time.
+    pub(crate) w_del_callable: PyObjectRef,
     /// `typedef.py self.doc` — wrapped docstring.
     pub doc: PyObjectRef,
     /// `typedef.py self.reqcls` — required receiver class for
@@ -456,11 +458,12 @@ pub struct GetSetProperty {
 /// and `jitcode_lower` reads `__MAJIT_IMMUTABLE_FIELDS`.
 #[doc(hidden)]
 #[allow(non_upper_case_globals)]
-pub const _immutable_fields_GetSetProperty: &str = "fget,fset,fdel,fget_fn,fset_fn,fdel_fn";
+pub const _immutable_fields_GetSetProperty: &str =
+    "fget,fset,w_del_callable,fget_fn,fset_fn,fdel_fn";
 
 impl GetSetProperty {
     #[doc(hidden)]
-    pub const __MAJIT_IMMUTABLE_FIELDS: &str = "fget,fset,fdel,fget_fn,fset_fn,fdel_fn";
+    pub const __MAJIT_IMMUTABLE_FIELDS: &str = "fget,fset,w_del_callable,fget_fn,fset_fn,fdel_fn";
 }
 
 /// One stored `fget_fn` / `fset_fn` / `fdel_fn` value, harvested the way
@@ -640,7 +643,7 @@ pub fn w_getset_property_new(
         },
         fget: pyre_object::gc_roots::shadow_stack_get(save),
         fset: pyre_object::gc_roots::shadow_stack_get(save + 1),
-        fdel: pyre_object::gc_roots::shadow_stack_get(save + 2),
+        w_del_callable: pyre_object::gc_roots::shadow_stack_get(save + 2),
         doc: pyre_object::gc_roots::shadow_stack_get(save + 3),
         reqcls: pyre_object::gc_roots::shadow_stack_get(save + 4),
         name: pyre_object::gc_roots::shadow_stack_get(save + 5),
@@ -649,7 +652,7 @@ pub fn w_getset_property_new(
         use_closure,
         fget_fn: None,
         fset_fn: None,
-        fdel_fn: None,
+        fdel_fn: wrap_getset_deleter(pyre_object::gc_roots::shadow_stack_get(save + 2)),
     };
     if raw.is_null() {
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -702,7 +705,7 @@ pub fn w_getset_property_instantiate(
         },
         fget: pyre_object::gc_roots::shadow_stack_get(save),
         fset: pyre_object::gc_roots::shadow_stack_get(save + 1),
-        fdel: pyre_object::gc_roots::shadow_stack_get(save + 2),
+        w_del_callable: pyre_object::gc_roots::shadow_stack_get(save + 2),
         doc: pyre_object::gc_roots::shadow_stack_get(save + 3),
         reqcls: pyre_object::gc_roots::shadow_stack_get(save + 4),
         name: pyre_object::gc_roots::shadow_stack_get(save + 5),
@@ -711,7 +714,7 @@ pub fn w_getset_property_instantiate(
         use_closure,
         fget_fn: None,
         fset_fn: None,
-        fdel_fn: None,
+        fdel_fn: wrap_getset_deleter(pyre_object::gc_roots::shadow_stack_get(save + 2)),
     };
     if raw.is_null() {
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -749,12 +752,22 @@ pub unsafe fn w_getset_get_fset(obj: PyObjectRef) -> PyObjectRef {
     unsafe { (*(obj as *const GetSetProperty)).fset }
 }
 
-/// # Safety
-/// `obj` must point to a valid `GetSetProperty`.
-#[inline]
-pub unsafe fn w_getset_get_fdel(obj: PyObjectRef) -> PyObjectRef {
-    unsafe { (*(obj as *const GetSetProperty)).fdel }
+/// typedef.py GetSetProperty.__init__ binds the wrapper once, before
+/// _init. An absent callable stays absent even for a copied descriptor.
+fn wrap_getset_deleter(callable: PyObjectRef) -> Option<GetSetDelFn> {
+    if callable.is_null() || unsafe { pyre_object::is_none(callable) } {
+        None
+    } else {
+        Some(getset_fdel_function)
+    }
 }
+
+pub(crate) fn getset_fdel_function(w_self: PyObjectRef, w_obj: PyObjectRef) -> crate::PyResult {
+    let callable = unsafe { (*(w_self as *const GetSetProperty)).w_del_callable };
+    crate::call::call_function_impl_result(callable, &[w_self, w_obj])
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FDEL_FUNCTION, Del, getset_fdel_function);
 
 /// # Safety
 /// `obj` must point to a valid `GetSetProperty`.
@@ -16184,59 +16197,54 @@ fn init_getset_descriptor_type(ns: PyObjectRef) {
                     let mut w_self = args[0];
                     let mut w_obj = args[1];
                     unsafe { getset_descr_check(w_self, w_obj) }?;
-                    let fdel_fn = unsafe { (*(w_self as *const GetSetProperty)).fdel_fn };
-                    if fdel_fn.is_none() {
-                        let fdel = read_fdel(w_self);
-                        if fdel.is_null() || unsafe { pyre_object::is_none(fdel) } {
-                            // A delete reaches `getset_set` with a null value, so
-                            // a getset with no setter either refuses as one that
-                            // is not writable...
-                            let fset_present =
-                                unsafe { (*(w_self as *const GetSetProperty)).fset_fn }.is_some()
-                                    || {
-                                        let fset = read_fset(w_self);
-                                        !(fset.is_null() || unsafe { pyre_object::is_none(fset) })
-                                    };
-                            if !fset_present {
-                                return Err(getset_no_accessor(w_self, "writable"));
-                            }
-                            // ...or reports the refusal below.  A setter with a
-                            // NULL-value branch of its own words that branch
-                            // through an `fdel` at its registration, because a
-                            // pyre setter is a builtin called with a real
-                            // argument slice and has no null operand to receive.
-                            // typedef.py GetSetProperty.descr_property_del:
-                            //   raise oefmt(space.w_AttributeError,
-                            //       "cannot delete '%s' attribute of immutable type '%N'",
-                            //       self.name, w_obj)
-                            let name_obj = read_descr_name(w_self);
-                            let name = if !name_obj.is_null()
-                                && unsafe { pyre_object::is_str(name_obj) }
-                            {
+                    let Some(fdel) = (unsafe { (*(w_self as *const GetSetProperty)).fdel_fn })
+                    else {
+                        // A delete reaches `getset_set` with a null value, so
+                        // a getset with no setter either refuses as one that
+                        // is not writable...
+                        let fset_present =
+                            unsafe { (*(w_self as *const GetSetProperty)).fset_fn }.is_some() || {
+                                let fset = read_fset(w_self);
+                                !(fset.is_null() || unsafe { pyre_object::is_none(fset) })
+                            };
+                        if !fset_present {
+                            return Err(getset_no_accessor(w_self, "writable"));
+                        }
+                        // ...or reports the refusal below.  A setter with a
+                        // NULL-value branch of its own words that branch
+                        // through an `fdel` at its registration, because a
+                        // pyre setter is a builtin called with a real
+                        // argument slice and has no null operand to receive.
+                        // typedef.py GetSetProperty.descr_property_del:
+                        //   raise oefmt(space.w_AttributeError,
+                        //       "cannot delete '%s' attribute of immutable type '%N'",
+                        //       self.name, w_obj)
+                        let name_obj = read_descr_name(w_self);
+                        let name =
+                            if !name_obj.is_null() && unsafe { pyre_object::is_str(name_obj) } {
                                 unsafe { pyre_object::w_str_get_value_opt(name_obj) }
                                     .unwrap_or("<generic property>")
                             } else {
                                 "<generic property>"
                             };
-                            // `%N` names a type argument directly — the attribute
-                            // belongs to `w_obj` itself, not to `type(w_obj)`.
-                            let type_name = unsafe {
-                                if pyre_object::is_type(w_obj) {
-                                    pyre_object::w_type_get_name(w_obj).to_string()
-                                } else {
-                                    match crate::typedef::r#type(w_obj) {
-                                        Some(tp) => {
-                                            pyre_object::w_type_get_name(tp.as_ptr()).to_string()
-                                        }
-                                        None => (*(*w_obj).ob_type).name.to_string(),
+                        // `%N` names a type argument directly — the attribute
+                        // belongs to `w_obj` itself, not to `type(w_obj)`.
+                        let type_name = unsafe {
+                            if pyre_object::is_type(w_obj) {
+                                pyre_object::w_type_get_name(w_obj).to_string()
+                            } else {
+                                match crate::typedef::r#type(w_obj) {
+                                    Some(tp) => {
+                                        pyre_object::w_type_get_name(tp.as_ptr()).to_string()
                                     }
+                                    None => (*(*w_obj).ob_type).name.to_string(),
                                 }
-                            };
-                            return Err(crate::PyError::attribute_error(format!(
-                                "cannot delete '{name}' attribute of immutable type '{type_name}'"
-                            )));
-                        }
-                    }
+                            }
+                        };
+                        return Err(crate::PyError::attribute_error(format!(
+                            "cannot delete '{name}' attribute of immutable type '{type_name}'"
+                        )));
+                    };
                     let mut reqcls = read_reqcls(w_self);
                     if !reqcls.is_null()
                         && let Err(e) = crate::baseobjspace::descr_self_interp_w(reqcls, w_obj)
@@ -16246,17 +16254,8 @@ fn init_getset_descriptor_type(ns: PyObjectRef) {
                         }
                         return Err(e);
                     }
-                    let result = match fdel_fn {
-                        Some(fdel) => {
-                            pyre_object::with_roots!(reqcls, w_obj, w_self => fdel(w_self, w_obj))
-                        }
-                        None => {
-                            let fdel = read_fdel(w_self);
-                            pyre_object::with_roots!(reqcls, w_obj, w_self => {
-                                crate::call::call_function_impl_result(fdel, &[w_self, w_obj])
-                            })
-                        }
-                    };
+                    let result =
+                        pyre_object::with_roots!(reqcls, w_obj, w_self => fdel(w_self, w_obj));
                     match result {
                         Ok(_) => Ok(pyre_object::w_none()),
                         Err(e) if e.kind == crate::PyErrorKind::DescrMismatch => {
@@ -41653,13 +41652,6 @@ fn read_fset(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
     unsafe { w_getset_get_fset(descr) }
 }
 
-fn read_fdel(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
-    if descr.is_null() {
-        return pyre_object::PY_NULL;
-    }
-    unsafe { w_getset_get_fdel(descr) }
-}
-
 fn read_descr_name(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
     if descr.is_null() {
         return pyre_object::PY_NULL;
@@ -41749,7 +41741,7 @@ pub(crate) fn copy_for_type(
         w_getset_property_instantiate(
             src.fget,
             src.fset,
-            src.fdel,
+            src.w_del_callable,
             src.doc,
             pyre_object::PY_NULL,
             src.use_closure,
@@ -41760,7 +41752,7 @@ pub(crate) fn copy_for_type(
         let new = w_getset_property_new(
             src.fget,
             src.fset,
-            src.fdel,
+            src.w_del_callable,
             src.doc,
             pyre_object::PY_NULL,
             src.use_closure,
@@ -42346,12 +42338,35 @@ mod tests {
     }
 
     #[test]
+    fn getset_copy_keeps_bound_deleter_and_its_callable() {
+        use pyre_object::*;
+        super::init_typeobjects();
+        let _roots = gc_roots::push_roots();
+        let deleter = crate::make_builtin_function("delete", |args| {
+            assert_eq!(args.len(), 2);
+            Ok(args[1])
+        });
+        let descr = super::w_getset_property_new(
+            PY_NULL, PY_NULL, deleter, PY_NULL, PY_NULL, false, PY_NULL,
+        );
+        let copy = super::copy_for_type(descr, super::w_type());
+        assert!(!copy.is_null());
+        let slot = gc_roots::shadow_stack_len();
+        let _ = gc_roots::pin_root(copy);
+        let fdel = unsafe { (*(copy as *const super::GetSetProperty)).fdel_fn }.unwrap();
+        let obj = w_none();
+        assert_eq!(fdel(gc_roots::shadow_stack_get(slot), obj).unwrap(), obj);
+        assert!(super::wrap_getset_deleter(PY_NULL).is_none());
+        assert!(super::wrap_getset_deleter(w_none()).is_none());
+    }
+
+    #[test]
     fn getset_accessor_descriptors_have_distinct_published_addresses() {
         let mut seen = Vec::new();
         super::for_each_getset_accessor_descriptor(|descr| {
             seen.push((descr.path, descr.accessor.as_ptr() as usize));
         });
-        assert_eq!(seen.len(), 30);
+        assert_eq!(seen.len(), 31);
         for i in 0..seen.len() {
             for j in (i + 1)..seen.len() {
                 assert_ne!(seen[i].1, seen[j].1, "{} vs {}", seen[i].0, seen[j].0);
