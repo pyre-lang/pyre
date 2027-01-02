@@ -9441,6 +9441,12 @@ mod tests {
             for key in [full, identity] {
                 reg.fields.insert(key.to_string(), rows.clone());
             }
+            crate::annotator::bookkeeper::tests::harvest_class_identity(
+                &mut reg,
+                identity,
+                &[full, identity],
+                crate::front::semantic::LayoutKind::Record,
+            );
             reg.fields.insert(
                 "pyobject::PyObject".to_string(),
                 vec![("type_ptr".to_string(), "usize".to_string())],

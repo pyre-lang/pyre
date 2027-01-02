@@ -18140,6 +18140,15 @@ pub(crate) mod tests {
             note_declared_gc(&mut reg, &[key]);
         }
         assert_eq!(gcarray_wrapper_resolved_root("Block", Some(&reg)), None);
+        for key in ["a::Block", "b::a::Block"] {
+            harvest_class_identity(
+                &mut reg,
+                key,
+                &[key],
+                crate::front::semantic::LayoutKind::Record,
+            );
+        }
+        assert_eq!(gcarray_wrapper_resolved_root("Block", Some(&reg)), None);
         assert_eq!(
             gcarray_wrapper_resolved_root("a::Block", Some(&reg)).as_deref(),
             Some("a::Block")
@@ -19569,7 +19578,7 @@ pub(crate) mod tests {
         assert!(Rc::ptr_eq(&field_class, &ctor_class));
     }
 
-    fn harvest_class_identity(
+    pub(crate) fn harvest_class_identity(
         reg: &mut crate::front::StructFieldRegistry,
         identity: &str,
         aliases: &[&str],
