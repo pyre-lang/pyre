@@ -893,7 +893,7 @@ impl OptRewrite {
             return false;
         }
         let arg2 = op.arg_ref(2);
-        if let Some(1) = ctx.with_resolved_operand(arg2, |b| ctx.get_constant_int_box(b)) {
+        if let Some(1) = ctx.with_resolved_operand(arg2, |b| ctx.get_constant_int_or_bound_box(b)) {
             let b_old = Operand::from_bound_op(op_rc);
             let b_arg = ctx.resolve_operand_operand(op.arg_ref(1));
             ctx.make_equal_to(&b_old, &b_arg);
@@ -1577,10 +1577,7 @@ impl OptRewrite {
                 // rewrite.py postprocess_GUARD_NONNULL:
                 // make_nonnull runs immediately; mark_last_guard deferred
                 // until emit adds the guard to new_operations.
-                let has_info = ctx.has_ptr_info(&obj_box);
-                if !has_info {
-                    ctx.set_ptr_info(&obj_box, crate::optimizeopt::info::PtrInfo::nonnull());
-                }
+                ctx.make_nonnull(&obj_box);
                 // rewrite.py: mark_last_guard deferred to emit_operation
                 ctx.pending_mark_last_guard = Some(obj_box.clone());
                 OptimizationResult::PassOn
@@ -1780,27 +1777,32 @@ impl OptRewrite {
 
             // ── Conditional calls ──
             OpCode::CondCallN => {
-                if let Some(0) = ctx.get_constant_int_box(&op.arg_ref(0).get_box_replacement(false))
+                // rewrite.py OptRewrite.optimize_COND_CALL:
+                // b = self.getintbound(arg); if b.is_constant(): ...
+                match ctx
+                    .with_resolved_operand(op.arg_ref(0), |b| ctx.get_constant_int_or_bound_box(b))
                 {
-                    ctx.last_op_removed = true;
-                    return OptimizationResult::Remove;
-                }
-                if let Some(c) = ctx.get_constant_int_box(&op.arg_ref(0).get_box_replacement(false))
-                    && c != 0
-                {
-                    let call_op = Op::new(
-                        OpCode::CallN,
-                        &(1..op.num_args()).map(|i| op.arg(i)).collect::<Vec<_>>(),
-                    );
-                    call_op.pos().set(op.pos().get());
-                    if let Some(d) = op.getdescr() {
-                        call_op.setdescr(d);
+                    Some(0) => {
+                        ctx.last_op_removed = true;
+                        OptimizationResult::Remove
                     }
-                    ctx.last_op_removed = false;
-                    return OptimizationResult::Replace(call_op);
+                    Some(_) => {
+                        let call_op = Op::new(
+                            OpCode::CallN,
+                            &(1..op.num_args()).map(|i| op.arg(i)).collect::<Vec<_>>(),
+                        );
+                        call_op.pos().set(op.pos().get());
+                        if let Some(d) = op.getdescr() {
+                            call_op.setdescr(d);
+                        }
+                        ctx.last_op_removed = false;
+                        OptimizationResult::Replace(call_op)
+                    }
+                    None => {
+                        ctx.last_op_removed = false;
+                        OptimizationResult::PassOn
+                    }
                 }
-                ctx.last_op_removed = false;
-                OptimizationResult::PassOn
             }
             // rewrite.py: optimize_COND_CALL_VALUE_I/R
             OpCode::CondCallValueI | OpCode::CondCallValueR => {
@@ -2044,10 +2046,7 @@ impl OptRewrite {
             OpCode::AssertNotNone => {
                 // RPython: self.make_nonnull(op.getarg(0))
                 let obj_box = op.arg_ref(0).get_box_replacement(false);
-                let has_info = ctx.has_ptr_info(&obj_box);
-                if !has_info {
-                    ctx.set_ptr_info(&obj_box, crate::optimizeopt::info::PtrInfo::nonnull());
-                }
+                ctx.make_nonnull(&obj_box);
                 OptimizationResult::Remove
             }
 
@@ -2073,7 +2072,10 @@ impl OptRewrite {
                         if let Some(known) = ctx.with_ptrinfo(&obj_box, |info| {
                             info.and_then(|i| i.get_known_class(ctx.cpu.as_ref()))
                         }) {
-                            debug_assert_eq!(known, expected_class);
+                            assert_eq!(
+                                known, expected_class,
+                                "RECORD_EXACT_CLASS: known class disagrees with expected class"
+                            );
                             return OptimizationResult::Remove;
                         }
                         crate::optimizeopt::optimizer::Optimizer::make_constant_class(
@@ -2204,6 +2206,14 @@ impl OptRewrite {
                 .insert(key, op_rc.clone());
         }
         match op.opcode {
+            OpCode::FloatMul => {
+                // rewrite.py OptRewrite.postprocess_FLOAT_MUL:
+                // self.optimizer.pure_from_args2(rop.FLOAT_MUL, op.getarg(1), op.getarg(0), op)
+                let arg0 = ctx.resolve_operand_operand(op.arg_ref(0));
+                let arg1 = ctx.resolve_operand_operand(op.arg_ref(1));
+                let result = Operand::from_bound_op(op_rc);
+                ctx.register_pure_from_args2(OpCode::FloatMul, &result, &arg1, &arg0);
+            }
             OpCode::GuardTrue => {
                 // rewrite.py postprocess_GUARD_TRUE
                 if let Some(box1) = ctx.get_producing_op(op.arg_ref(0))
@@ -2272,9 +2282,14 @@ impl OptRewrite {
         self.loop_invariant_results
             .borrow()
             .iter()
-            .map(|(func_ptr, entry)| match entry {
-                LoopInvariantEntry::Direct(box_) => (*func_ptr, box_.clone()),
-                LoopInvariantEntry::Preamble(pop) => (*func_ptr, pop.op.clone()),
+            .filter_map(|(func_ptr, entry)| match entry {
+                LoopInvariantEntry::Direct(box_) => {
+                    Some((*func_ptr, box_.get_box_replacement(false)))
+                }
+                // rewrite.py OptRewrite.serialize_optrewrite: an unforced
+                // PreambleOp is never in available_boxes; emitting pop.op
+                // would leak an unforced preamble result into a bridge.
+                LoopInvariantEntry::Preamble(_) => None,
             })
             .collect()
     }
@@ -4111,5 +4126,187 @@ mod tests {
             arr_lenbound_is_none,
             "rewrite.py OptRewrite._optimize_oois_ooisnot must check both infos are array-like before calling getlenbound"
         );
+    }
+
+    #[test]
+    fn test_postprocess_float_mul_commutes_for_pure_cse() {
+        let mut b = crate::history::test_support::TraceBuilder::new();
+        let f0 = b.input(majit_ir::Type::Float, 0);
+        let f1 = b.input(majit_ir::Type::Float, 1);
+        let f2 = b.op(OpCode::FloatMul, &[f0.clone(), f1.clone()]);
+        let f3 = b.op(OpCode::FloatMul, &[f1, f0]);
+        b.op(OpCode::Finish, &[f2, f3]);
+        let (ops, inputs, _arena) = b.build();
+
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(OptRewrite::new()));
+        opt.add_pass(Box::new(crate::optimizeopt::pure::OptPure::new()));
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let result = opt
+            .optimize_with_constants_and_inputs_oprc(&ops, &mut constants, inputs.len())
+            .expect("optimize should succeed");
+
+        let mul_count = result
+            .iter()
+            .filter(|o| o.opcode == OpCode::FloatMul)
+            .count();
+        assert_eq!(mul_count, 1, "commuted FloatMul must CSE to a single op");
+        let finish = result
+            .iter()
+            .find(|o| o.opcode == OpCode::Finish)
+            .expect("Finish must survive");
+        assert!(
+            finish.arg_ref(0).same_box(finish.arg_ref(1)),
+            "Finish args should share the single FloatMul result"
+        );
+    }
+
+    #[test]
+    fn test_serialize_optrewrite_drops_unforced_preamble_op() {
+        let direct_orig =
+            crate::history::test_support::rooted_resop_operand(majit_ir::Type::Int, 1);
+        let direct_fwd_rc = OpRc::new(Op::new(OpCode::SameAsI, &[]));
+        direct_fwd_rc.pos().set(OpRef::int_op(2));
+        let direct_fwd = Operand::from_bound_op(&direct_fwd_rc);
+        direct_orig.set_forwarded_op(&direct_fwd_rc);
+
+        let preamble_op =
+            crate::history::test_support::rooted_resop_operand(majit_ir::Type::Int, 3);
+        let replay = Op::new(OpCode::SameAsI, std::slice::from_ref(&preamble_op));
+        replay.pos().set(preamble_op.to_opref());
+
+        let pass = OptRewrite::new();
+        pass.loop_invariant_results
+            .borrow_mut()
+            .insert(0x1111, LoopInvariantEntry::Direct(direct_orig));
+        pass.loop_invariant_results.borrow_mut().insert(
+            0x2222,
+            LoopInvariantEntry::Preamble(PreambleOp {
+                op: preamble_op,
+                invented_name: false,
+                preamble_op: OpRc::new(replay),
+                same_as_source: None,
+            }),
+        );
+
+        let serialized = pass.serialize_optrewrite();
+        assert_eq!(serialized.len(), 1, "unforced PreambleOp must be omitted");
+        assert_eq!(serialized[0].0, 0x1111);
+        assert!(
+            serialized[0].1.same_box(&direct_fwd),
+            "Direct entry must serialize its replacement box"
+        );
+    }
+
+    #[test]
+    fn test_cond_call_n_uses_intbound_constant() {
+        let mut ctx = OptContext::with_inputarg_types(
+            16,
+            &[
+                majit_ir::Type::Int,
+                majit_ir::Type::Int,
+                majit_ir::Type::Int,
+            ],
+        );
+        let cond_zero = ctx.inputargs[0].clone();
+        let cond_one = ctx.inputargs[1].clone();
+        let callee = ctx.inputargs[2].clone();
+        ctx.setintbound(
+            &cond_zero,
+            &crate::optimizeopt::intutils::IntBound::from_constant(0),
+        );
+        ctx.setintbound(
+            &cond_one,
+            &crate::optimizeopt::intutils::IntBound::from_constant(1),
+        );
+        let pass = OptRewrite::new();
+
+        let call_zero = OpRc::new_in(
+            &ctx.arena,
+            Op::new(OpCode::CondCallN, &[cond_zero, callee.clone()]),
+        );
+        ctx.arena.adopt_op(&call_zero);
+        let res_zero = pass.propagate_forward(&call_zero, &call_zero, &mut None, &mut ctx);
+        assert!(matches!(res_zero, OptimizationResult::Remove));
+        assert!(ctx.last_op_removed);
+
+        let call_one = OpRc::new_in(
+            &ctx.arena,
+            Op::new(OpCode::CondCallN, &[cond_one, callee.clone()]),
+        );
+        ctx.arena.adopt_op(&call_one);
+        let res_one = pass.propagate_forward(&call_one, &call_one, &mut None, &mut ctx);
+        match res_one {
+            OptimizationResult::Replace(new_op) => {
+                assert_eq!(new_op.opcode, OpCode::CallN);
+                assert_eq!(new_op.num_args(), 1);
+                assert!(new_op.arg_ref(0).same_box(&callee));
+                assert!(!ctx.last_op_removed);
+            }
+            other => panic!("expected Replace(CallN), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_call_int_udiv_by_intbound_one_folds() {
+        let mut ctx = OptContext::with_inputarg_types(
+            16,
+            &[
+                majit_ir::Type::Int,
+                majit_ir::Type::Int,
+                majit_ir::Type::Int,
+            ],
+        );
+        let func = ctx.inputargs[0].clone();
+        let lhs = ctx.inputargs[1].clone();
+        let rhs = ctx.inputargs[2].clone();
+        ctx.setintbound(
+            &rhs,
+            &crate::optimizeopt::intutils::IntBound::from_constant(1),
+        );
+        let call = Op::with_descr(
+            OpCode::CallPureI,
+            &[func, lhs.clone(), rhs],
+            std::sync::Arc::new(majit_ir::SimpleCallDescr::new(
+                0,
+                vec![majit_ir::Type::Int, majit_ir::Type::Int],
+                majit_ir::Type::Int,
+                true,
+                std::mem::size_of::<i64>(),
+                majit_ir::EffectInfo::new(
+                    majit_ir::ExtraEffect::ElidableCanRaise,
+                    majit_ir::OopSpecIndex::IntUdiv,
+                ),
+            )),
+        );
+        call.pos().set(OpRef::int_op(3));
+        let call_rc = OpRc::new_in(&ctx.arena, call);
+        ctx.arena.adopt_op(&call_rc);
+
+        let pass = OptRewrite::new();
+        let res = pass.propagate_forward(&call_rc, &call_rc, &mut None, &mut ctx);
+        assert!(matches!(res, OptimizationResult::Remove));
+        assert!(ctx.last_op_removed);
+        assert!(
+            Operand::from_bound_op(&call_rc)
+                .get_box_replacement(false)
+                .same_box(&lhs)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "RECORD_EXACT_CLASS")]
+    fn test_record_exact_class_mismatch_panics() {
+        let mut ctx = OptContext::with_inputarg_types(16, &[majit_ir::Type::Ref]);
+        let obj = ctx.inputargs[0].clone();
+        ctx.set_ptr_info(&obj, PtrInfo::instance(None, Some(0x1000)));
+        let expected = Operand::const_in(Const::Int(0x2000), &ctx.arena);
+        let op_rc = OpRc::new_in(
+            &ctx.arena,
+            Op::new(OpCode::RecordExactClass, &[obj, expected]),
+        );
+        ctx.arena.adopt_op(&op_rc);
+        let pass = OptRewrite::new();
+        let _ = pass.propagate_forward(&op_rc, &op_rc, &mut None, &mut ctx);
     }
 }
