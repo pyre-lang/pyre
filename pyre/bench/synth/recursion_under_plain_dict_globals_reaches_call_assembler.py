@@ -9,9 +9,11 @@
 #
 # A self-recursive function defined and driven in code executed with a
 # plain `{}` as globals.  Its `LOAD_GLOBAL` cannot fold to a constant, so
-# the walker runs the globals lookup as a residual; an executed residual
-# earlier in the body must not stop the recursive call at the inline bound
-# from becoming a `CALL_ASSEMBLER`.
+# the trace guards the dict strategy and calls the table probe. This
+# residual must not stop the recursive call at the inline bound from
+# becoming a `CALL_ASSEMBLER`. Tracing the strategy moves the trace-limit
+# abort: the last bridge's guard runs 374 times instead of 373, while
+# each of the other five still runs 200 times.
 #
 # Without that, every recursive call past the bound re-entered the portal
 # through a residual call, ~60x slower than the same code under a module

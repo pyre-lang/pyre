@@ -43,6 +43,12 @@ for g, k in ((types.ModuleType('m').__dict__, 1), ({}, 13), ({}, 71)):
     del g['len']
     assert builtin_hot(10000) == 0
 
+# Switch the last plain dict from UnicodeDictStrategy to ObjectDictStrategy.
+# The compiled lookup must stop using the former strategy's storage.
+g[object()] = 0
+g['K'] = 23
+assert hot(10000) == 230000
+
 
 # Object-strategy globals: a colliding key whose __eq__ raises must surface
 # through LOAD_GLOBAL, matching AbstractTypedStrategy.getitem / getitem_str
@@ -77,7 +83,9 @@ del g['x']
 g[Boom()] = 2
 try:
     exec(eq_code, g)
-    print('after-replace ok')
-except Exception as e:
+except RuntimeError as e:
+    assert str(e) == 'eq boom'
     print('after-replace', type(e).__name__, str(e))
+else:
+    raise AssertionError('global lookup swallowed a key comparison error')
 print('PASS')
