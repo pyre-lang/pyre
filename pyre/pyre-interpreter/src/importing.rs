@@ -6448,10 +6448,6 @@ fn join_module_name(parts: &[&Wtf8]) -> Wtf8Buf {
     joined
 }
 
-/// `importing.py absolute_import_with_lock` is `@jit.dont_look_inside`: the
-/// search for a module and the run of its body are not traced. A module that
-/// is in `sys.modules` is answered before, by `dunder_import`.
-#[majit_macros::dont_look_inside]
 fn absolute_import(
     modulename: &Wtf8,
     mut w_fromlist: PyObjectRef,
@@ -6495,9 +6491,7 @@ fn absolute_import(
     let mut parent_slot: Option<usize> = None;
     let mut prefix: Vec<&Wtf8> = Vec::new();
 
-    let mut level = 0;
-    while level < parts.len() {
-        let part = parts[level];
+    for (level, &part) in parts.iter().enumerate() {
         prefix.push(part);
         let full_name = join_module_name(&prefix);
         // A submodule is resolved against its parent package's `__path__`;
@@ -6569,7 +6563,6 @@ fn absolute_import(
             first_slot = Some(module_slot);
         }
         parent_slot = Some(module_slot);
-        level += 1;
     }
     let mut first = first_slot.map(|slot| loop_roots.get(slot));
     drop(loop_roots);

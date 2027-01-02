@@ -247,11 +247,11 @@ fn rewire_one_slice_index_site(
     //    value as its `range` operand (args[1]). Capture its `slice` operand
     //    (args[0]) and result; the position is re-found after the sweeps
     //    below, since removing the ctor / FieldWrite shifts op indices.
-    let (slice, index_result, index_result_ty) = graph
+    let (slice, index_result, index_result_ty, preceding) = graph
         .blocks
         .iter()
         .find_map(|b| {
-            b.operations.iter().find_map(|op| {
+            b.operations.iter().enumerate().find_map(|(i, op)| {
                 if !is_slice_range_index_call(&op.kind) {
                     return None;
                 }
@@ -269,6 +269,7 @@ fn rewire_one_slice_index_site(
                     args[0].clone().into_variable(),
                     result.clone(),
                     result_ty.clone(),
+                    &b.operations[..i],
                 ))
             })
         })
@@ -281,7 +282,7 @@ fn rewire_one_slice_index_site(
     // ordinary residual so a graph that never meets the rtyper retains
     // the original FunDecl.
     let slice = if receiver_is_int_banked(graph, &slice) {
-        rust_vec_list_for_int_banked_slice(graph, &slice).ok_or_else(|| {
+        rust_vec_list_for_int_banked_slice(preceding, &slice).ok_or_else(|| {
             format!("{name}: slice receiver is int-banked — declining getslice rewrite")
         })?
     } else {
@@ -1104,7 +1105,10 @@ fn slice_is_str(graph: &FunctionGraph, slice: &Variable) -> bool {
 /// `AbstractBaseListRepr.rtype_getslice` takes the list, which is the
 /// header that call read. A header already stamped `rust_vec_lltype` is
 /// that list.
-fn rust_vec_list_for_int_banked_slice(graph: &FunctionGraph, slice: &Variable) -> Option<Variable> {
+fn rust_vec_list_for_int_banked_slice(
+    preceding: &[SpaceOperation],
+    slice: &Variable,
+) -> Option<Variable> {
     if slice
         .concretetype
         .borrow()
@@ -1113,31 +1117,25 @@ fn rust_vec_list_for_int_banked_slice(graph: &FunctionGraph, slice: &Variable) -
     {
         return Some(slice.clone());
     }
-    let classes = crate::codewriter::getslice::LinkClasses::of(graph);
-    let same = |v: &Variable| classes.same(v, slice);
-    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-        let Some(result) = op.result.as_ref() else {
-            continue;
-        };
-        let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } = &op.kind
-        else {
-            continue;
-        };
-        if !segments
-            .last()
-            .is_some_and(|leaf| leaf.starts_with("ll_vec_items_"))
-        {
-            continue;
-        }
-        if same(result) {
-            return args.first().cloned().map(LinkArg::into_variable);
-        }
+    // rlist.py AbstractBaseListRepr.rtype_getslice uses the selected
+    // receiver. Only a local definition supplies its header here. Linked
+    // block arguments may merge item pointers from different lists.
+    let op = preceding
+        .iter()
+        .rev()
+        .find(|op| op.result.as_ref() == Some(slice))?;
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        args,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if !segments.last()?.starts_with("ll_vec_items_") {
+        return None;
     }
-    None
+    args.first()?.as_variable().cloned()
 }
 
 /// `true` when `slice` lives in the integer register bank — a Vec header
@@ -3159,6 +3157,73 @@ mod tests {
             "<impl core::ops::index::Index<std::path::PathBuf,v0>>".into(),
             "index".into(),
         ]));
+    }
+
+    #[test]
+    fn rust_vec_items_merge_does_not_select_a_predecessor_header() {
+        let mut g = FunctionGraph::new("merged_items");
+        let entry = g.startblock;
+        let cond = g.push_op_var(entry, OpKind::ConstBool(true), true).unwrap();
+        let (left, _) = g.create_block_with_arg_vars(0);
+        let (right, _) = g.create_block_with_arg_vars(0);
+        let (join, args) = g.create_block_with_arg_vars(1);
+        g.set_branch(entry, cond, left, vec![], right, vec![]);
+        for block in [left, right] {
+            let header = g
+                .push_op_var(block, OpKind::input("vec", ValueType::Int), true)
+                .unwrap();
+            let items = g
+                .push_op_var(
+                    block,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            "majit_rlib",
+                            "lltypesystem",
+                            "rvec",
+                            "ll_vec_items_r",
+                        ]),
+                        args: crate::model::call_args(vec![header]),
+                        result_ty: ValueType::Unsigned,
+                    },
+                    true,
+                )
+                .unwrap();
+            g.set_goto(block, join, vec![items]);
+        }
+        let end = g.push_op_var(join, OpKind::ConstInt(2), true).unwrap();
+        let range = g
+            .push_op_var(
+                join,
+                OpKind::Call {
+                    target: rangeto_ctor_target(),
+                    args: vec![],
+                    result_ty: ValueType::Ref(Some("core::ops::range::RangeTo".into())),
+                },
+                true,
+            )
+            .unwrap();
+        g.block_mut(join).operations.push(SpaceOperation {
+            result: None,
+            kind: end_field_write(&range, &end),
+        });
+        let sub = g
+            .push_op_var(
+                join,
+                OpKind::Call {
+                    target: slice_index_call_target(),
+                    args: crate::model::call_args(vec![args[0].clone(), range.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(join, Some(sub));
+        let site = SliceIndexRangeToSite {
+            range_result: range,
+            end,
+        };
+        assert_eq!(rewire_slice_index_rangeto_sites(&mut g, &[site]), 0);
+        assert!(has_residual_slice_index(&g));
     }
 
     /// `ll_vec_items_*` is the item address of a rust-vec header.
