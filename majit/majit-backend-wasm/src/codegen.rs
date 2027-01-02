@@ -136,15 +136,17 @@ pub fn materialize_unbound_label_args(
     let Some(label) = ops.iter().find(|op| op.opcode == OpCode::Label) else {
         return;
     };
-    let label_args: Vec<OpRef> = label.getarglist().iter().map(|a| a.to_opref()).collect();
+    let label_args = label.getarglist();
     let mut missing: Vec<(usize, u32)> = Vec::new();
-    for (i, opref) in label_args.iter().enumerate() {
+    for (i, arg) in label_args.iter().enumerate() {
         // Peeled live-ins are InputArg* block parameters, not residual
         // virtualizable slots. Do not replace them with a heap load.
-        if opref.is_none() || opref.is_constant() || opref.is_input_arg() {
+        if arg.is_inputarg() {
             continue;
         }
-        let raw = opref.raw();
+        let Some(raw) = value_box_raw(arg) else {
+            continue;
+        };
         if !produced.contains(&raw) {
             missing.push((i, raw));
         }
@@ -156,25 +158,22 @@ pub fn materialize_unbound_label_args(
     // frame-locals array. A list/tuple items load in the same trace is the
     // wrong array; cloning it writes a foreign object into a vable slot.
     let mut template: Option<(Op, i64, usize)> = None;
-    for (i, opref) in label_args.iter().enumerate() {
-        if opref.is_none() || opref.is_constant() {
+    for (i, arg) in label_args.iter().enumerate() {
+        let Some(raw) = value_box_raw(arg) else {
             continue;
-        }
-        let raw = opref.raw();
+        };
         let Some(op) = ops.iter().find(|op| {
             matches!(
                 op.opcode,
                 OpCode::GetarrayitemGcR | OpCode::GetarrayitemGcI | OpCode::GetarrayitemGcF
-            ) && op.pos().get() != OpRef::NONE
-                && !op.pos().get().is_constant()
-                && op.pos().get().raw() == raw
+            ) && result_value_raw(op) == Some(raw)
         }) else {
             continue;
         };
         if op.num_args() < 2 {
             continue;
         }
-        let Some(index) = op.arg(1).to_opref().inline_const_bits() else {
+        let Some(index) = operand_const_bits(&op.arg(1)) else {
             continue;
         };
         template = Some((op.clone(), index, i));
@@ -273,26 +272,50 @@ impl ConstPtrTables {
 /// (`InputArg*` / `IntOp` / `FloatOp` / `RefOp`). Void ops are
 /// `VoidOp(_count)` (`opencoder.py` `_op_end`); that payload shares the
 /// integer space with a later value box, so it must not index a local.
-fn value_box_raw(r: OpRef) -> Option<u32> {
-    if r.is_none() || r.is_constant() || r.is_temp_var() {
-        return None;
+pub(crate) fn operand_const_bits(arg: &Operand) -> Option<i64> {
+    match arg.const_value()? {
+        majit_ir::Value::Int(v) => Some(v),
+        majit_ir::Value::Float(f) => Some(f.to_bits() as i64),
+        majit_ir::Value::Ref(g) => Some(g.0 as i64),
+        majit_ir::Value::Void => None,
     }
-    if r.ty() == Some(Type::Void) {
-        return None;
-    }
-    Some(r.raw())
 }
 
-fn result_value_raw(op: &Op) -> Option<u32> {
+fn operand_const_ptr(arg: &Operand) -> Option<majit_ir::GcRef> {
+    match arg.const_value() {
+        Some(majit_ir::Value::Ref(g)) => Some(g),
+        _ => None,
+    }
+}
+
+/// Exact replacement for `matches!(opref, OpRef::RefOp(_))`: true for a
+/// Ref-typed op result, false for `InputArgRef`, constants, and holes.
+fn is_ref_op_operand(arg: &Operand) -> bool {
+    arg.is_resop() && arg.type_() == Type::Ref
+}
+
+fn value_box_raw(arg: &Operand) -> Option<u32> {
+    if arg.is_none() || arg.is_constant() || arg.is_temp_var() || arg.type_() == Type::Void {
+        return None;
+    }
+    let raw = arg.position()?;
+    (raw < OpRef::VALUE_ID_LIMIT).then_some(raw)
+}
+
+pub(crate) fn result_value_raw(op: &Op) -> Option<u32> {
     if op.result_type() == Type::Void {
+        return None;
+    }
+    let r = op.pos().get();
+    if r.is_none() || r.is_constant() || r.is_temp_var() || r.ty() == Some(Type::Void) {
         None
     } else {
-        value_box_raw(op.pos().get())
+        Some(r.raw())
     }
 }
 
-fn widen_value_id(r: OpRef, end: &mut u32) {
-    if let Some(id) = value_box_raw(r) {
+fn widen_value_id(arg: &Operand, end: &mut u32) {
+    if let Some(id) = value_box_raw(arg) {
         *end = (*end).max(id + 1);
     }
 }
@@ -362,14 +385,13 @@ impl ValueLocals {
                 );
             }
             for arg in op.getarglist() {
-                let arg = arg.to_opref();
-                if let Some(id) = value_box_raw(arg) {
+                if let Some(id) = value_box_raw(&arg) {
                     Self::mark(
                         &mut by_id,
                         &mut id_types,
                         &mut has_authoritative_type,
                         id,
-                        if arg.ty() == Some(Type::Float) {
+                        if arg.type_() == Type::Float {
                             ValType::F64
                         } else {
                             ValType::I64
@@ -380,14 +402,13 @@ impl ValueLocals {
             }
             if let Some(failargs) = op.getfailargs() {
                 for arg in failargs {
-                    let arg = arg.to_opref();
-                    if let Some(id) = value_box_raw(arg) {
+                    if let Some(id) = value_box_raw(&arg) {
                         Self::mark(
                             &mut by_id,
                             &mut id_types,
                             &mut has_authoritative_type,
                             id,
-                            if arg.ty() == Some(Type::Float) {
+                            if arg.type_() == Type::Float {
                                 ValType::F64
                             } else {
                                 ValType::I64
@@ -413,8 +434,8 @@ impl ValueLocals {
         for id in ops
             .iter()
             .filter(|op| op.opcode == OpCode::Label)
-            .flat_map(|op| op.getarglist().into_iter().map(|arg| arg.to_opref()))
-            .filter_map(value_box_raw)
+            .flat_map(|op| op.getarglist().into_iter())
+            .filter_map(|arg| value_box_raw(&arg))
         {
             label_value_ids[id as usize] = true;
         }
@@ -426,12 +447,10 @@ impl ValueLocals {
             ) {
                 continue;
             }
-            let result = op.pos().get();
-            let source = op.arg(0).to_opref();
-            let Some(result_id) = value_box_raw(result) else {
+            let Some(result_id) = result_value_raw(op) else {
                 continue;
             };
-            let Some(source_id) = value_box_raw(source) else {
+            let Some(source_id) = value_box_raw(&op.arg(0)) else {
                 continue;
             };
             if label_value_ids[result_id as usize] || label_value_ids[source_id as usize] {
@@ -1008,9 +1027,7 @@ impl FrameRefs {
                     let raw = raw as u32;
                     if liveness.def_pos(raw) < at as i32
                         && liveness.last_use(raw) > at as i32
-                        && !args
-                            .iter()
-                            .any(|arg| value_box_raw(arg.to_opref()) == Some(raw))
+                        && !args.iter().any(|arg| value_box_raw(arg) == Some(raw))
                     {
                         reload[local as usize] = true;
                     }
@@ -1020,7 +1037,7 @@ impl FrameRefs {
             let args = op.getarglist();
             let failargs = op.getfailargs();
             for arg in args.iter().chain(failargs.iter().flat_map(|fa| fa.iter())) {
-                if let Some(raw) = value_box_raw(arg.to_opref())
+                if let Some(raw) = value_box_raw(arg)
                     && liveness.def_pos(raw) < region.ops_start as i32 - 1
                     && !region.inputarg_ids.contains(&raw)
                     && let Some(local) = value_types.mapped_local(raw)
@@ -1036,8 +1053,7 @@ impl FrameRefs {
     /// position is unconditional, so they are current from here on.
     fn load_args(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op) {
         for arg in op.getarglist().iter() {
-            let Some(local) =
-                value_box_raw(arg.to_opref()).and_then(|raw| value_types.mapped_local(raw))
+            let Some(local) = value_box_raw(arg).and_then(|raw| value_types.mapped_local(raw))
             else {
                 continue;
             };
@@ -1679,8 +1695,8 @@ fn emit_residual_trampoline_call(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     jit_call: u32,
-    func: OpRef,
-    call_args: &[OpRef],
+    func: &Operand,
+    call_args: &[Operand],
     site_gcmap: &[i64],
     site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
@@ -1703,7 +1719,7 @@ fn emit_residual_trampoline_call(
     sink.i64_store(mem64(STATIC_CALL_NARGS_OFS));
     for (i, arg) in call_args.iter().enumerate() {
         emit_call_area_addr(sink);
-        emit_resolve(sink, value_types, *arg);
+        emit_resolve(sink, value_types, arg);
         sink.i64_store(mem64(STATIC_CALL_ARGS_OFS + i as u64 * SLOT_SIZE));
     }
     emit_store_call_result_facts(sink, call_descr_result_facts(op));
@@ -1777,11 +1793,11 @@ fn wasm_ref_access_size(is_ref: bool, size: usize) -> usize {
     }
 }
 
-fn value_is_f64(value_types: &ValueLocals, val: OpRef) -> bool {
+fn value_is_f64(value_types: &ValueLocals, val: &Operand) -> bool {
     if val.is_constant() {
-        return val.ty() == Some(Type::Float);
+        return val.type_() == Type::Float;
     }
-    value_types.ty(val.raw()) == ValType::F64
+    value_box_raw(val).is_some_and(|id| value_types.ty(id) == ValType::F64)
 }
 
 fn emit_float_store(
@@ -1807,8 +1823,8 @@ fn emit_float_store(
 fn emit_gc_offset_addr(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    base: OpRef,
-    offset: OpRef,
+    base: &Operand,
+    offset: &Operand,
 ) -> u64 {
     emit_resolve(sink, value_types, base);
     sink.i32_wrap_i64();
@@ -1836,7 +1852,7 @@ fn emit_gc_indexed_addr(
     scale_arg: usize,
     offset_arg: usize,
 ) -> Result<u64, BackendError> {
-    let scale = const_operand_value(op.arg(scale_arg).to_opref()).ok_or_else(|| {
+    let scale = const_operand_value(&op.arg(scale_arg)).ok_or_else(|| {
         BackendError::RetryableUnsupported(format!(
             "wasm codegen: {:?} scale is not constant",
             op.opcode
@@ -1848,16 +1864,16 @@ fn emit_gc_indexed_addr(
             op.opcode
         ))
     })?;
-    let offset = const_operand_value(op.arg(offset_arg).to_opref()).ok_or_else(|| {
+    let offset = const_operand_value(&op.arg(offset_arg)).ok_or_else(|| {
         BackendError::RetryableUnsupported(format!(
             "wasm codegen: {:?} base offset is not constant",
             op.opcode
         ))
     })?;
 
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
     sink.i32_wrap_i64();
-    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    emit_resolve(sink, value_types, &op.arg(1));
     sink.i32_wrap_i64();
     emit_scale_index(sink, scale);
     sink.i32_add();
@@ -1870,7 +1886,7 @@ fn emit_gc_indexed_addr(
 }
 
 fn gc_rewrite_access_size(op: &Op, arg: usize) -> Result<(usize, bool), BackendError> {
-    let encoded = const_operand_value(op.arg(arg).to_opref()).ok_or_else(|| {
+    let encoded = const_operand_value(&op.arg(arg)).ok_or_else(|| {
         BackendError::RetryableUnsupported(format!(
             "wasm codegen: {:?} item size is not constant",
             op.opcode
@@ -1927,10 +1943,12 @@ impl RefValues {
         Self { by_id }
     }
 
-    fn contains(&self, v: OpRef) -> bool {
-        value_box_raw(v)
-            .and_then(|id| self.by_id.get(id as usize).copied())
-            .unwrap_or(false)
+    fn contains_id(&self, id: u32) -> bool {
+        self.by_id.get(id as usize).copied().unwrap_or(false)
+    }
+
+    fn contains(&self, v: &Operand) -> bool {
+        value_box_raw(v).is_some_and(|id| self.contains_id(id))
     }
 }
 
@@ -2021,7 +2039,7 @@ impl RefHomes {
         inputargs: &[InputArgRc],
         ops: &[Op],
         include_ca_collects: bool,
-        forced_refs: &[OpRef],
+        forced_refs: &[u32],
         regions: &[InlinedRegionSpan],
     ) -> Self {
         let liveness = HomeLiveness::collect_with_regions(inputargs, ops, regions);
@@ -2050,9 +2068,10 @@ impl RefHomes {
             // them; they nevertheless need homes through the prior allocation.
             for op in ops.iter().filter(|op| op.opcode.is_call_assembler()) {
                 for arg in op.getarglist() {
-                    let arg = arg.to_opref();
-                    if ref_values.contains(arg) {
-                        Self::flag_set(&mut homed, arg.raw());
+                    if let Some(id) = value_box_raw(&arg)
+                        && ref_values.contains_id(id)
+                    {
+                        Self::flag_set(&mut homed, id);
                     }
                 }
             }
@@ -2070,8 +2089,10 @@ impl RefHomes {
             .filter(|op| matches!(op.opcode, OpCode::GuardNotForced | OpCode::GuardNotForced2))
         {
             for arg in exit_fail_args(op) {
-                if ref_values.contains(arg) {
-                    Self::flag_set(&mut homed, arg.raw());
+                if let Some(id) = value_box_raw(&arg)
+                    && ref_values.contains_id(id)
+                {
+                    Self::flag_set(&mut homed, id);
                 }
             }
         }
@@ -2079,9 +2100,9 @@ impl RefHomes {
         // high capture slot preserves the value while another bridge executes
         // on this frame; the ordinary home participates in the existing
         // post-collection local reload machinery once the target resumes.
-        for &r in forced_refs {
-            if ref_values.contains(r) {
-                Self::flag_set(&mut homed, r.raw());
+        for &id in forced_refs {
+            if ref_values.contains_id(id) {
+                Self::flag_set(&mut homed, id);
             }
         }
 
@@ -2091,15 +2112,13 @@ impl RefHomes {
         }
         for op in ops.iter().filter(|op| op.opcode == OpCode::GuardNotForced2) {
             for arg in exit_fail_args(op) {
-                if let Some(id) = value_box_raw(arg) {
+                if let Some(id) = value_box_raw(&arg) {
                     Self::flag_set(&mut pinned, id);
                 }
             }
         }
-        for &r in forced_refs {
-            if let Some(id) = value_box_raw(r) {
-                Self::flag_set(&mut pinned, id);
-            }
+        for &id in forced_refs {
+            Self::flag_set(&mut pinned, id);
         }
         for &(jid, lid) in &phi_pairs {
             Self::flag_set(&mut pinned, jid);
@@ -2107,7 +2126,7 @@ impl RefHomes {
         }
         for op in ops.iter().filter(|op| op.opcode == OpCode::Label) {
             for arg in op.getarglist() {
-                if let Some(id) = value_box_raw(arg.to_opref()) {
+                if let Some(id) = value_box_raw(&arg) {
                     Self::flag_set(&mut pinned, id);
                 }
             }
@@ -2138,14 +2157,16 @@ impl RefHomes {
         }
         for op in ops.iter().filter(|op| op.opcode == OpCode::GuardNotForced2) {
             for arg in exit_fail_args(op) {
-                if ref_values.contains(arg) {
-                    Self::assign(&mut by_id, &mut next, arg.raw());
+                if let Some(id) = value_box_raw(&arg)
+                    && ref_values.contains_id(id)
+                {
+                    Self::assign(&mut by_id, &mut next, id);
                 }
             }
         }
-        for &r in forced_refs {
-            if ref_values.contains(r) {
-                Self::assign(&mut by_id, &mut next, r.raw());
+        for &id in forced_refs {
+            if ref_values.contains_id(id) {
+                Self::assign(&mut by_id, &mut next, id);
             }
         }
 
@@ -2241,7 +2262,7 @@ impl RefHomes {
     }
 
     /// Home index of `v`, or `None` if it is a constant, a void op, or not a Ref home.
-    fn home(&self, v: OpRef) -> Option<u32> {
+    fn home(&self, v: &Operand) -> Option<u32> {
         value_box_raw(v).and_then(|id| self.home_id(id))
     }
 
@@ -2270,10 +2291,10 @@ enum LabelCaptureStorage {
 /// tail-call re-entry, so we store them in the source prefix that
 /// `FrameGeometry::extend` keeps.
 struct LabelResumeData {
-    per_label: Vec<Vec<OpRef>>,
+    per_label: Vec<Vec<u32>>,
     uncapturable: Vec<bool>,
     capture_by_id: Vec<Option<LabelCaptureStorage>>,
-    captured_refs: Vec<OpRef>,
+    captured_refs: Vec<u32>,
     scalar_slots: usize,
     ref_slots: usize,
 }
@@ -2361,13 +2382,11 @@ impl LabelResumeData {
             }
             if op.opcode == OpCode::Label {
                 for a in op.getarglist().iter() {
-                    let opref = a.to_opref();
                     // Peeled InputArgRef live-ins are real LABEL params.
                     // A producerless RefOp is a residual virtualizable slot.
-                    if opref != OpRef::NONE
-                        && !opref.is_constant()
-                        && !matches!(opref, OpRef::RefOp(_))
-                        && let Some(v) = has_producer.get_mut(opref.raw() as usize)
+                    if let Some(id) = value_box_raw(a)
+                        && !is_ref_op_operand(a)
+                        && let Some(v) = has_producer.get_mut(id as usize)
                     {
                         *v = true;
                     }
@@ -2399,14 +2418,13 @@ impl LabelResumeData {
                     continue;
                 }
                 for a in op.getarglist() {
-                    let opref = a.to_opref();
-                    if opref == OpRef::NONE
-                        || opref.is_constant()
-                        || !matches!(opref, OpRef::RefOp(_))
-                    {
+                    if !is_ref_op_operand(&a) {
                         continue;
                     }
-                    let id = opref.raw() as usize;
+                    let Some(id) = value_box_raw(&a) else {
+                        continue;
+                    };
+                    let id = id as usize;
                     if !has_producer.get(id).copied().unwrap_or(false)
                         && !is_input.get(id).copied().unwrap_or(false)
                         && let Some(v) = unbound_label_ref.get_mut(id)
@@ -2434,7 +2452,7 @@ impl LabelResumeData {
                 }
             }
             for arg in label.getarglist() {
-                if let Some(id) = value_box_raw(arg.to_opref())
+                if let Some(id) = value_box_raw(&arg)
                     && let Some(v) = available.get_mut(id as usize)
                 {
                     *v = true;
@@ -2472,22 +2490,20 @@ impl LabelResumeData {
                 .min()
                 .unwrap_or(ops.len());
             for op in &ops[label_pos + 1..scan_end] {
-                let mut reads: Vec<OpRef> = op.getarglist().iter().map(|a| a.to_opref()).collect();
+                let mut reads: Vec<u32> =
+                    op.getarglist().iter().filter_map(value_box_raw).collect();
                 if let Some(failargs) = op.getfailargs() {
-                    reads.extend(failargs.iter().map(|a| a.to_opref()));
+                    reads.extend(failargs.iter().filter_map(value_box_raw));
                 }
-                for r in reads {
-                    let Some(id) = value_box_raw(r) else {
-                        continue;
-                    };
-                    let id = id as usize;
-                    if !available.get(id).copied().unwrap_or(false) {
-                        if !defined_before.get(id).copied().unwrap_or(false) {
+                for id in reads {
+                    let idx = id as usize;
+                    if !available.get(idx).copied().unwrap_or(false) {
+                        if !defined_before.get(idx).copied().unwrap_or(false) {
                             bad = true;
                             continue;
                         }
-                        missing.push(r);
-                        if let Some(v) = available.get_mut(id) {
+                        missing.push(id);
+                        if let Some(v) = available.get_mut(idx) {
                             *v = true;
                         }
                     }
@@ -2506,13 +2522,13 @@ impl LabelResumeData {
         let mut captured_refs = Vec::new();
         let mut scalar_slots = 0usize;
         let mut ref_slots = 0usize;
-        for &r in per_label.iter().flatten() {
-            let id = r.raw() as usize;
-            if capture_by_id[id].is_some() {
+        for &id in per_label.iter().flatten() {
+            let idx = id as usize;
+            if capture_by_id[idx].is_some() {
                 continue;
             }
-            let storage = if ref_values.contains(r) {
-                captured_refs.push(r);
+            let storage = if ref_values.contains_id(id) {
+                captured_refs.push(id);
                 let slot = LabelCaptureStorage::RefSlot(ref_slots);
                 ref_slots += 1;
                 slot
@@ -2521,7 +2537,7 @@ impl LabelResumeData {
                 scalar_slots += 1;
                 slot
             };
-            capture_by_id[id] = Some(storage);
+            capture_by_id[idx] = Some(storage);
         }
 
         Self {
@@ -2534,8 +2550,8 @@ impl LabelResumeData {
         }
     }
 
-    fn storage(&self, r: OpRef) -> Option<LabelCaptureStorage> {
-        value_box_raw(r).and_then(|id| self.capture_by_id.get(id as usize).copied().flatten())
+    fn storage_id(&self, id: u32) -> Option<LabelCaptureStorage> {
+        self.capture_by_id.get(id as usize).copied().flatten()
     }
 
     fn shortage(&self, frame: FrameGeometry) -> Option<super::FrameShortage> {
@@ -2755,11 +2771,7 @@ impl HomeStoreAt {
             if op.opcode != OpCode::Label {
                 continue;
             }
-            let args: Vec<u32> = op
-                .getarglist()
-                .iter()
-                .filter_map(|a| value_box_raw(a.to_opref()))
-                .collect();
+            let args: Vec<u32> = op.getarglist().iter().filter_map(value_box_raw).collect();
             if args.is_empty() {
                 continue;
             }
@@ -2926,7 +2938,7 @@ fn site_store_runs_unconditionally(op: &Op, nursery: bool) -> bool {
 /// CALL and its home store sit on the overflow then-arm only.
 fn nursery_malloc_overflow_only(op: &Op, nursery: bool) -> bool {
     nursery
-        && const_operand_value(op.arg(0).to_opref())
+        && const_operand_value(&op.arg(0))
             .and_then(|size| u32::try_from(size).ok())
             .is_some()
 }
@@ -2934,7 +2946,7 @@ fn nursery_malloc_overflow_only(op: &Op, nursery: bool) -> bool {
 /// `CallMallocNurseryHeaderless` inlines when the size is a const bump.
 fn nursery_headerless_overflow_only(op: &Op, nursery: bool) -> bool {
     nursery
-        && const_operand_value(op.arg(0).to_opref())
+        && const_operand_value(&op.arg(0))
             .and_then(aligned_varsize_frame_bump)
             .is_some()
 }
@@ -3111,7 +3123,7 @@ fn normal_frame_value_slots_for(inputargs: &[InputArgRc], ops: &[Op], entry_arit
     let (guards, _) = collect_guards_and_vars(inputargs, ops);
     let max_fail_args = guards
         .iter()
-        .map(|g| live_fail_arg_count(g.meta_descr.as_ref(), g.fail_arg_refs.len()))
+        .map(|g| live_fail_arg_count(g.meta_descr.as_ref(), g.fail_arg_ids.len()))
         .max()
         .unwrap_or(0);
     // `spill_slot_ofs(i)` is `FRAME_SLOT_BASE + i * SLOT_SIZE` in the prefix.
@@ -3136,7 +3148,7 @@ fn counter_slot(inputargs: &[InputArgRc], ops: &[Op]) -> Option<usize> {
     }
     let max_fail_args = guards
         .iter()
-        .map(|g| live_fail_arg_count(g.meta_descr.as_ref(), g.fail_arg_refs.len()))
+        .map(|g| live_fail_arg_count(g.meta_descr.as_ref(), g.fail_arg_ids.len()))
         .max()
         .unwrap_or(0);
     Some(max_fail_args.max(inputargs.len()))
@@ -3148,14 +3160,14 @@ pub fn frame_value_slots(inputargs: &[InputArgRc], ops: &[Op]) -> usize {
 
 /// Whether a fail argument can need a force word ([`ForceLoc::Word`]). A Ref
 /// box is read out of its home and a null out of nothing.
-fn may_need_force_word(arg: OpRef) -> bool {
+fn may_need_force_word(arg: &Operand) -> bool {
     if arg.is_none() {
         return false;
     }
     if arg.is_constant() {
-        return !arg.as_const_ptr().is_some_and(|g| g.is_null());
+        return !operand_const_ptr(arg).is_some_and(|g| g.is_null());
     }
-    arg.ty() != Some(Type::Ref)
+    arg.type_() != Type::Ref
 }
 
 /// Most force words one guard of the trace stores through
@@ -3167,7 +3179,7 @@ pub fn frame_force_slots(_inputargs: &[InputArgRc], ops: &[Op]) -> usize {
         .map(|op| {
             live_exit_fail_args(op)
                 .into_iter()
-                .filter(|&arg| may_need_force_word(arg))
+                .filter(may_need_force_word)
                 .count()
         })
         .max()
@@ -3193,15 +3205,15 @@ fn force_locs(
             // Inline-Const failargs have no `raw()` index (`ConstPtr` panics).
             if !live
                 || arg.is_none()
-                || (!arg.is_constant() && undefined == Some(arg.raw()))
-                || arg.as_const_ptr().is_some_and(|g| g.is_null())
+                || (undefined.is_some() && value_box_raw(&arg) == undefined)
+                || operand_const_ptr(&arg).is_some_and(|g| g.is_null())
             {
                 return ForceLoc::Zero;
             }
-            if let Some(home) = ref_homes.home(arg) {
+            if let Some(home) = ref_homes.home(&arg) {
                 return ForceLoc::Home(frame.home_ofs(home as u64) as u32);
             }
-            if let Some(g) = arg.as_const_ptr()
+            if let Some(g) = operand_const_ptr(&arg)
                 && let Some((base, index)) = const_tables.slot(const_table_base, g.0)
             {
                 return ForceLoc::GcTable(
@@ -3209,7 +3221,7 @@ fn force_locs(
                 );
             }
             assert!(
-                may_need_force_word(arg),
+                may_need_force_word(&arg),
                 "a Ref fail argument of a force guard has a home: {arg:?}"
             );
             let word = ForceLoc::Word(frame.force_slot_ofs(words) as u32);
@@ -3222,13 +3234,13 @@ fn force_locs(
 /// `CondCallGcWb` / `CondCallGcWbArray` are the rewriter's already-decided
 /// barrier ops (`rewrite.py gen_write_barrier` / `gen_write_barrier_array`);
 /// the stored value is no longer on the op, so the base is `arg(0)`.
-fn write_barrier_base(op: &Op, ref_values: &RefValues) -> Option<OpRef> {
+fn write_barrier_base(op: &Op, ref_values: &RefValues) -> Option<Operand> {
     if matches!(op.opcode, OpCode::CondCallGcWb | OpCode::CondCallGcWbArray) {
-        return Some(op.arg(0).to_opref());
+        return Some(op.arg(0));
     }
-    let val = op.arg(ref_store_value_arg(op)?).to_opref();
+    let val = op.arg(ref_store_value_arg(op)?);
     // `contains` returns false for constants, matching the gate's `not ConstPtr`.
-    ref_values.contains(val).then(|| op.arg(0).to_opref())
+    ref_values.contains(&val).then(|| op.arg(0))
 }
 /// `llsupport/gc.py WriteBarrierDescr` as the emitted barrier reads it, paired
 /// with the addresses of the two helpers its arms call.
@@ -3298,7 +3310,7 @@ fn emit_load_wb_flag_byte(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     wb: &WriteBarrierHelpers,
-    base_ref: OpRef,
+    base_ref: &Operand,
 ) {
     emit_resolve(sink, value_types, base_ref);
     sink.i32_wrap_i64();
@@ -3312,7 +3324,7 @@ fn emit_push_card_bitindex(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     wb: &WriteBarrierHelpers,
-    index: OpRef,
+    index: &Operand,
 ) {
     emit_resolve(sink, value_types, index);
     sink.i32_wrap_i64();
@@ -3331,8 +3343,8 @@ fn emit_push_card_addr(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     wb: &WriteBarrierHelpers,
-    base_ref: OpRef,
-    index: OpRef,
+    base_ref: &Operand,
+    index: &Operand,
 ) {
     emit_push_card_bitindex(sink, value_types, wb, index);
     sink.i32_const(3);
@@ -3359,8 +3371,8 @@ fn emit_inline_card_mark(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     wb: &WriteBarrierHelpers,
-    base_ref: OpRef,
-    index: OpRef,
+    base_ref: &Operand,
+    index: &Operand,
 ) {
     emit_push_card_addr(sink, value_types, wb, base_ref, index);
     emit_push_card_addr(sink, value_types, wb, base_ref, index);
@@ -3380,7 +3392,7 @@ fn emit_wb_helper_call(
     value_types: &ValueLocals,
     residual_types: &TypeInterner,
     fn_ptr: i64,
-    base_ref: OpRef,
+    base_ref: &Operand,
     gcmap_ptr: i64,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
@@ -3419,8 +3431,8 @@ fn emit_write_barrier(
     value_types: &ValueLocals,
     residual_types: Option<&TypeInterner>,
     wb: &WriteBarrierHelpers,
-    base_ref: OpRef,
-    card_index: Option<OpRef>,
+    base_ref: &Operand,
+    card_index: Option<&Operand>,
     gcmap_ptr: i64,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
@@ -3602,8 +3614,7 @@ impl HomeLiveness {
             // not a phi: dating it here would hide the unwritten
             // local from the post-collection reload.
             for a in op.getarglist().iter() {
-                let a = a.to_opref();
-                if matches!(a, OpRef::RefOp(_)) {
+                if is_ref_op_operand(a) {
                     continue;
                 }
                 if let Some(d) = value_box_raw(a).and_then(|id| def_pos.get_mut(id as usize)) {
@@ -3617,7 +3628,7 @@ impl HomeLiveness {
             if Self::is_unused(&last_use, op) {
                 continue;
             }
-            let mut note = |a: OpRef| {
+            let mut note = |a: &Operand| {
                 if let Some(id) = value_box_raw(a)
                     && (id as usize) < n
                 {
@@ -3625,11 +3636,11 @@ impl HomeLiveness {
                 }
             };
             for a in op.getarglist().iter() {
-                note(a.to_opref());
+                note(a);
             }
             if let Some(fa) = op.getfailargs() {
                 for a in fa.iter() {
-                    note(a.to_opref());
+                    note(a);
                 }
             }
         }
@@ -3659,8 +3670,7 @@ impl HomeLiveness {
                 continue;
             };
             for a in fa.iter() {
-                let a = a.to_opref();
-                if a.ty() != Some(Type::Ref) {
+                if a.type_() != Type::Ref {
                     continue;
                 }
                 let Some(id) = value_box_raw(a) else {
@@ -3893,11 +3903,10 @@ fn emit_store_site_homes(
 fn live_failarg_homes(op: &Op, ref_homes: &RefHomes) -> Vec<(u32, u32)> {
     let mut homes = Vec::new();
     for arg in live_exit_fail_args(op) {
-        if arg.is_none() || arg.is_constant() {
-            continue;
-        }
-        if let Some(h) = ref_homes.home(arg) {
-            homes.push((arg.raw(), h));
+        if let Some(id) = value_box_raw(&arg)
+            && let Some(h) = ref_homes.home_id(id)
+        {
+            homes.push((id, h));
         }
     }
     homes
@@ -4227,7 +4236,7 @@ pub fn frame_entry_reads_live_positions(
 /// `live_fail_arg_count(descr, exit_fail_args(op).len())`. `exit_fail_args`
 /// reads `getarglist()` on FINISH (`genop_finish`) and `getfailargs()` on a
 /// guard (`locs_for_fail`). An absent guard list is malformed IR.
-fn live_exit_fail_args(op: &Op) -> Vec<OpRef> {
+fn live_exit_fail_args(op: &Op) -> Vec<Operand> {
     let args = exit_fail_args(op);
     let live = live_fail_arg_mask(op.getdescr().as_ref(), args.len());
     args.into_iter()
@@ -4241,7 +4250,7 @@ pub struct GuardExit {
     /// resume positions name physical spill locations; holes own no slot.
     pub fail_locs: Vec<Option<usize>>,
     pub fail_index: u32,
-    pub fail_arg_refs: Vec<OpRef>,
+    pub fail_arg_ids: Vec<Option<u32>>,
     pub fail_arg_types: Vec<Type>,
     pub is_finish: bool,
     /// GUARD_NOT_FORCED(_2): where `force` reads each logical fail argument.
@@ -4256,7 +4265,7 @@ pub struct GuardExit {
     /// for `make_a_counter_per_value`. `None` when the guard is not a
     /// GUARD_VALUE, or when its operand is already one of the fail arguments
     /// and so already has a slot. See `counter_value_spill`.
-    pub counter_value_spill: Option<OpRef>,
+    pub counter_value_spill: Option<(u32, Type)>,
     /// Guest address of this guard's bridge-target cell. `0` when the
     /// module has no bridge dispatch. Stamped onto `adr_jump_offset`.
     pub bridge_cell: u32,
@@ -4438,12 +4447,12 @@ fn residual_callee_direct_emit_sig_at(
     func_arg: usize,
     expected: &TypedResidualSig,
 ) -> Option<TypedResidualSig> {
-    let func_ptr = op.getarglist().get(func_arg).map(|arg| arg.to_opref())?;
+    let func_ptr = op.getarglist().get(func_arg).cloned()?;
     if !func_ptr.is_constant() {
         // The descr is the type, the same call the native backends emit.
         return Some(expected.clone());
     }
-    let addr = resolve_const_bits(func_ptr);
+    let addr = resolve_const_bits(&func_ptr);
     match crate::residual_target_sig(addr) {
         Some(real) => {
             let real_typed = wasm_sig_to_typed(&real);
@@ -4559,7 +4568,7 @@ fn emit_typed_residual_call(
     value_types: &ValueLocals,
     args: &[Operand],
     params: &[ValType],
-    func: OpRef,
+    func: &Operand,
     site_gcmap: &[i64],
     site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
@@ -4571,25 +4580,24 @@ fn emit_typed_residual_call(
     for (arg, ty) in args.iter().zip(params) {
         match *ty {
             ValType::F64 => {
-                emit_resolve_f64(sink, value_types, arg.to_opref());
+                emit_resolve_f64(sink, value_types, arg);
             }
             ValType::I32 => {
-                emit_resolve(sink, value_types, arg.to_opref());
+                emit_resolve(sink, value_types, &arg);
                 sink.i32_wrap_i64();
             }
             ValType::F32 => {
-                let arg = arg.to_opref();
-                if arg.ty() == Some(Type::Float) {
+                if arg.type_() == Type::Float {
                     emit_resolve_f64(sink, value_types, arg);
                     sink.f32_demote_f64();
                 } else {
-                    emit_resolve(sink, value_types, arg);
+                    emit_resolve(sink, value_types, &arg);
                     sink.i32_wrap_i64();
                     sink.f32_reinterpret_i32();
                 }
             }
             _ => {
-                emit_resolve(sink, value_types, arg.to_opref());
+                emit_resolve(sink, value_types, &arg);
             }
         }
     }
@@ -4939,16 +4947,16 @@ fn collect_guards_and_vars(inputargs: &[InputArgRc], ops: &[Op]) -> (Vec<GuardEx
         // read returns the zero wasm initializes the local to. Const operands
         // are not value ids (`value_box_raw`).
         for a in op.getarglist().iter() {
-            widen_value_id(a.to_opref(), &mut max_var);
+            widen_value_id(a, &mut max_var);
         }
         if let Some(fa) = op.getfailargs() {
             for a in fa.iter() {
-                widen_value_id(a.to_opref(), &mut max_var);
+                widen_value_id(a, &mut max_var);
             }
         }
 
         if op.opcode.is_guard() || op.opcode == OpCode::Finish {
-            let fail_args: Vec<OpRef> = exit_fail_args(op);
+            let fail_args: Vec<Operand> = exit_fail_args(op);
             let fail_arg_types = op
                 .get_fail_arg_types()
                 .unwrap_or_else(|| fail_args.iter().map(|_| Type::Int).collect());
@@ -4983,15 +4991,16 @@ fn collect_guards_and_vars(inputargs: &[InputArgRc], ops: &[Op]) -> (Vec<GuardEx
             // Stamping, sizing and emission use the same live-position mask.
             // A compared operand carried only in a logical hole still needs
             // its own readable counter slot.
-            let counter_value_spill = counter_value_spill(op, &fail_args);
+            let counter_value_spill = counter_value_spill(op, &fail_args)
+                .and_then(|a| value_box_raw(&a).map(|id| (id, a.type_())));
             if op.opcode == OpCode::GuardValue
                 && let Some(fd) = meta_descr.as_ref().and_then(|d| d.as_fail_descr())
             {
-                let arg0 = op.arg(0).to_opref();
+                let arg0 = op.arg(0);
                 // The parked case is stamped after this loop, where the
                 // trace-wide slot is known.
                 if counter_value_spill.is_none()
-                    && let Some(idx) = live_fail_arg_position(op, &fail_args, arg0)
+                    && let Some(idx) = live_fail_arg_position(op, &fail_args, &arg0)
                 {
                     let type_tag = match fail_arg_types.get(idx) {
                         Some(Type::Ref) => majit_backend::STATUS_TY_REF,
@@ -5015,7 +5024,7 @@ fn collect_guards_and_vars(inputargs: &[InputArgRc], ops: &[Op]) -> (Vec<GuardEx
             guards.push(GuardExit {
                 fail_locs,
                 fail_index,
-                fail_arg_refs: fail_args,
+                fail_arg_ids: fail_args.iter().map(value_box_raw).collect(),
                 fail_arg_types,
                 is_finish: op.opcode == OpCode::Finish,
                 force_locs: Vec::new(),
@@ -5045,13 +5054,13 @@ fn park_guard_value_counters(guards: &mut [GuardExit], entry_arity: usize) {
     }
     let value_area = guards
         .iter()
-        .map(|g| live_fail_arg_extent(g.meta_descr.as_ref(), g.fail_arg_refs.len()))
+        .map(|g| live_fail_arg_extent(g.meta_descr.as_ref(), g.fail_arg_ids.len()))
         .max()
         .unwrap_or(0)
         .max(entry_arity);
     let physical_value_area = guards
         .iter()
-        .map(|g| live_fail_arg_count(g.meta_descr.as_ref(), g.fail_arg_refs.len()))
+        .map(|g| live_fail_arg_count(g.meta_descr.as_ref(), g.fail_arg_ids.len()))
         .max()
         .unwrap_or(0)
         .max(entry_arity);
@@ -5060,12 +5069,12 @@ fn park_guard_value_counters(guards: &mut [GuardExit], entry_arity: usize) {
             g.fail_locs.resize(value_area + 1, None);
             g.fail_locs[value_area] = Some(physical_value_area);
         }
-        if let Some(operand) = g.counter_value_spill
+        if let Some((_, ty)) = g.counter_value_spill
             && let Some(fd) = g.meta_descr.as_ref().and_then(|d| d.as_fail_descr())
         {
-            let type_tag = match operand.ty() {
-                Some(Type::Ref) => majit_backend::STATUS_TY_REF,
-                Some(Type::Float) => majit_backend::STATUS_TY_FLOAT,
+            let type_tag = match ty {
+                Type::Ref => majit_backend::STATUS_TY_REF,
+                Type::Float => majit_backend::STATUS_TY_FLOAT,
                 _ => majit_backend::STATUS_TY_INT,
             };
             fd.make_a_counter_per_value(value_area as u32, type_tag);
@@ -5319,22 +5328,22 @@ struct NurseryTidStore {
     width: usize,
 }
 
-fn nursery_header_tid_store(next: &Op, malloc_result: OpRef) -> Option<NurseryTidStore> {
+fn nursery_header_tid_store(next: &Op, malloc_result_id: u32) -> Option<NurseryTidStore> {
     if next.opcode != OpCode::GcStore || next.num_args() < 4 {
         return None;
     }
-    if next.arg(0).to_opref() != malloc_result {
+    if value_box_raw(&next.arg(0)) != Some(malloc_result_id) {
         return None;
     }
-    let offset = const_operand_value(next.arg(1).to_opref())?;
+    let offset = const_operand_value(&next.arg(1))?;
     if offset != -(GcHeader::SIZE as i64) {
         return None;
     }
-    let width = const_operand_value(next.arg(3).to_opref())?;
+    let width = const_operand_value(&next.arg(3))?;
     if width != std::mem::size_of::<usize>() as i64 {
         return None;
     }
-    let tid = const_operand_value(next.arg(2).to_opref())?;
+    let tid = const_operand_value(&next.arg(2))?;
     Some(NurseryTidStore {
         tid,
         offset,
@@ -5352,8 +5361,8 @@ fn emit_alloc_array_helper(
     value_types: &ValueLocals,
     type_id: i64,
     base_size: i64,
-    itemsize: OpRef,
-    length: OpRef,
+    itemsize: &Operand,
+    length: &Operand,
     len_offset: i64,
     new_array_fn_ptr: i64,
     residual_types: &TypeInterner,
@@ -5929,11 +5938,11 @@ fn value_id_end(inputargs: &[InputArgRc], ops: &[Op]) -> u32 {
             end = end.max(id + 1);
         }
         for a in op.getarglist().iter() {
-            widen_value_id(a.to_opref(), &mut end);
+            widen_value_id(a, &mut end);
         }
         if let Some(fa) = op.getfailargs() {
             for a in fa.iter() {
-                widen_value_id(a.to_opref(), &mut end);
+                widen_value_id(a, &mut end);
             }
         }
     }
@@ -5959,9 +5968,10 @@ fn rebase_region_value_ids(
     offset: u32,
 ) -> Result<(InlinedBridge, u32), BackendError> {
     let shift = |r: OpRef| -> OpRef {
-        match value_box_raw(r) {
-            Some(id) => r.with_raw(id + offset),
-            None => r,
+        if r.is_none() || r.is_constant() || r.is_temp_var() || r.ty() == Some(Type::Void) {
+            r
+        } else {
+            r.with_raw(r.raw() + offset)
         }
     };
 
@@ -6249,7 +6259,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
             })?;
         let source_args = live_fail_arg_count(
             source_guard.meta_descr.as_ref(),
-            source_guard.fail_arg_refs.len(),
+            source_guard.fail_arg_ids.len(),
         );
         if source_args != bridge.inputargs.len() {
             return Err(BackendError::Unsupported(format!(
@@ -6552,8 +6562,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
                     .iter()
                     .filter(|op| {
                         op.opcode.is_call_release_gil()
-                            && const_operand_value(op.arg(0).to_opref())
-                                .is_some_and(|save_err| save_err != 0)
+                            && const_operand_value(&op.arg(0)).is_some_and(|save_err| save_err != 0)
                     })
                     .map(|_| 1),
             )
@@ -7123,7 +7132,7 @@ fn spill_helper_arities(guards: &[GuardExit], frame: FrameGeometry) -> Vec<usize
         *uses
             .entry(live_fail_arg_count(
                 guard.meta_descr.as_ref(),
-                guard.fail_arg_refs.len(),
+                guard.fail_arg_ids.len(),
             ))
             .or_default() += 1;
     }
@@ -7308,20 +7317,18 @@ fn emit_dynamic_exit_header(sink: &mut PeepSink<'_, '_>, field: u64, word_byte: 
 /// the helper runs. Inline failarg values themselves go through
 /// [`emit_resolve_failarg`] (the wasm local).
 fn home_load_offset(
-    opref: OpRef,
+    arg: &Operand,
     gc_table_slots: &IndexMap<u32, (u32, i64)>,
     ref_homes: &RefHomes,
     frame: FrameGeometry,
 ) -> Option<u64> {
-    if opref.is_none() || opref.is_constant() {
-        return None;
-    }
+    let id = value_box_raw(arg)?;
     // Outlined copy skips a preamble `LoadFromGcTable` the same way
     // `emit_resolve_failarg` rematerializes it instead of the home.
-    if gc_table_slots.contains_key(&opref.raw()) {
+    if gc_table_slots.contains_key(&id) {
         return None;
     }
-    let home = ref_homes.home(opref)?;
+    let home = ref_homes.home_id(id)?;
     Some(frame.home_ofs(home as u64))
 }
 
@@ -7439,7 +7446,7 @@ fn outline_guard_record(
     let mut srcs = Vec::with_capacity(args.len());
     let mut dests = Vec::with_capacity(args.len());
     for (i, arg) in args.iter().enumerate() {
-        let src = home_load_offset(*arg, gc_table_slots, ref_homes, frame)?;
+        let src = home_load_offset(arg, gc_table_slots, ref_homes, frame)?;
         let dest = frame.spill_slot_ofs(i as u64);
         srcs.push(u32::try_from(src).ok()?);
         dests.push(u32::try_from(dest).ok()?);
@@ -7912,11 +7919,11 @@ fn build_function(
     // and the fall-through path `br`s over each loader. Key 0 (and any
     // out-of-range key) runs the function from its entry (the preamble).
     // Every count below is over the resumable prefix — labels 0..=header.
-    let all_label_args: Vec<Vec<OpRef>> = ops
+    let all_label_args: Vec<Vec<Operand>> = ops
         .iter()
         .filter(|op| op.opcode == OpCode::Label)
         .take(num_labels)
-        .map(|op| op.getarglist().iter().map(|a| a.to_opref()).collect())
+        .map(|op| op.getarglist().to_vec())
         .collect();
 
     // Load inputs from frame into locals, and store Ref inputs to their homes.
@@ -7993,7 +8000,7 @@ fn build_function(
     // collecting site after that LABEL: `before_call` / `_sync_var_to_stack`).
     let load_label_args = |sink: &mut PeepSink<'_, '_>, j: usize| {
         for (i, la) in all_label_args[j].iter().enumerate() {
-            let is_ref = la.ty() == Some(Type::Ref);
+            let is_ref = la.type_() == Type::Ref;
             if label_param_entry && all_label_args[j].len() <= label_param_arity {
                 load_param(sink, i, is_ref);
             } else {
@@ -8005,13 +8012,14 @@ fn build_function(
                     sink.i64_load(mem64(offset));
                 }
             }
-            if value_types.ty(la.raw()) == ValType::F64 {
+            let la_id = value_box_raw(la).expect("LABEL arg must have value id");
+            if value_types.ty(la_id) == ValType::F64 {
                 sink.f64_reinterpret_i64();
             }
-            sink.local_set(value_types.local(la.raw()));
-            if let Some(h) = ref_homes.home(*la) {
+            sink.local_set(value_types.local(la_id));
+            if let Some(h) = ref_homes.home_id(la_id) {
                 sink.local_get(0);
-                sink.local_get(value_types.local(la.raw()));
+                sink.local_get(value_types.local(la_id));
                 sink.i64_store(mem64(frame.home_ofs(h as u64)));
             }
         }
@@ -8195,12 +8203,12 @@ fn build_function(
             // keeps those offsets); Refs use the high, GC-rooted capture
             // region so a chained bridge cannot overwrite them with its own
             // low home mapping.
-            for &r in &label_resume.per_label[labels_passed] {
+            for &id in &label_resume.per_label[labels_passed] {
                 let storage = label_resume
-                    .storage(r)
+                    .storage_id(id)
                     .expect("LABEL live-in has assigned capture storage");
                 sink.local_get(0);
-                emit_resolve(&mut sink, value_types, r);
+                emit_resolve_id(&mut sink, value_types, id);
                 sink.i64_store(mem64(label_resume.frame_offset(storage, frame)));
             }
             sink.br(1); // segment done -> past_loader_j, over the resume loader
@@ -8330,14 +8338,9 @@ fn build_function(
             continue;
         }
         if let Some(kind) = cond_kind_of(op.opcode) {
-            match next_op_can_accept_cc(
-                ops,
-                op_idx,
-                op.pos().get(),
-                &liveness,
-                label_resume,
-                ref_homes,
-            ) {
+            match result_value_raw(op).and_then(|id| {
+                next_op_can_accept_cc(ops, op_idx, id, &liveness, label_resume, ref_homes)
+            }) {
                 Some(next)
                     if matches!(
                         next.opcode,
@@ -8469,9 +8472,7 @@ fn build_function(
                     sink.local_get(0); // frame_ptr argument to the loop
                     for k in 0..wide_arity {
                         match jump_args.get(k) {
-                            Some(jump_arg) => {
-                                emit_resolve(&mut sink, value_types, jump_arg.to_opref())
-                            }
+                            Some(jump_arg) => emit_resolve(&mut sink, value_types, jump_arg),
                             // `compile_bridge` accepts this JUMP only when its
                             // arity equals the target label's argument count,
                             // and the loader reads exactly that many, so the
@@ -8489,7 +8490,7 @@ fn build_function(
                     // Narrow entry (shim or non-wide body) already checks.
                     for (i, jump_arg) in jump_args.iter().enumerate() {
                         sink.local_get(0); // frame_ptr
-                        emit_resolve(&mut sink, value_types, jump_arg.to_opref());
+                        emit_resolve(&mut sink, value_types, jump_arg);
                         // Narrow shim reloads `spill_slot_ofs` of the target.
                         sink.i64_store(mem64(jump_frame.spill_slot_ofs(i as u64)));
                     }
@@ -8516,12 +8517,13 @@ fn build_function(
                     let jump_args = op.getarglist();
                     for (i, jump_arg) in jump_args.iter().enumerate() {
                         sink.local_get(0);
-                        let opref = jump_arg.to_opref();
-                        if !opref.is_constant() && value_types.ty(opref.raw()) == ValType::F64 {
-                            emit_resolve_f64(&mut sink, value_types, opref);
+                        if value_box_raw(jump_arg)
+                            .is_some_and(|id| value_types.ty(id) == ValType::F64)
+                        {
+                            emit_resolve_f64(&mut sink, value_types, jump_arg);
                             sink.i64_reinterpret_f64();
                         } else {
-                            emit_resolve(&mut sink, value_types, opref);
+                            emit_resolve(&mut sink, value_types, jump_arg);
                         }
                         sink.i64_store(mem64(frame.spill_slot_ofs(i as u64)));
                     }
@@ -8560,36 +8562,36 @@ fn build_function(
                 // read and write unchanged.
                 let moved: Vec<usize> = (0..n)
                     .filter(|&i| {
-                        let jarg = jump_args[i].to_opref();
-                        if jarg.is_constant() {
+                        let (Some(jid), Some(lid)) =
+                            (value_box_raw(&jump_args[i]), value_box_raw(&label_args[i]))
+                        else {
                             return true;
-                        }
-                        let larg = label_args[i];
-                        if larg.is_constant() {
-                            return true;
-                        }
-                        jarg.raw() != larg.raw()
-                            && value_types.local(jarg.raw()) != value_types.local(larg.raw())
+                        };
+                        jid != lid && value_types.local(jid) != value_types.local(lid)
                     })
                     .collect();
                 debug_assert!(
                     {
-                        let mut seen: Vec<u32> = label_args[..n].iter().map(|a| a.raw()).collect();
+                        let mut seen: Vec<u32> =
+                            label_args[..n].iter().filter_map(value_box_raw).collect();
                         seen.sort_unstable();
                         seen.windows(2).all(|w| w[0] != w[1])
                     },
                     "LABEL args must be distinct for the identity-pair skip to be a no-op"
                 );
                 for &i in &moved {
-                    let label_arg = label_args[i];
-                    if value_types.ty(label_arg.raw()) == ValType::F64 {
-                        emit_resolve_f64(&mut sink, value_types, jump_args[i].to_opref());
+                    let label_id =
+                        value_box_raw(&label_args[i]).expect("LABEL arg must have value id");
+                    if value_types.ty(label_id) == ValType::F64 {
+                        emit_resolve_f64(&mut sink, value_types, &jump_args[i]);
                     } else {
-                        emit_resolve(&mut sink, value_types, jump_args[i].to_opref());
+                        emit_resolve(&mut sink, value_types, &jump_args[i]);
                     }
                 }
                 for &i in moved.iter().rev() {
-                    sink.local_set(value_types.local(label_args[i].raw()));
+                    let label_id =
+                        value_box_raw(&label_args[i]).expect("LABEL arg must have value id");
+                    sink.local_set(value_types.local(label_id));
                 }
                 // Locals only. A rebound LABEL-arg home still holds the
                 // pre-JUMP value; the first collecting site after that
@@ -8710,8 +8712,8 @@ fn build_function(
                 // emit_resolve pushes an F64 operand's i64 bits, so i64_ne is the
                 // correct compare for both int and float — an IEEE f64.ne would
                 // wrongly pass -0.0 == +0.0 (and fail NaN == same-bit NaN).
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
+                emit_resolve(&mut sink, value_types, &op.arg(1));
                 sink.i64_ne();
                 emit_guard_if_exit(
                     &mut sink,
@@ -8724,7 +8726,7 @@ fn build_function(
                 guard_idx += 1;
             }
             OpCode::GuardNonnull => {
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i64_eqz();
                 emit_guard_if_exit(
                     &mut sink,
@@ -8737,7 +8739,7 @@ fn build_function(
                 guard_idx += 1;
             }
             OpCode::GuardIsnull => {
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i64_const(0);
                 sink.i64_ne();
                 emit_guard_if_exit(
@@ -8763,14 +8765,14 @@ fn build_function(
                     return Err(gcremovetypeptr_class_guard_unsupported(op.opcode));
                 };
                 let off = off_usize as u64;
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i32_wrap_i64(); // struct ptr (i64) → i32 address
                 // The typeptr (`ob_type`) is a pointer-width field: 4
                 // bytes on wasm32. Reading it as i64 would fold in the
                 // following field's bytes and never match the class
                 // immediate. Load 4 bytes and zero-extend.
                 sink.i64_load32_u(memarg(off, 2));
-                emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(1));
                 sink.i64_ne();
                 emit_guard_if_exit(
                     &mut sink,
@@ -8793,8 +8795,8 @@ fn build_function(
                     return Err(gcremovetypeptr_class_guard_unsupported(op.opcode));
                 };
                 let off = off_usize as u64;
-                let ptr = op.arg(0).to_opref();
-                let class = op.arg(1).to_opref();
+                let ptr = op.arg(0);
+                let class = op.arg(1);
                 emit_guard_exit_after_fail_block(
                     &mut sink,
                     value_types,
@@ -8803,13 +8805,13 @@ fn build_function(
                     block_exit_depth,
                     guard_dispatch,
                     |sink, value_types| {
-                        emit_resolve(sink, value_types, ptr);
+                        emit_resolve(sink, value_types, &ptr);
                         sink.i64_eqz();
                         sink.br_if(0);
-                        emit_resolve(sink, value_types, ptr);
+                        emit_resolve(sink, value_types, &ptr);
                         sink.i32_wrap_i64();
                         sink.i64_load32_u(memarg(off, 2));
-                        emit_resolve(sink, value_types, class);
+                        emit_resolve(sink, value_types, &class);
                         sink.i64_eq();
                         sink.br_if(1);
                     },
@@ -8960,7 +8962,7 @@ fn build_function(
                 let exc_value_addr = runtime_addr(crate::jit_exc_value_addr);
                 sink.i32_const(exc_type_addr);
                 sink.i64_load(mem64(0));
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i64_ne();
                 emit_guard_if_exit(
                     &mut sink,
@@ -8973,8 +8975,7 @@ fn build_function(
                 guard_idx += 1;
                 // Success path: capture the caught exception into the result
                 // var, then clear both slots.
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     sink.i32_const(exc_value_addr);
                     sink.i64_load(mem64(0));
                     sink.local_set(value_types.local(vi));
@@ -9078,13 +9079,12 @@ fn build_function(
             // compare path mints it as `int_between(-1, i2 >> 48, 1)`, so a
             // trace can carry it.
             OpCode::IntBetween => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
+                    emit_resolve(&mut sink, value_types, &op.arg(1));
                     sink.i64_le_s();
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
-                    emit_resolve(&mut sink, value_types, op.arg(2).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(1));
+                    emit_resolve(&mut sink, value_types, &op.arg(2));
                     sink.i64_lt_s();
                     sink.i32_and();
                     sink.i64_extend_i32_u();
@@ -9099,12 +9099,11 @@ fn build_function(
             // through the shared table, staying guest-side rather than
             // declining the whole trace or crossing the host trampoline.
             OpCode::FloatMod => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     let type_idx =
                         types.typed(vec![ValType::F64, ValType::F64], Some(ValType::F64));
-                    emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
-                    emit_resolve_f64(&mut sink, value_types, op.arg(1).to_opref());
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(0));
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(1));
                     sink.i32_const(alloc.fmod_fn_ptr as i32);
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, type_idx);
@@ -9115,11 +9114,10 @@ fn build_function(
             // ── Extended integer ops ──
             OpCode::IntSignext => {
                 // int_signext(val, num_bytes): sign-extend from num_bytes width
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    let arg1 = op.arg(1).to_opref();
-                    if let Some(num_bytes) = const_operand_value(arg1) {
-                        emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    let arg1 = op.arg(1);
+                    if let Some(num_bytes) = const_operand_value(&arg1) {
+                        emit_resolve(&mut sink, value_types, &op.arg(0));
                         let shift = 64 - num_bytes * 8;
                         if shift > 0 && shift < 64 {
                             sink.i64_const(shift);
@@ -9133,21 +9131,21 @@ fn build_function(
                         // producer guarantees a positive width. Wasm shifts
                         // mask their count, so compute both candidates and
                         // select the shifted one only inside the valid range.
-                        let value = op.arg(0).to_opref();
+                        let value = op.arg(0);
                         let emit_shift = |sink: &mut PeepSink<'_, '_>| {
                             sink.i64_const(8);
-                            emit_resolve(sink, value_types, arg1);
+                            emit_resolve(sink, value_types, &arg1);
                             sink.i64_sub();
                             sink.i64_const(3);
                             sink.i64_shl();
                         };
-                        emit_resolve(&mut sink, value_types, value);
+                        emit_resolve(&mut sink, value_types, &value);
                         emit_shift(&mut sink);
                         sink.i64_shl();
                         emit_shift(&mut sink);
                         sink.i64_shr_s();
-                        emit_resolve(&mut sink, value_types, value);
-                        emit_resolve(&mut sink, value_types, arg1);
+                        emit_resolve(&mut sink, value_types, &value);
+                        emit_resolve(&mut sink, value_types, &arg1);
                         sink.i64_const(8);
                         sink.i64_le_s();
                         sink.select();
@@ -9157,9 +9155,8 @@ fn build_function(
             }
             OpCode::IntForceGeZero => {
                 // max(val, 0)
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     // `select` answers with the FIRST value when its condition
                     // holds, so the condition is the one that keeps `val`.
                     let tmp_local = value_types.local(vi); // reuse result local as temp
@@ -9175,10 +9172,9 @@ fn build_function(
 
             // ── Float floor/mod ──
             OpCode::FloatFloorDiv => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
-                    emit_resolve_f64(&mut sink, value_types, op.arg(1).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(0));
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(1));
                     sink.f64_div();
                     sink.f64_floor();
                     sink.local_set(value_types.local(vi));
@@ -9187,40 +9183,35 @@ fn build_function(
 
             // ── Float/Int conversions ──
             OpCode::CastFloatToInt => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(0));
                     sink.i64_trunc_sat_f64_s();
                     sink.local_set(value_types.local(vi));
                 }
             }
             OpCode::CastIntToFloat => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.f64_convert_i64_s();
                     sink.local_set(value_types.local(vi));
                 }
             }
             OpCode::ConvertFloatBytesToLonglong => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.local_set(value_types.local(vi));
                 }
             }
             OpCode::ConvertLonglongBytesToFloat => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.f64_reinterpret_i64();
                     sink.local_set(value_types.local(vi));
                 }
             }
             OpCode::CastFloatToSinglefloat => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(0));
                     sink.f32_demote_f64();
                     sink.i32_reinterpret_f32();
                     sink.i64_extend_i32_u();
@@ -9228,9 +9219,8 @@ fn build_function(
                 }
             }
             OpCode::CastSinglefloatToFloat => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_wrap_i64();
                     sink.f32_reinterpret_i32();
                     sink.f64_promote_f32();
@@ -9253,18 +9243,16 @@ fn build_function(
                 // `i64.extend_i32_s` is a no-op for a real heap pointer (top bit
                 // clear on a <2GB linear memory), so this is the width-correct
                 // lowering for both tagged and boxed operands.
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_wrap_i64();
                     sink.i64_extend_i32_s();
                     sink.local_set(value_types.local(vi));
                 }
             }
             OpCode::CastIntToPtr | OpCode::CastOpaquePtr => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     if op.opcode == OpCode::CastIntToPtr {
                         // The word is a sign-extended address
                         // (`CastPtrToInt`); a Ref is zero-extended.
@@ -9286,27 +9274,23 @@ fn build_function(
 
             // ── SameAs (forwarding) ──
             OpCode::SameAsI | OpCode::SameAsR => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    let source = op.arg(0).to_opref();
-                    if source.is_none()
-                        || source.is_constant()
-                        || value_types.local(source.raw()) != value_types.local(vi)
+                if let Some(vi) = result_value_raw(op) {
+                    let source = op.arg(0);
+                    if value_box_raw(&source)
+                        .is_none_or(|src| value_types.local(src) != value_types.local(vi))
                     {
-                        emit_resolve(&mut sink, value_types, source);
+                        emit_resolve(&mut sink, value_types, &source);
                         sink.local_set(value_types.local(vi));
                     }
                 }
             }
             OpCode::SameAsF => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    let source = op.arg(0).to_opref();
-                    if source.is_none()
-                        || source.is_constant()
-                        || value_types.local(source.raw()) != value_types.local(vi)
+                if let Some(vi) = result_value_raw(op) {
+                    let source = op.arg(0);
+                    if value_box_raw(&source)
+                        .is_none_or(|src| value_types.local(src) != value_types.local(vi))
                     {
-                        emit_resolve_f64(&mut sink, value_types, source);
+                        emit_resolve_f64(&mut sink, value_types, &source);
                         sink.local_set(value_types.local(vi));
                     }
                 }
@@ -9314,9 +9298,8 @@ fn build_function(
 
             // ── Field access (direct memory operations) ──
             OpCode::GetfieldGcI | OpCode::GetfieldRawI => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref()); // struct ptr (i64)
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0)); // struct ptr (i64)
                     sink.i32_wrap_i64(); // convert to i32 address
                     let field_offset = field_offset_from_descr(op);
                     let (size, signed) = field_size_sign_from_descr(op);
@@ -9330,9 +9313,8 @@ fn build_function(
                 }
             }
             OpCode::GetfieldGcR | OpCode::GetfieldRawR => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_wrap_i64();
                     let field_offset = field_offset_from_descr(op);
                     // Pointer load. The imported memory is not shared, so
@@ -9350,14 +9332,14 @@ fn build_function(
                 // Ordered SETFIELD_GC survives rewrite with its FieldDescr
                 // (`GcRewriterAssembler.transform_to_gc_load`); the rewriter
                 // still emits COND_CALL_GC_WB ahead of a ref store.
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref()); // struct ptr
+                emit_resolve(&mut sink, value_types, &op.arg(0)); // struct ptr
                 sink.i32_wrap_i64();
                 let field_offset = field_offset_from_descr(op);
                 if field_is_float_from_descr(op) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(1).to_opref());
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(1));
                     emit_float_store(&mut sink, field_offset, field_size_sign_from_descr(op).0)?;
                 } else {
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref()); // value
+                    emit_resolve(&mut sink, value_types, &op.arg(1)); // value
                     let size = setfield_store_size_from_descr(op);
                     emit_sized_int_store(&mut sink, field_offset, size);
                 }
@@ -9365,9 +9347,8 @@ fn build_function(
 
             // ── Float field access ──
             OpCode::GetfieldGcF | OpCode::GetfieldRawF => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_wrap_i64();
                     let field_offset = field_offset_from_descr(op);
                     emit_float_load(&mut sink, field_offset, field_size_sign_from_descr(op).0)?;
@@ -9377,9 +9358,8 @@ fn build_function(
 
             // ── Array access ──
             OpCode::ArraylenGc => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref()); // array ptr
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0)); // array ptr
                     sink.i32_wrap_i64();
                     let (len_offset, len_size) = array_len_layout_from_descr(op);
                     // The length is a word-sized field (`Signed`/`WORD`): read it
@@ -9391,8 +9371,7 @@ fn build_function(
                 }
             }
             OpCode::GetarrayitemGcI | OpCode::GetarrayitemGcPureI | OpCode::GetarrayitemRawI => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     let base_size = emit_array_addr(&mut sink, value_types, op);
                     let (item_size, signed) = array_item_access_size_sign(op);
                     emit_sized_int_load(&mut sink, base_size, item_size, signed);
@@ -9400,8 +9379,7 @@ fn build_function(
                 }
             }
             OpCode::GetarrayitemGcR | OpCode::GetarrayitemGcPureR | OpCode::GetarrayitemRawR => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     let base_size = emit_array_addr(&mut sink, value_types, op);
                     let (item_size, signed) = array_item_access_size_sign(op);
                     emit_sized_int_load(&mut sink, base_size, item_size, signed);
@@ -9409,8 +9387,7 @@ fn build_function(
                 }
             }
             OpCode::GetarrayitemGcF | OpCode::GetarrayitemGcPureF | OpCode::GetarrayitemRawF => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     let base_size = emit_array_addr(&mut sink, value_types, op);
                     emit_float_load(&mut sink, base_size, array_item_access_size_sign(op).0)?;
                     sink.local_set(value_types.local(vi));
@@ -9422,10 +9399,10 @@ fn build_function(
             OpCode::SetarrayitemRaw => {
                 let base_size = emit_array_addr(&mut sink, value_types, op);
                 if array_item_is_float_from_descr(op) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(2).to_opref());
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(2));
                     emit_float_store(&mut sink, base_size, array_item_access_size_sign(op).0)?;
                 } else {
-                    emit_resolve(&mut sink, value_types, op.arg(2).to_opref()); // value
+                    emit_resolve(&mut sink, value_types, &op.arg(2)); // value
                     // A Ref item is pointer-width (4 bytes on wasm32). Storing a
                     // fixed 8 bytes would clobber the next item, or run past the
                     // array end on the last item and corrupt the heap.
@@ -9474,8 +9451,7 @@ fn build_function(
             // operands. Supporting them here lets wasm consume the same
             // `GcRewriterImpl` output as the native backends.
             OpCode::GcLoadIndexedI | OpCode::GcLoadIndexedR | OpCode::GcLoadIndexedF => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     if op.num_args() < 5 {
                         return Err(BackendError::Unsupported(format!(
                             "wasm codegen: {:?} expects [base, index, scale, offset, size]",
@@ -9502,20 +9478,15 @@ fn build_function(
                 }
             }
             OpCode::GcLoadI | OpCode::GcLoadR | OpCode::GcLoadF => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     if op.num_args() < 3 {
                         return Err(BackendError::Unsupported(format!(
                             "wasm codegen: {:?} expects [base, offset, size]",
                             op.opcode
                         )));
                     }
-                    let offset = emit_gc_offset_addr(
-                        &mut sink,
-                        value_types,
-                        op.arg(0).to_opref(),
-                        op.arg(1).to_opref(),
-                    );
+                    let offset =
+                        emit_gc_offset_addr(&mut sink, value_types, &op.arg(0), &op.arg(1));
                     let (size, signed) = gc_rewrite_access_size(op, 2)?;
                     let size = wasm_ref_access_size(op.opcode == OpCode::GcLoadR, size);
                     if op.opcode == OpCode::GcLoadF {
@@ -9540,23 +9511,18 @@ fn build_function(
                         "wasm codegen: GcStore expects [base, offset, value, size]".into(),
                     ));
                 }
-                let offset = emit_gc_offset_addr(
-                    &mut sink,
-                    value_types,
-                    op.arg(0).to_opref(),
-                    op.arg(1).to_opref(),
-                );
+                let offset = emit_gc_offset_addr(&mut sink, value_types, &op.arg(0), &op.arg(1));
                 let (size, _) = gc_rewrite_access_size(op, 3)?;
-                let val = op.arg(2).to_opref();
-                let size = wasm_ref_access_size(val.ty() == Some(Type::Ref), size);
+                let val = op.arg(2);
+                let size = wasm_ref_access_size(val.type_() == Type::Ref, size);
                 // Size 8 stays the bit-preserving integer store below.
                 // `get_type_flag` never pairs a float value with another width.
-                if value_is_f64(value_types, val) && size != 8 {
+                if value_is_f64(value_types, &val) && size != 8 {
                     return Err(BackendError::Unsupported(format!(
                         "wasm codegen: float memory store has size {size} (get_type_flag: lltype.Float is 8 bytes)"
                     )));
                 }
-                emit_resolve(&mut sink, value_types, val);
+                emit_resolve(&mut sink, value_types, &val);
                 emit_sized_int_store(&mut sink, offset, size);
             }
             OpCode::GcStoreIndexed => {
@@ -9569,16 +9535,16 @@ fn build_function(
                 }
                 let offset = emit_gc_indexed_addr(&mut sink, value_types, op, 3, 4)?;
                 let (size, _) = gc_rewrite_access_size(op, 5)?;
-                let val = op.arg(2).to_opref();
-                let size = wasm_ref_access_size(val.ty() == Some(Type::Ref), size);
+                let val = op.arg(2);
+                let size = wasm_ref_access_size(val.type_() == Type::Ref, size);
                 // Size 8 stays the bit-preserving integer store below.
                 // `get_type_flag` never pairs a float value with another width.
-                if value_is_f64(value_types, val) && size != 8 {
+                if value_is_f64(value_types, &val) && size != 8 {
                     return Err(BackendError::Unsupported(format!(
                         "wasm codegen: float memory store has size {size} (get_type_flag: lltype.Float is 8 bytes)"
                     )));
                 }
-                emit_resolve(&mut sink, value_types, val);
+                emit_resolve(&mut sink, value_types, &val);
                 emit_sized_int_store(&mut sink, offset, size);
             }
 
@@ -9590,8 +9556,7 @@ fn build_function(
                 // The result is the caught exception the resumed handler reads,
                 // so it must be written even though the slots themselves are
                 // shared with the host: skipping the op leaves the local null.
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     sink.i32_const(runtime_addr(crate::jit_exc_value_addr));
                     sink.i64_load(mem64(0));
                     sink.local_set(value_types.local(vi));
@@ -9606,8 +9571,7 @@ fn build_function(
             OpCode::SaveExcClass => {
                 // x86/assembler.py genop_save_exc_class:
                 //   MOV resloc, [pos_exception]
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     sink.i32_const(runtime_addr(crate::jit_exc_type_addr));
                     sink.i64_load(mem64(0));
                     sink.local_set(value_types.local(vi));
@@ -9618,10 +9582,10 @@ fn build_function(
                 //   MOV [pos_exc_value], excvalloc
                 //   MOV [pos_exception], exctploc
                 sink.i32_const(runtime_addr(crate::jit_exc_value_addr));
-                emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(1));
                 sink.i64_store(mem64(0));
                 sink.i32_const(runtime_addr(crate::jit_exc_type_addr));
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i64_store(mem64(0));
             }
 
@@ -9634,7 +9598,7 @@ fn build_function(
                     value_types,
                     residual_types,
                     wb,
-                    op.arg(0).to_opref(),
+                    &op.arg(0),
                     None,
                     site_gcmap.get(op_idx).copied().unwrap_or(0),
                     ca.ca_reload_fn_ptr,
@@ -9644,15 +9608,15 @@ fn build_function(
             OpCode::CondCallGcWbArray => {
                 // rewrite.py `gen_write_barrier_array`: cards_set == 0
                 // falls through to the plain remembered barrier.
-                let card =
-                    (wb.cards_set != 0 && wb.array_fn_ptr != 0).then(|| op.arg(1).to_opref());
+                let card = (wb.cards_set != 0 && wb.array_fn_ptr != 0).then(|| op.arg(1));
+                let wb_base = op.arg(0);
                 emit_write_barrier(
                     &mut sink,
                     value_types,
                     residual_types,
                     wb,
-                    op.arg(0).to_opref(),
-                    card,
+                    &wb_base,
+                    card.as_ref(),
                     site_gcmap.get(op_idx).copied().unwrap_or(0),
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
@@ -9669,7 +9633,7 @@ fn build_function(
                 // `do_conditional_call` asserts the callee forces no virtual or
                 // virtualizable, so unlike the CALL arm this needs no force
                 // bracket.
-                let func = op.arg(1).to_opref();
+                let func = op.arg(1);
                 let call_args = &op.getarglist()[2..];
                 let cond_on_stack = fused_condcall_at == Some(op_idx);
                 if cond_on_stack {
@@ -9682,7 +9646,7 @@ fn build_function(
                 if cond_on_stack {
                     sink.if_(BlockType::Empty);
                 } else {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i64_eqz();
                     sink.if_(BlockType::Empty);
                     sink.else_();
@@ -9690,9 +9654,9 @@ fn build_function(
                 if let (Some(base), Some(nargs)) = (residual_types, conditional_call_i64_arity(op))
                 {
                     for arg in call_args {
-                        emit_resolve(&mut sink, value_types, arg.to_opref());
+                        emit_resolve(&mut sink, value_types, arg);
                     }
-                    emit_resolve(&mut sink, value_types, func);
+                    emit_resolve(&mut sink, value_types, &func);
                     sink.i32_wrap_i64();
                     emit_store_site_homes(
                         &mut sink,
@@ -9712,9 +9676,9 @@ fn build_function(
                     (true_void_types, conditional_call_true_void_arity(op))
                 {
                     for arg in call_args {
-                        emit_resolve(&mut sink, value_types, arg.to_opref());
+                        emit_resolve(&mut sink, value_types, arg);
                     }
-                    emit_resolve(&mut sink, value_types, func);
+                    emit_resolve(&mut sink, value_types, &func);
                     sink.i32_wrap_i64();
                     emit_store_site_homes(
                         &mut sink,
@@ -9736,7 +9700,7 @@ fn build_function(
                         value_types,
                         call_args,
                         params,
-                        func,
+                        &func,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
@@ -9753,13 +9717,12 @@ fn build_function(
                     // `jit_init_module_sigs`) preserve `i32`/`i64`/`f32`/`f64`
                     // and `sret` signatures across `jit_call`.
                     let jit_call = jit_call_idx.expect("COND_CALL needs jit_call");
-                    let arg_refs: Vec<OpRef> = call_args.iter().map(|arg| arg.to_opref()).collect();
                     emit_residual_trampoline_call(
                         &mut sink,
                         value_types,
                         jit_call,
-                        func,
-                        &arg_refs,
+                        &func,
+                        call_args,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
@@ -9814,10 +9777,10 @@ fn build_function(
                 // `do_conditional_call` asserts the callee forces no virtual or
                 // virtualizable, so unlike the CALL arm this needs no force
                 // bracket.
-                let vi = op.pos().get().raw();
-                let has_result = !OpRef::raw_is_constant(vi);
-                let cond = op.arg(0).to_opref();
-                let func = op.arg(1).to_opref();
+                let result_id = result_value_raw(op);
+                let has_result = result_id.is_some();
+                let cond = op.arg(0);
+                let func = op.arg(1);
                 let call_args = &op.getarglist()[2..];
                 let cond_on_stack = fused_condcall_at == Some(op_idx);
                 if cond_on_stack {
@@ -9829,27 +9792,31 @@ fn build_function(
                     // and otherwise returns that predicate.
                     sink.i64_extend_i32_u();
                     if has_result {
-                        sink.local_tee(value_types.local(vi));
+                        if let Some(vi) = result_id {
+                            sink.local_tee(value_types.local(vi));
+                        }
                     }
                     sink.i64_eqz();
                 } else {
                     if has_result {
-                        emit_resolve(&mut sink, value_types, cond);
-                        sink.local_set(value_types.local(vi));
+                        emit_resolve(&mut sink, value_types, &cond);
+                        if let Some(vi) = result_id {
+                            sink.local_set(value_types.local(vi));
+                        }
                     }
                     // The predicate is a full word: `i32.wrap_i64` would read a
                     // value whose only set bits are above 32 as NULL and call on a
                     // live one, so the test has to be `i64.eqz`.
-                    emit_resolve(&mut sink, value_types, cond);
+                    emit_resolve(&mut sink, value_types, &cond);
                     sink.i64_eqz();
                 }
                 sink.if_(BlockType::Empty);
                 if let (Some(base), Some(nargs)) = (residual_types, conditional_call_i64_arity(op))
                 {
                     for arg in call_args {
-                        emit_resolve(&mut sink, value_types, arg.to_opref());
+                        emit_resolve(&mut sink, value_types, arg);
                     }
-                    emit_resolve(&mut sink, value_types, func);
+                    emit_resolve(&mut sink, value_types, &func);
                     sink.i32_wrap_i64();
                     emit_store_site_homes(
                         &mut sink,
@@ -9858,13 +9825,15 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        has_result.then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base.i64_arity(nargs));
                     if has_result {
-                        sink.local_set(value_types.local(vi));
+                        if let Some(vi) = result_id {
+                            sink.local_set(value_types.local(vi));
+                        }
                     } else {
                         sink.drop();
                     }
@@ -9878,35 +9847,36 @@ fn build_function(
                         value_types,
                         call_args,
                         params,
-                        func,
+                        &func,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
-                        has_result.then_some(vi),
+                        result_id,
                         type_idx,
                         frame,
                         true,
                     );
                     if has_result {
                         widen_direct_call_result(&mut sink, op, *result_ty);
-                        sink.local_set(value_types.local(vi));
+                        if let Some(vi) = result_id {
+                            sink.local_set(value_types.local(vi));
+                        }
                     } else if result_ty.is_some() {
                         sink.drop();
                     }
                 } else if op.getdescr().is_some() {
                     let jit_call = jit_call_idx.expect("COND_CALL_VALUE needs jit_call");
-                    let arg_refs: Vec<OpRef> = call_args.iter().map(|arg| arg.to_opref()).collect();
                     emit_residual_trampoline_call(
                         &mut sink,
                         value_types,
                         jit_call,
-                        func,
-                        &arg_refs,
+                        &func,
+                        call_args,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
                         op,
-                        has_result.then_some(vi),
+                        result_id,
                         frame,
                         true,
                     )?;
@@ -9928,7 +9898,7 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        has_result.then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
@@ -9949,7 +9919,7 @@ fn build_function(
             OpCode::GuardGcType => {
                 let _ = classptr_to_typeid; // typeid is already an immediate
                 if op.num_args() >= 2 {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     // header address = obj - GcHeader::SIZE
                     sink.i64_const(GcHeader::SIZE as i64);
                     sink.i64_sub();
@@ -9963,7 +9933,7 @@ fn build_function(
                     sink.i64_and();
                     // Compare against expected_typeid (arg1 — already an
                     // i64 Const operand or a frame slot).
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(1));
                     sink.i64_ne();
                     emit_guard_if_exit(
                         &mut sink,
@@ -10007,7 +9977,7 @@ fn build_function(
                 // assembler.py MOV32 loc_typeid, mem(loc_object, 0).
                 // majit's GC header sits at obj - GcHeader::SIZE; the
                 // typeid occupies the lower TYPE_ID_BITS of that word.
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i64_const(GcHeader::SIZE as i64);
                 sink.i64_sub();
                 sink.i32_wrap_i64();
@@ -10082,9 +10052,9 @@ fn build_function(
                 // assembler.py:1971 vtable_ptr = loc_check_against_class
                 //   .getint(): the bounds are resolved at codegen time,
                 //   so arg1 must be an immediate class pointer.
-                let class_arg = op.arg(1).to_opref();
+                let class_arg = op.arg(1);
                 // history.py — inline-Const carries its class pointer directly.
-                let loc_check_against_class = class_arg.const_int_value().unwrap_or_else(|| {
+                let loc_check_against_class = class_arg.const_int().unwrap_or_else(|| {
                     panic!(
                         "x86/assembler.py:1971 vtable_ptr = \
                              loc_check_against_class.getint(): \
@@ -10105,7 +10075,7 @@ fn build_function(
                     // assembler.py:1953-1956
                     //     MOV_rm(loc_tmp, (loc_object, offset))
                     //     MOV_rm(loc_tmp, (loc_tmp, offset2))
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_wrap_i64();
                     sink.i64_load(mem64(vtable_off as u64));
                     sink.i32_wrap_i64();
@@ -10126,7 +10096,7 @@ fn build_function(
                     //     MOV loc_tmp, [base_type_info
                     //         + (loc_tmp << shift_by)
                     //         + sizeof_ti + offset2]
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i64_const(GcHeader::SIZE as i64);
                     sink.i64_sub();
                     sink.i32_wrap_i64();
@@ -10198,7 +10168,7 @@ fn build_function(
             }
 
             OpCode::Newstr | OpCode::Newunicode => {
-                let vi = op.pos().get().raw();
+                let result_id = result_value_raw(op);
                 let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: Newstr/Newunicode needs a residual alloc helper".into(),
@@ -10218,7 +10188,7 @@ fn build_function(
                 sink.i64_const(ad.type_id() as i64);
                 sink.i64_const(ad.base_size() as i64);
                 sink.i64_const(ad.item_size() as i64);
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i64_const(len_offset);
                 sink.i32_const(alloc.new_array_fn_ptr as i32);
                 emit_store_site_homes(
@@ -10228,20 +10198,20 @@ fn build_function(
                         .get(op_idx)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]),
-                    (!OpRef::raw_is_constant(vi)).then_some(vi),
+                    result_id,
                     frame,
                 );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 sink.call_indirect(0, base.i64_arity(5));
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_id {
                     sink.local_set(value_types.local(vi));
                 } else {
                     sink.drop();
                 }
-                emit_memory_error_check(
+                emit_memory_error_check_local(
                     &mut sink,
                     value_types,
-                    op.pos().get(),
+                    result_id,
                     residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
@@ -10250,7 +10220,7 @@ fn build_function(
                 // rewrite.py `clear_varsize_gc_fields` FLAG_STR / FLAG_UNICODE:
                 // `emit_setfield(result, 0, descr=hash_descr)`. Both layouts
                 // keep `hash` at offset 0 (`rewrite.rs clear_varsize_gc_fields`).
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_id {
                     sink.local_get(value_types.local(vi));
                     sink.i32_wrap_i64();
                     sink.i32_const(0);
@@ -10260,7 +10230,7 @@ fn build_function(
                         memory_index: 0,
                     });
                 }
-                let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                let skip = result_id;
                 emit_reload_frame_if_necessary(
                     &mut sink,
                     residual_types,
@@ -10279,10 +10249,9 @@ fn build_function(
             }
             // ── Misc ops ──
             OpCode::NurseryPtrIncrement => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
+                    emit_resolve(&mut sink, value_types, &op.arg(1));
                     sink.i64_add();
                     sink.local_set(value_types.local(vi));
                 }
@@ -10295,8 +10264,8 @@ fn build_function(
             // the tid in the same physical header store (flags and padding
             // stay zero) and the tid store runs only on this slow arm.
             OpCode::CallMallocNursery => {
-                let vi = op.pos().get().raw();
-                let size_const = const_operand_value(op.arg(0).to_opref());
+                let result_id = result_value_raw(op);
+                let size_const = const_operand_value(&op.arg(0));
                 let bump_size = size_const.and_then(|size| u32::try_from(size).ok());
                 let payload =
                     bump_size.map(|size| i64::from(size.saturating_sub(GcHeader::SIZE as u32)));
@@ -10307,12 +10276,10 @@ fn build_function(
                 };
                 let inlined = matches!((nursery, bump_size, payload), (Some(_), Some(_), Some(_)));
                 if let (Some(na), Some(bump_size), Some(payload)) = (nursery, bump_size, payload) {
-                    let header_tid = if !OpRef::raw_is_constant(vi) {
+                    let header_tid = result_id.and_then(|vi| {
                         ops.get(op_idx + 1)
-                            .and_then(|next| nursery_header_tid_store(next, op.pos().get()))
-                    } else {
-                        None
-                    };
+                            .and_then(|next| nursery_header_tid_store(next, vi))
+                    });
                     let header_word = header_tid.as_ref().map(|s| s.tid).unwrap_or(0);
                     if header_tid.is_some() {
                         skip_nursery_tid_store_at = Some(op_idx + 1);
@@ -10345,7 +10312,7 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
@@ -10360,17 +10327,17 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
                     );
-                    if let Some(tid_store) = header_tid {
+                    if let (Some(vi), Some(tid_store)) = (result_id, header_tid) {
                         sink.local_tee(value_types.local(vi));
                         sink.i64_eqz();
                         sink.if_(BlockType::Empty);
                         sink.else_();
-                        emit_resolve(&mut sink, value_types, op.pos().get());
+                        emit_resolve_id(&mut sink, value_types, vi);
                         sink.i32_wrap_i64();
                         sink.i32_const(tid_store.offset as i32);
                         sink.i32_add();
@@ -10407,7 +10374,7 @@ fn build_function(
                     if let Some(payload) = payload {
                         sink.i64_const(payload);
                     } else {
-                        emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                        emit_resolve(&mut sink, value_types, &op.arg(0));
                         sink.i64_const(GcHeader::SIZE as i64);
                         sink.i64_sub();
                     }
@@ -10419,28 +10386,28 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base.i64_arity(2));
                 }
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_id {
                     sink.local_set(value_types.local(vi));
                 } else {
                     sink.drop();
                 }
-                emit_memory_error_check(
+                emit_memory_error_check_local(
                     &mut sink,
                     value_types,
-                    op.pos().get(),
+                    result_id,
                     residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
                 );
                 if !inlined {
-                    let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                    let skip = result_id;
                     emit_reload_frame_if_necessary(
                         &mut sink,
                         residual_types,
@@ -10461,8 +10428,8 @@ fn build_function(
                 // hold the request.
             }
             OpCode::CallMallocNurseryHeaderless => {
-                let vi = op.pos().get().raw();
-                let size_const = const_operand_value(op.arg(0).to_opref());
+                let result_id = result_value_raw(op);
+                let size_const = const_operand_value(&op.arg(0));
                 let bump_size = size_const.and_then(aligned_varsize_frame_bump);
                 let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
@@ -10495,7 +10462,7 @@ fn build_function(
                     });
                     sink.i32_gt_u();
                     sink.if_(BlockType::Result(ValType::I64));
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_const(alloc.headerless_fn_ptr as i32);
                     emit_store_site_homes(
                         &mut sink,
@@ -10504,7 +10471,7 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
@@ -10519,7 +10486,7 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
@@ -10536,7 +10503,7 @@ fn build_function(
                     sink.i64_extend_i32_u();
                     sink.end();
                 } else {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_const(alloc.headerless_fn_ptr as i32);
                     emit_store_site_homes(
                         &mut sink,
@@ -10545,28 +10512,28 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base.i64_arity(1));
                 }
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_id {
                     sink.local_set(value_types.local(vi));
                 } else {
                     sink.drop();
                 }
-                emit_memory_error_check(
+                emit_memory_error_check_local(
                     &mut sink,
                     value_types,
-                    op.pos().get(),
+                    result_id,
                     residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
                 );
                 if !inlined {
-                    let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                    let skip = result_id;
                     emit_reload_frame_if_necessary(
                         &mut sink,
                         residual_types,
@@ -10597,7 +10564,7 @@ fn build_function(
                 // length is young-sized, write tid, and return the payload.
                 // Oversize / a full nursery falls through to the arity-5
                 // array helper (which may return old-gen).
-                let vi = op.pos().get().raw();
+                let result_id = result_value_raw(op);
                 let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: CallMallocNurseryVarsize needs a residual alloc helper"
@@ -10617,14 +10584,14 @@ fn build_function(
                 let len_offset = ad.len_descr().map_or(0i64, |ld| ld.offset() as i64);
                 let type_id = ad.type_id() as i64;
                 let base_size = ad.base_size() as i64;
-                let itemsize = op.arg(1).to_opref();
-                let length = op.arg(2).to_opref();
+                let itemsize = op.arg(1);
+                let length = op.arg(2);
                 let header = GcHeader::SIZE as i64;
                 let word = std::mem::size_of::<usize>() as i64;
                 let inlined = nursery.is_some();
                 if let Some(na) = nursery {
                     let max_length = na.large_threshold.saturating_sub(2 * word as usize) as i64;
-                    emit_resolve(&mut sink, value_types, length);
+                    emit_resolve(&mut sink, value_types, &length);
                     sink.i64_const(max_length);
                     sink.i64_gt_u();
                     sink.if_(BlockType::Result(ValType::I64));
@@ -10633,15 +10600,15 @@ fn build_function(
                         value_types,
                         type_id,
                         base_size,
-                        itemsize,
-                        length,
+                        &itemsize,
+                        &length,
                         len_offset,
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_reload_frame_if_necessary(
@@ -10654,7 +10621,7 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
@@ -10667,8 +10634,8 @@ fn build_function(
                         memory_index: 0,
                     });
                     sink.local_tee(alloc_scratch_local);
-                    emit_resolve(&mut sink, value_types, length);
-                    emit_resolve(&mut sink, value_types, itemsize);
+                    emit_resolve(&mut sink, value_types, &length);
+                    emit_resolve(&mut sink, value_types, &itemsize);
                     sink.i64_mul();
                     sink.i64_const(base_size + header + 7);
                     sink.i64_add();
@@ -10690,15 +10657,15 @@ fn build_function(
                         value_types,
                         type_id,
                         base_size,
-                        itemsize,
-                        length,
+                        &itemsize,
+                        &length,
                         len_offset,
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_reload_frame_if_necessary(
@@ -10711,7 +10678,7 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
@@ -10745,34 +10712,34 @@ fn build_function(
                         value_types,
                         type_id,
                         base_size,
-                        itemsize,
-                        length,
+                        &itemsize,
+                        &length,
                         len_offset,
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                 }
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_id {
                     sink.local_set(value_types.local(vi));
                 } else {
                     sink.drop();
                 }
-                emit_memory_error_check(
+                emit_memory_error_check_local(
                     &mut sink,
                     value_types,
-                    op.pos().get(),
+                    result_id,
                     residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
                 );
                 if !inlined {
-                    let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                    let skip = result_id;
                     emit_reload_frame_if_necessary(
                         &mut sink,
                         residual_types,
@@ -10791,8 +10758,8 @@ fn build_function(
                 }
             }
             OpCode::CallMallocNurseryVarsizeFrame => {
-                let vi = op.pos().get().raw();
-                let size_const = const_operand_value(op.arg(0).to_opref());
+                let result_id = result_value_raw(op);
+                let size_const = const_operand_value(&op.arg(0));
                 let bump_size = size_const.and_then(aligned_varsize_frame_bump);
                 let payload =
                     bump_size.map(|size| i64::from(size.saturating_sub(GcHeader::SIZE as u32)));
@@ -10832,7 +10799,7 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
@@ -10847,7 +10814,7 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
@@ -10879,7 +10846,7 @@ fn build_function(
                     // `malloc_cond_varsize_frame` bumps that runtime total;
                     // a total at or above `large_threshold` takes the helper
                     // (`can_use_nursery_malloc`'s exclusive bound).
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i64_const(7);
                     sink.i64_add();
                     sink.i64_const(!7i64);
@@ -10888,7 +10855,7 @@ fn build_function(
                     sink.i64_ge_u();
                     sink.if_(BlockType::Result(ValType::I64));
                     sink.i64_const(0);
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i64_const(7);
                     sink.i64_add();
                     sink.i64_const(!7i64);
@@ -10903,7 +10870,7 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
@@ -10918,13 +10885,13 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
                     );
                     sink.else_();
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i64_const(7);
                     sink.i64_add();
                     sink.i64_const(!7i64);
@@ -10961,7 +10928,7 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
@@ -10976,7 +10943,7 @@ fn build_function(
                         &mut sink,
                         value_types,
                         site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                         &site_gcmap,
                         op_idx,
@@ -11009,7 +10976,7 @@ fn build_function(
                     if let Some(payload) = payload {
                         sink.i64_const(payload);
                     } else {
-                        emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                        emit_resolve(&mut sink, value_types, &op.arg(0));
                         sink.i64_const(GcHeader::SIZE as i64);
                         sink.i64_sub();
                     }
@@ -11021,28 +10988,28 @@ fn build_function(
                             .get(op_idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]),
-                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        result_id,
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base.i64_arity(2));
                 }
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_id {
                     sink.local_set(value_types.local(vi));
                 } else {
                     sink.drop();
                 }
-                emit_memory_error_check(
+                emit_memory_error_check_local(
                     &mut sink,
                     value_types,
-                    op.pos().get(),
+                    result_id,
                     residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
                 );
                 if !inlined {
-                    let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                    let skip = result_id;
                     emit_reload_frame_if_necessary(
                         &mut sink,
                         residual_types,
@@ -11069,7 +11036,7 @@ fn build_function(
                 emit_memory_error_check(
                     &mut sink,
                     value_types,
-                    op.arg(0).to_opref(),
+                    &op.arg(0),
                     residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
@@ -11094,12 +11061,12 @@ fn build_function(
                         "wasm codegen: ZeroArray descr is not an ArrayDescr".into(),
                     )
                 })?;
-                let scale_start = const_operand_value(op.arg(3).to_opref()).ok_or_else(|| {
+                let scale_start = const_operand_value(&op.arg(3)).ok_or_else(|| {
                     BackendError::Unsupported(
                         "wasm codegen: ZeroArray scale_start is not constant".into(),
                     )
                 })?;
-                let scale_size = const_operand_value(op.arg(4).to_opref()).ok_or_else(|| {
+                let scale_size = const_operand_value(&op.arg(4)).ok_or_else(|| {
                     BackendError::Unsupported(
                         "wasm codegen: ZeroArray scale_size is not constant".into(),
                     )
@@ -11119,7 +11086,7 @@ fn build_function(
                 // at most `16 * 8` bytes is stores, the rest is `memset()`.
                 // `memory.fill` is that call here: the engine leaves the
                 // guest for it whatever the length is.
-                let constbytes = const_operand_value(op.arg(2).to_opref())
+                let constbytes = const_operand_value(&op.arg(2))
                     .and_then(|length| u64::try_from(length).ok())
                     .and_then(|length| length.checked_mul(scale_size))
                     .filter(|bytes| *bytes <= 16 * 8);
@@ -11130,8 +11097,8 @@ fn build_function(
                         let offset = emit_scaled_index_addr(
                             &mut sink,
                             value_types,
-                            op.arg(0).to_opref(),
-                            op.arg(1).to_opref(),
+                            &op.arg(0),
+                            &op.arg(1),
                             scale_start,
                             ad.base_size() as u64 + i,
                         );
@@ -11156,16 +11123,16 @@ fn build_function(
                         };
                     }
                 } else {
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_wrap_i64();
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(1));
                     sink.i32_wrap_i64();
                     emit_scale_index(&mut sink, scale_start);
                     sink.i32_add();
                     sink.i32_const(ad.base_size() as i32);
                     sink.i32_add();
                     sink.i32_const(0);
-                    emit_resolve(&mut sink, value_types, op.arg(2).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(2));
                     sink.i32_wrap_i64();
                     emit_scale_index(&mut sink, scale_size);
                     sink.memory_fill(0);
@@ -11179,24 +11146,22 @@ fn build_function(
                 // allocation, so `base + index*WORD` is an ordinary linear-memory
                 // address; the collector forwards the slot in place, so the load
                 // reads the reference at its current address.
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    let index = resolve_const_bits(op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    let index = resolve_const_bits(&op.arg(0));
                     let base = gc_table_bases.get(&vi).copied().unwrap_or(gc_table_base);
                     emit_gc_table_load(&mut sink, base, index);
                     sink.local_set(value_types.local(vi));
                 }
             }
             OpCode::ThreadlocalrefGet => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     let Some(base) = residual_types.filter(|_| alloc.threadlocal_fn_ptr != 0)
                     else {
                         return Err(BackendError::Unsupported(
                             "wasm backend: ThreadlocalrefGet needs a residual TLS helper".into(),
                         ));
                     };
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i32_const(alloc.threadlocal_fn_ptr as i32);
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base.i64_arity(1));
@@ -11207,14 +11172,13 @@ fn build_function(
             // base + (index << shift) + base_offset. Keep the calculation in
             // the IR's i64 address carrier; memory ops wrap only when loading.
             OpCode::LoadEffectiveAddress => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
-                    emit_resolve(&mut sink, value_types, op.arg(3).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve(&mut sink, value_types, &op.arg(1));
+                    emit_resolve(&mut sink, value_types, &op.arg(3));
                     sink.i64_shl();
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(0));
                     sink.i64_add();
-                    emit_resolve(&mut sink, value_types, op.arg(2).to_opref());
+                    emit_resolve(&mut sink, value_types, &op.arg(2));
                     sink.i64_add();
                     sink.local_set(value_types.local(vi));
                 }
@@ -11238,7 +11202,6 @@ fn build_function(
             // Refs still hold pre-call (from-space) addresses on return, so
             // reload them from the (forwarded) homes after the call.
             opcode if opcode.is_call_assembler() && ca.emit_ca => {
-                let vi = op.pos().get().raw();
                 // The site's own result, not `pos().raw()`. A void CA is
                 // `VoidOp(_count)`; that count collides with a value-box
                 // `_index` and must not skip a live Ref home.
@@ -11299,7 +11262,7 @@ fn build_function(
                         "wasm backend: CALL_ASSEMBLER is missing its frame argument".into(),
                     ));
                 }
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                emit_resolve(&mut sink, value_types, &op.arg(0));
                 sink.i32_wrap_i64();
                 sink.local_tee(ca_cfp_local);
                 emit_memory_error_if_i32_zero(
@@ -11451,15 +11414,15 @@ fn build_function(
                 // and Int use those bits directly; Float crosses the local
                 // boundary with a reinterpret; Void discards the placeholder
                 // produced by the common clean/deopt expression.
-                match op.opcode.result_type() {
-                    Type::Float if !OpRef::raw_is_constant(vi) => {
+                match (op.opcode.result_type(), skip) {
+                    (Type::Float, Some(vi)) => {
                         sink.f64_reinterpret_i64();
                         sink.local_set(value_types.local(vi));
                     }
-                    Type::Int | Type::Ref if !OpRef::raw_is_constant(vi) => {
+                    (Type::Int | Type::Ref, Some(vi)) => {
                         sink.local_set(value_types.local(vi));
                     }
-                    Type::Void | Type::Int | Type::Ref | Type::Float => {
+                    _ => {
                         sink.drop();
                     }
                 }
@@ -11566,7 +11529,7 @@ fn build_function(
                 {
                     let vi = op.pos().get().raw();
                     if !OpRef::raw_is_constant(vi) {
-                        emit_resolve_f64(&mut sink, value_types, op.arg(1).to_opref());
+                        emit_resolve_f64(&mut sink, value_types, &op.arg(1));
                         sink.f64_sqrt();
                         sink.local_set(value_types.local(vi));
                     }
@@ -11576,7 +11539,7 @@ fn build_function(
                 // `save_err` owns an errno save/restore around the raw call
                 // even though there is no GIL to release on wasm.
                 let save_err = if residual_func_ofs(op.opcode) == 1 {
-                    let Some(save_err) = const_operand_value(op.arg(0).to_opref()) else {
+                    let Some(save_err) = const_operand_value(&op.arg(0)) else {
                         return Err(BackendError::Unsupported(
                             "wasm backend: CALL_RELEASE_GIL save_err is not a constant".into(),
                         ));
@@ -11598,7 +11561,6 @@ fn build_function(
                     };
                     Some(base)
                 };
-                let vi = op.pos().get().raw();
                 let can_collect = call_can_collect(op);
                 // The site's own result. Void `CallMayForceN` / `CallReleaseGilN`
                 // have none: `pos().raw()` is opencoder `_count` and collides
@@ -11638,7 +11600,7 @@ fn build_function(
                     op.opcode,
                     OpCode::CallReleaseGilI | OpCode::CallReleaseGilF | OpCode::CallReleaseGilN
                 ));
-                let func_ptr_ref = op.arg(func_ofs).to_opref();
+                let func_ptr = op.arg(func_ofs);
 
                 // llsupport/callbuilder.py `emit_call_release_gil`:
                 // write_real_errno(); emit_raw_call(); read_real_errno(),
@@ -11667,10 +11629,10 @@ fn build_function(
                 if let (Some(base), Some(nargs)) = (residual_types, residual_call_i64_arity(op)) {
                     let call_args = &op.getarglist()[func_ofs + 1..];
                     for arg in call_args {
-                        emit_resolve(&mut sink, value_types, arg.to_opref());
+                        emit_resolve(&mut sink, value_types, arg);
                     }
                     // func_ptr (arg 0) is the table slot — wrap to i32 index.
-                    emit_resolve(&mut sink, value_types, func_ptr_ref);
+                    emit_resolve(&mut sink, value_types, &func_ptr);
                     sink.i32_wrap_i64();
                     // call_indirect(table_index, type_index): table 0, type for arity n.
                     if !force_publishes {
@@ -11687,7 +11649,7 @@ fn build_function(
                     }
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base.i64_arity(nargs));
-                    if !OpRef::raw_is_constant(vi) {
+                    if let Some(vi) = skip {
                         sink.local_set(value_types.local(vi));
                     } else {
                         sink.drop(); // value-producing call whose result is unused
@@ -11704,7 +11666,7 @@ fn build_function(
                             &mut sink,
                             value_types,
                             site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                            (!OpRef::raw_is_constant(vi)).then_some(vi),
+                            skip,
                             frame,
                             &site_gcmap,
                             op_idx,
@@ -11720,9 +11682,9 @@ fn build_function(
                     // the i64 family and drop the dummy result.
                     let call_args = &op.getarglist()[func_ofs + 1..];
                     for arg in call_args {
-                        emit_resolve(&mut sink, value_types, arg.to_opref());
+                        emit_resolve(&mut sink, value_types, arg);
                     }
-                    emit_resolve(&mut sink, value_types, func_ptr_ref);
+                    emit_resolve(&mut sink, value_types, &func_ptr);
                     sink.i32_wrap_i64();
                     if !force_publishes {
                         emit_store_site_homes(
@@ -11770,7 +11732,7 @@ fn build_function(
                         value_types,
                         call_args,
                         params,
-                        func_ptr_ref,
+                        &func_ptr,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
@@ -11795,7 +11757,7 @@ fn build_function(
                     } else if is_void_op {
                         sink.drop();
                         None
-                    } else if !OpRef::raw_is_constant(vi) {
+                    } else if let Some(vi) = skip {
                         widen_direct_call_result(&mut sink, op, *result_ty);
                         sink.local_set(value_types.local(vi));
                         Some(vi)
@@ -11829,9 +11791,9 @@ fn build_function(
                     // result to drop.
                     let call_args = &op.getarglist()[func_ofs + 1..];
                     for arg in call_args {
-                        emit_resolve(&mut sink, value_types, arg.to_opref());
+                        emit_resolve(&mut sink, value_types, arg);
                     }
-                    emit_resolve(&mut sink, value_types, func_ptr_ref);
+                    emit_resolve(&mut sink, value_types, &func_ptr);
                     sink.i32_wrap_i64();
                     if !force_publishes {
                         emit_store_site_homes(
@@ -11868,7 +11830,6 @@ fn build_function(
                 } else {
                     let jit_call = jit_call_idx.expect("CALL op present but jit_call not imported");
                     let call_args = &op.getarglist()[func_ofs + 1..];
-                    let arg_refs: Vec<OpRef> = call_args.iter().map(|arg| arg.to_opref()).collect();
                     let is_void = matches!(
                         op.opcode,
                         OpCode::CallN
@@ -11878,13 +11839,13 @@ fn build_function(
                             | OpCode::CallReleaseGilN
                             | OpCode::CallLoopinvariantN
                     );
-                    let home = (!OpRef::raw_is_constant(vi) && !is_void).then_some(vi);
+                    let home = skip.filter(|_| !is_void);
                     emit_residual_trampoline_call(
                         &mut sink,
                         value_types,
                         jit_call,
-                        func_ptr_ref,
-                        &arg_refs,
+                        &func_ptr,
+                        call_args,
                         &site_gcmap,
                         &site_store_homes,
                         op_idx,
@@ -11906,7 +11867,7 @@ fn build_function(
                             &mut sink,
                             value_types,
                             site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
-                            (!is_void && !OpRef::raw_is_constant(vi)).then_some(vi),
+                            home,
                             frame,
                             &site_gcmap,
                             op_idx,
@@ -11927,8 +11888,7 @@ fn build_function(
             }
             // ── Misc ──
             OpCode::ForceToken => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if let Some(vi) = result_value_raw(op) {
                     // `FORCE_TOKEN/0/r` — "nowadays, returns the jitframe".
                     // The token is what the SETFIELD_GC that follows parks in
                     // the virtualizable's `vable_token`, and what
@@ -11958,10 +11918,9 @@ fn build_function(
 
             // Float operations
             OpCode::FloatAdd | OpCode::FloatSub | OpCode::FloatMul | OpCode::FloatTrueDiv => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
-                    emit_resolve_f64(&mut sink, value_types, op.arg(1).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(0));
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(1));
                     match op.opcode {
                         OpCode::FloatAdd => {
                             sink.f64_add();
@@ -11981,17 +11940,15 @@ fn build_function(
                 }
             }
             OpCode::FloatNeg => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(0));
                     sink.f64_neg();
                     sink.local_set(value_types.local(vi));
                 }
             }
             OpCode::FloatAbs => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    emit_resolve_f64(&mut sink, value_types, &op.arg(0));
                     sink.f64_abs();
                     sink.local_set(value_types.local(vi));
                 }
@@ -12023,8 +11980,7 @@ fn build_function(
                 // arms above, where the reason it owes no code is written down;
                 // a side-effecting op put there is dropped in silence, which is
                 // what `CondCallN` was.
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
+                if !op.pos().get().is_constant() {
                     return Err(BackendError::Unsupported(format!(
                         "wasm codegen: unhandled opcode {:?}",
                         op.opcode
@@ -12301,7 +12257,7 @@ fn label_param_ref_slots(inputargs: &[InputArgRc], ops: &[Op], arity: usize) -> 
         .take(resumable_label_count(ops))
     {
         for (k, arg) in label.getarglist().iter().enumerate() {
-            read(k, arg.to_opref().ty() == Some(Type::Ref));
+            read(k, arg.type_() == Type::Ref);
         }
     }
     slots.into_iter().map(|slot| slot == Some(true)).collect()
@@ -12438,26 +12394,16 @@ fn jump_phi_coalesce_pairs(ops: &[Op]) -> Vec<(u32, u32)> {
         // falls back to distinct locals, but RefHomes remaps sequentially
         // and both values keep one home. Refuse a JUMP arg that is
         // itself a target LABEL arg.
-        let label_arg_ids: Vec<u32> = label_args
-            .iter()
-            .copied()
-            .filter(|a| *a != OpRef::NONE && !a.is_constant())
-            .map(OpRef::raw)
-            .collect();
+        let label_arg_ids: Vec<u32> = label_args.iter().filter_map(value_box_raw).collect();
         for i in 0..n {
-            let jarg = jump_args[i].to_opref();
-            let larg = label_args[i];
-            if jarg.is_constant()
-                || larg.is_constant()
-                || jarg == OpRef::NONE
-                || larg == OpRef::NONE
-                || jarg.raw() == larg.raw()
-                || jarg.ty() != larg.ty()
-            {
+            let jarg = &jump_args[i];
+            let larg = &label_args[i];
+            let (Some(jid), Some(lid)) = (value_box_raw(jarg), value_box_raw(larg)) else {
+                continue;
+            };
+            if jid == lid || jarg.type_() != larg.type_() {
                 continue;
             }
-            let jid = jarg.raw();
-            let lid = larg.raw();
             if taken_j.contains(&jid) || taken_l.contains(&lid) {
                 continue;
             }
@@ -12483,22 +12429,18 @@ fn jump_phi_coalesce_pairs(ops: &[Op]) -> Vec<(u32, u32)> {
     pairs
 }
 
-fn find_label_args(ops: &[Op], jump: &Op) -> Vec<OpRef> {
+fn find_label_args(ops: &[Op], jump: &Op) -> Vec<Operand> {
     // A multi-label trace's JUMP does not necessarily target its last label.
     // LABEL and JUMP share the loop-target descr, so resolve the target by Arc
     // identity just like compile_bridge's external-JUMP path. Falling back to
     // the last label preserves the historical behavior for legacy IR whose
     // JUMP carries no descr.
     if let Some(label_idx) = find_jump_target_label_index(ops, jump) {
-        return ops[label_idx]
-            .getarglist()
-            .iter()
-            .map(|arg| arg.to_opref())
-            .collect();
+        return ops[label_idx].getarglist().to_vec();
     }
     for op in ops.iter().rev() {
         if op.opcode == OpCode::Label {
-            return op.getarglist().iter().map(|a| a.to_opref()).collect();
+            return op.getarglist().to_vec();
         }
     }
     Vec::new()
@@ -12511,12 +12453,11 @@ fn find_label_args(ops: &[Op], jump: &Op) -> Vec<OpRef> {
 /// read as garbage and miscompiles quietly rather than crashing.
 #[cold]
 #[inline(never)]
-fn missing_emit_const(opref: OpRef) -> ! {
+fn missing_emit_const(arg: &Operand) -> ! {
     panic!(
-        "wasm emit_resolve: Const OpRef (raw={}) has no inline payload — the \
+        "wasm emit_resolve: Const operand ({arg:?}) has no inline payload — the \
          optimizer producer must mint an inline Const instead of emitting a \
-         silent 0.",
-        opref.raw()
+         silent 0."
     );
 }
 
@@ -12540,10 +12481,8 @@ fn missing_layout_descr(what: &str, op: &Op) -> ! {
 /// Resolve a constant operand's i64 bits from the inline `Const` payload
 /// (`history.py` `ConstInt.value`). A Const with no payload panics via
 /// [`missing_emit_const`] rather than falling back to a silent `0`.
-fn resolve_const_bits(opref: OpRef) -> i64 {
-    opref
-        .inline_const_bits()
-        .unwrap_or_else(|| missing_emit_const(opref))
+fn resolve_const_bits(arg: &Operand) -> i64 {
+    operand_const_bits(arg).unwrap_or_else(|| missing_emit_const(arg))
 }
 
 /// Reload the backend-only live-ins captured at `label` into their locals and
@@ -12562,19 +12501,19 @@ fn emit_label_capture_restore(
     frame: FrameGeometry,
     label: usize,
 ) {
-    for &r in &label_resume.per_label[label] {
+    for &id in &label_resume.per_label[label] {
         let storage = label_resume
-            .storage(r)
+            .storage_id(id)
             .expect("LABEL live-in has assigned capture storage");
         sink.local_get(0);
         sink.i64_load(mem64(label_resume.frame_offset(storage, frame)));
-        if value_types.ty(r.raw()) == ValType::F64 {
+        if value_types.ty(id) == ValType::F64 {
             sink.f64_reinterpret_i64();
         }
-        sink.local_set(value_types.local(r.raw()));
-        if let Some(h) = ref_homes.home(r) {
+        sink.local_set(value_types.local(id));
+        if let Some(h) = ref_homes.home_id(id) {
             sink.local_get(0);
-            sink.local_get(value_types.local(r.raw()));
+            sink.local_get(value_types.local(id));
             sink.i64_store(mem64(frame.home_ofs(h as u64)));
         }
     }
@@ -12599,7 +12538,7 @@ fn emit_gc_table_load(sink: &mut PeepSink<'_, '_>, base: u32, index: i64) {
 fn emit_resolve_failarg(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    opref: OpRef,
+    arg: &Operand,
     gc_table_slots: &IndexMap<u32, (u32, i64)>,
     _ref_homes: &RefHomes,
     _frame: FrameGeometry,
@@ -12609,21 +12548,20 @@ fn emit_resolve_failarg(
     // rewrite.py leaves a ConstPtr failarg as a constant. Load it from
     // the table on this path only — the collector forwards the slot —
     // rather than baking the compile-time address as `i64.const`.
-    if let Some(g) = opref.as_const_ptr()
+    if let Some(g) = operand_const_ptr(arg)
         && !g.is_null()
         && let Some((base, index)) = const_tables.slot(const_table_base, g.0)
     {
         emit_gc_table_load(sink, base, i64::from(index));
         return;
     }
-    if !opref.is_none()
-        && !opref.is_constant()
-        && let Some(&(base, index)) = gc_table_slots.get(&opref.raw())
+    if let Some(id) = value_box_raw(arg)
+        && let Some(&(base, index)) = gc_table_slots.get(&id)
     {
         emit_gc_table_load(sink, base, index);
         return;
     }
-    emit_resolve(sink, value_types, opref);
+    emit_resolve(sink, value_types, arg);
 }
 
 fn gc_table_failarg_slots(
@@ -12635,20 +12573,16 @@ fn gc_table_failarg_slots(
     for op in ops {
         match op.opcode {
             OpCode::LoadFromGcTable => {
-                let vi = op.pos().get().raw();
-                if !OpRef::raw_is_constant(vi) {
-                    let index = resolve_const_bits(op.arg(0).to_opref());
+                if let Some(vi) = result_value_raw(op) {
+                    let index = resolve_const_bits(&op.arg(0));
                     let base = gc_table_bases.get(&vi).copied().unwrap_or(gc_table_base);
                     slots.insert(vi, (base, index));
                 }
             }
             OpCode::SameAsI | OpCode::SameAsR | OpCode::CastOpaquePtr => {
-                let vi = op.pos().get().raw();
-                let src = op.arg(0).to_opref();
-                if !OpRef::raw_is_constant(vi)
-                    && !src.is_none()
-                    && !src.is_constant()
-                    && let Some(&slot) = slots.get(&src.raw())
+                if let Some(vi) = result_value_raw(op)
+                    && let Some(src) = value_box_raw(&op.arg(0))
+                    && let Some(&slot) = slots.get(&src)
                 {
                     slots.insert(vi, slot);
                 }
@@ -12659,11 +12593,20 @@ fn gc_table_failarg_slots(
     slots
 }
 
-fn emit_resolve(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, opref: OpRef) {
-    if opref.is_constant() {
-        let val = resolve_const_bits(opref);
+fn emit_resolve_id(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, id: u32) {
+    sink.local_get(value_types.local(id));
+    if value_types.ty(id) == ValType::F64 {
+        sink.i64_reinterpret_f64();
+    }
+}
+
+fn emit_resolve(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, arg: &Operand) {
+    if arg.is_constant() {
+        let val = resolve_const_bits(arg);
         sink.i64_const(val);
-    } else if opref.is_none() {
+    } else if let Some(id) = value_box_raw(arg) {
+        emit_resolve_id(sink, value_types, id);
+    } else {
         // A `NONE` fail-arg is a dead deopt slot: the optimizer numbered no
         // value for it, so the blackhole never reads it back (its resume data
         // carries the live values). Spill a zero placeholder — matching the
@@ -12671,24 +12614,20 @@ fn emit_resolve(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, opref: O
         // never consumed. Resolving it as a local would index `value_types`
         // out of bounds (`raw() == u32::MAX`).
         sink.i64_const(0);
-    } else {
-        sink.local_get(value_types.local(opref.raw()));
-        if value_types.ty(opref.raw()) == ValType::F64 {
-            sink.i64_reinterpret_f64();
-        }
     }
 }
 
 /// Resolve a Float operand as f64. Constants retain their i64 bit encoding on
 /// the Const operand and are converted at the local boundary.
-fn emit_resolve_f64(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, opref: OpRef) {
-    if opref.is_constant() {
-        let val = resolve_const_bits(opref);
+fn emit_resolve_f64(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, arg: &Operand) {
+    if arg.is_constant() {
+        let val = resolve_const_bits(arg);
         sink.i64_const(val);
         sink.f64_reinterpret_i64();
     } else {
-        debug_assert_eq!(value_types.ty(opref.raw()), ValType::F64);
-        sink.local_get(value_types.local(opref.raw()));
+        let id = value_box_raw(arg).expect("float operand has value id");
+        debug_assert_eq!(value_types.ty(id), ValType::F64);
+        sink.local_get(value_types.local(id));
     }
 }
 
@@ -12739,9 +12678,8 @@ fn check_unbound_reads(
         // (`consider_label`) and must stay defined.
         if op.opcode == OpCode::Label {
             for a in op.getarglist() {
-                let r = a.to_opref();
-                if let Some(id) = value_box_raw(r)
-                    && !matches!(r, OpRef::RefOp(_))
+                if let Some(id) = value_box_raw(&a)
+                    && !is_ref_op_operand(&a)
                 {
                     defined.insert(id);
                 }
@@ -12769,14 +12707,12 @@ fn check_unbound_reads(
                 if a.is_constant() {
                     continue;
                 }
-                let opref = a.to_opref();
-                if opref == OpRef::NONE || opref.is_constant() {
+                let Some(raw) = value_box_raw(a) else {
+                    continue;
+                };
+                if !a.is_inputarg() && a.type_() != Type::Ref {
                     continue;
                 }
-                if !matches!(opref, OpRef::InputArgRef(_)) && opref.ty() != Some(Type::Ref) {
-                    continue;
-                }
-                let raw = opref.raw();
                 if defined.contains(&raw) || inputargs.iter().any(|ia| ia.index == raw) {
                     continue;
                 }
@@ -12788,17 +12724,15 @@ fn check_unbound_reads(
         if a.is_constant() {
             return;
         }
-        let opref = a.to_opref();
-        if opref == OpRef::NONE || opref.is_constant() {
+        let Some(raw) = value_box_raw(a) else {
             return;
-        }
-        let raw = opref.raw();
+        };
         if raw >= num_vars || defined.contains(&raw) {
             return;
         }
         if !seen.insert(raw) {
             if unresolved.contains(&raw) {
-                readers.push(format!("{:?}.{slot} {opref:?}", op.opcode));
+                readers.push(format!("{:?}.{slot} {a:?}", op.opcode));
             }
             return;
         }
@@ -12817,7 +12751,7 @@ fn check_unbound_reads(
         if a.is_inputarg() && !inputargs.iter().any(|ia| ia.index == raw) {
             if failarg_stray_refs.contains(&raw) {
                 unresolved.push(raw);
-                readers.push(format!("{:?}.{slot} {opref:?}", op.opcode));
+                readers.push(format!("{:?}.{slot} {a:?}", op.opcode));
                 return;
             }
             if op.opcode == OpCode::Jump && jump_targets_local_label(ops, op) {
@@ -12828,7 +12762,7 @@ fn check_unbound_reads(
         // zero wasm initializes it to. Decline the trace (the interpreter
         // runs it correctly, unaccelerated).
         unresolved.push(raw);
-        readers.push(format!("{:?}.{slot} {opref:?}", op.opcode));
+        readers.push(format!("{:?}.{slot} {a:?}", op.opcode));
     };
     for op in ops {
         // rewrite.py `keep` — JIT_DEBUG / DebugMergePoint keep their
@@ -12857,12 +12791,12 @@ fn check_unbound_reads(
         }
     }
     if !unresolved.is_empty() {
-        let labels: Vec<Vec<OpRef>> = ops
+        let labels: Vec<Vec<Option<u32>>> = ops
             .iter()
             .filter(|op| op.opcode == OpCode::Label)
-            .map(|op| op.getarglist().iter().map(|a| a.to_opref()).collect())
+            .map(|op| op.getarglist().iter().map(value_box_raw).collect())
             .collect();
-        let sameas: Vec<OpRef> = ops
+        let sameas: Vec<Option<u32>> = ops
             .iter()
             .filter(|op| {
                 matches!(
@@ -12870,7 +12804,7 @@ fn check_unbound_reads(
                     OpCode::SameAsI | OpCode::SameAsR | OpCode::SameAsF
                 )
             })
-            .map(|op| op.pos().get())
+            .map(result_value_raw)
             .collect();
         let in_idx: Vec<u32> = inputargs.iter().map(|ia| ia.index).collect();
         return Err(BackendError::Unsupported(format!(
@@ -12885,8 +12819,8 @@ fn check_unbound_reads(
 
 /// Compile-time value of a constant operand (what `emit_resolve` would push
 /// as `i64.const`), or `None` for a runtime value.
-fn const_operand_value(opref: OpRef) -> Option<i64> {
-    opref.is_constant().then(|| resolve_const_bits(opref))
+fn const_operand_value(arg: &Operand) -> Option<i64> {
+    arg.is_constant().then(|| resolve_const_bits(arg))
 }
 
 /// `llsupport/regalloc.py valid_addressing_size`: the scales x86 SIB (and a
@@ -12934,8 +12868,8 @@ fn emit_scale_index(sink: &mut PeepSink<'_, '_>, item_size: u64) {
 fn emit_scaled_index_addr(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    base: OpRef,
-    index: OpRef,
+    base: &Operand,
+    index: &Operand,
     item_size: u64,
     extra_offset: u64,
 ) -> u64 {
@@ -12971,8 +12905,8 @@ fn emit_array_addr(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &
     emit_scaled_index_addr(
         sink,
         value_types,
-        op.arg(0).to_opref(),
-        op.arg(1).to_opref(),
+        &op.arg(0),
+        &op.arg(1),
         item_size,
         base_size,
     )
@@ -13096,7 +13030,7 @@ fn emit_guard_true(
     block_exit_depth: u32,
     dispatch: BridgeDispatch<'_>,
 ) {
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
     sink.i64_eqz();
     emit_guard_if_exit(sink, value_types, guard_idx, op, block_exit_depth, dispatch);
 }
@@ -13109,7 +13043,7 @@ fn emit_guard_false(
     block_exit_depth: u32,
     dispatch: BridgeDispatch<'_>,
 ) {
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
     sink.i64_const(0);
     sink.i64_ne();
     emit_guard_if_exit(sink, value_types, guard_idx, op, block_exit_depth, dispatch);
@@ -13132,14 +13066,11 @@ fn emit_guard_false(
 fn next_op_can_accept_cc<'a>(
     ops: &'a [Op],
     i: usize,
-    result: OpRef,
+    result_id: u32,
     liveness: &HomeLiveness,
     label_resume: &LabelResumeData,
     ref_homes: &RefHomes,
 ) -> Option<&'a Op> {
-    if result == OpRef::NONE || result.is_constant() {
-        return None;
-    }
     let next_op = ops.get(i + 1)?;
     if !matches!(
         next_op.opcode,
@@ -13157,10 +13088,7 @@ fn next_op_can_accept_cc<'a>(
     }
     // history.py `Const.is_constant()` — a Const operand is not an
     // op-result identity, so comparing raw positions against it is invalid.
-    if next_op.num_args() == 0 || next_op.arg(0).is_constant() {
-        return None;
-    }
-    if next_op.arg(0).to_opref().raw() != result.raw() {
+    if next_op.num_args() == 0 || value_box_raw(&next_op.arg(0)) != Some(result_id) {
         return None;
     }
     // BaseRegalloc.next_op_can_accept_cc: COND_CALL's callee and arguments
@@ -13168,31 +13096,31 @@ fn next_op_can_accept_cc<'a>(
     if matches!(
         next_op.opcode,
         OpCode::CondCallN | OpCode::CondCallValueI | OpCode::CondCallValueR
-    ) && (1..next_op.num_args()).any(|arg| next_op.arg(arg).to_opref() == result)
+    ) && (1..next_op.num_args()).any(|arg| value_box_raw(&next_op.arg(arg)) == Some(result_id))
     {
         return None;
     }
     // Any later reader (including this guard's own fail args, which
     // `HomeLiveness` records as uses at `i + 1`) needs the materialised local.
-    if liveness.last_use(result.raw()) > i as i32 + 1 {
+    if liveness.last_use(result_id) > i as i32 + 1 {
         return None;
     }
     if next_op
         .getfailargs()
-        .is_some_and(|fa| fa.iter().any(|a| a.to_opref() == result))
+        .is_some_and(|fa| fa.iter().any(|a| value_box_raw(a) == Some(result_id)))
     {
         return None;
     }
     // A LABEL resume loader restores its capture set from the frame, so a
     // captured value must have been bound; skipping the `local.set` would leave
     // wasm's zero-init in its place.
-    if label_resume.storage(result).is_some() {
+    if label_resume.storage_id(result_id).is_some() {
         return None;
     }
     // `emit_store_site_homes` reads the result local for a Ref-homed value
     // (`before_call` / `_sync_var_to_stack`). A comparison result is never
     // a Ref, so this only pins the invariant.
-    if ref_homes.home(result).is_some() {
+    if ref_homes.home_id(result_id).is_some() {
         return None;
     }
     Some(next_op)
@@ -13437,7 +13365,7 @@ fn emit_guard_param_tail_call(
     // `live_fail_arg_count`). FINISH is not a
     // GuardResOp, so `getfailargs()` is None while the exit writes
     // `getarglist()`.
-    let fail_args: Vec<OpRef> = live_exit_fail_args(op);
+    let fail_args: Vec<Operand> = live_exit_fail_args(op);
     let arity = fail_args.len();
     let type_idx = dispatch.types.frame_params(arity);
     debug_assert!(dispatch.enabled);
@@ -13454,8 +13382,8 @@ fn emit_guard_param_tail_call(
     // nor `jf_gcmap`. Fail-arg spill and `must_save_exception` stay on the
     // recovery fall-through (`emit_guard_spill` below).
     sink.local_get(0);
-    for arg in fail_args {
-        if arg.ty() == Some(Type::Float) {
+    for arg in &fail_args {
+        if arg.type_() == Type::Float {
             emit_resolve_f64(sink, value_types, arg);
             sink.i64_reinterpret_f64();
         } else {
@@ -13493,7 +13421,7 @@ fn emit_guard_inline_bridge_move(
     const_tables: &ConstPtrTables,
     const_table_base: u32,
 ) {
-    let fail_args: Vec<OpRef> = live_exit_fail_args(op);
+    let fail_args: Vec<Operand> = live_exit_fail_args(op);
     assert_eq!(
         fail_args.len(),
         inputargs.len(),
@@ -13501,12 +13429,12 @@ fn emit_guard_inline_bridge_move(
     );
     for (arg, input) in fail_args.iter().zip(inputargs) {
         if value_types.ty(input.index) == ValType::F64 {
-            emit_resolve_f64(sink, value_types, *arg);
+            emit_resolve_f64(sink, value_types, arg);
         } else {
             emit_resolve_failarg(
                 sink,
                 value_types,
-                *arg,
+                arg,
                 gc_table_slots,
                 ref_homes,
                 frame,
@@ -13589,7 +13517,7 @@ fn emit_force_arm(
     for (arg, loc) in exit_fail_args(guard_op).into_iter().zip(locs) {
         if let ForceLoc::Word(ofs) = *loc {
             sink.local_get(0);
-            emit_resolve(sink, value_types, arg);
+            emit_resolve(sink, value_types, &arg);
             sink.i64_store(mem64(ofs as u64));
         }
     }
@@ -13656,7 +13584,7 @@ fn emit_outlined_guard_exit(
         emit_resolve_failarg(
             sink,
             value_types,
-            operand,
+            &operand,
             dispatch.gc_table_slots,
             dispatch.ref_homes,
             dispatch.frame,
@@ -13783,7 +13711,7 @@ fn emit_guard_fail_args_spill(
     // below is per-trace rather than positional, so it stays inline.
     if let Some(&helper) = spill_helpers.get(&fail_args.len()) {
         sink.local_get(0);
-        for &arg_ref in &fail_args {
+        for arg_ref in &fail_args {
             emit_resolve_failarg(
                 sink,
                 value_types,
@@ -13797,7 +13725,7 @@ fn emit_guard_fail_args_spill(
         }
         sink.call(helper);
     } else {
-        for (i, &arg_ref) in fail_args.iter().enumerate() {
+        for (i, arg_ref) in fail_args.iter().enumerate() {
             let offset = frame.spill_slot_ofs(i as u64);
             sink.local_get(0);
             emit_resolve_failarg(
@@ -13819,7 +13747,7 @@ fn emit_guard_fail_args_spill(
         emit_resolve_failarg(
             sink,
             value_types,
-            operand,
+            &operand,
             gc_table_slots,
             ref_homes,
             frame,
@@ -13845,15 +13773,12 @@ fn emit_guard_fail_args_spill(
 /// and past the inputargs. A per-guard "one past MY fail args" index would
 /// land inside a wider guard's fail-arg range, where the parked word would be
 /// read back as that guard's fail argument.
-fn counter_value_spill(op: &Op, fail_args: &[OpRef]) -> Option<OpRef> {
+fn counter_value_spill(op: &Op, fail_args: &[Operand]) -> Option<Operand> {
     if op.opcode != OpCode::GuardValue {
         return None;
     }
-    let arg0 = op.arg(0).to_opref();
-    if arg0 == OpRef::NONE
-        || arg0.is_constant()
-        || live_fail_arg_position(op, fail_args, arg0).is_some()
-    {
+    let arg0 = op.arg(0);
+    if value_box_raw(&arg0).is_none() || live_fail_arg_position(op, fail_args, &arg0).is_some() {
         return None;
     }
     Some(arg0)
@@ -13862,12 +13787,15 @@ fn counter_value_spill(op: &Op, fail_args: &[OpRef]) -> Option<OpRef> {
 /// Find a readable logical position, skipping holes even when they still
 /// name the same box. Like x86 regalloc.consider_guard_value, the counter
 /// must name a location whose exit actually saves the compared value.
-fn live_fail_arg_position(op: &Op, fail_args: &[OpRef], value: OpRef) -> Option<usize> {
+fn live_fail_arg_position(op: &Op, fail_args: &[Operand], value: &Operand) -> Option<usize> {
     let live = live_fail_arg_mask(op.getdescr().as_ref(), fail_args.len());
-    fail_args
-        .iter()
-        .zip(live)
-        .position(|(&arg, live)| live && arg == value)
+    let target_id = value_box_raw(value);
+    fail_args.iter().zip(live).position(|(arg, live)| {
+        live && match target_id {
+            Some(id) => value_box_raw(arg) == Some(id),
+            None => arg.same_box(value),
+        }
+    })
 }
 
 /// This op's fail arguments as the exit writes them, in slot order.
@@ -13876,12 +13804,12 @@ fn live_fail_arg_position(op: &Op, fail_args: &[OpRef], value: OpRef) -> Option<
 /// `getfailargs()` (`x86/regalloc.py` `locs_for_fail`). An absent guard
 /// list skipped `store_final_boxes_in_guard` /
 /// `ResumeDataVirtualAdder.finish`.
-fn exit_fail_args(op: &Op) -> Vec<OpRef> {
+fn exit_fail_args(op: &Op) -> Vec<Operand> {
     if op.opcode == OpCode::Finish {
-        return op.getarglist().iter().map(|a| a.to_opref()).collect();
+        return op.getarglist().to_vec();
     }
     match op.getfailargs() {
-        Some(fa) => fa.iter().map(|a| a.to_opref()).collect(),
+        Some(fa) => fa.to_vec(),
         None if op.opcode.is_guard() => {
             panic!("{:?} reached the backend without fail args", op.opcode)
         }
@@ -13914,13 +13842,36 @@ fn exit_fail_args(op: &Op) -> Vec<OpRef> {
 fn emit_memory_error_check(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    value: OpRef,
+    value: &Operand,
     residual_types: Option<&TypeInterner>,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
     propagate_exception_descr: usize,
 ) {
     emit_resolve(sink, value_types, value);
+    sink.i64_eqz();
+    emit_memory_error_on_truthy(
+        sink,
+        residual_types,
+        ca_reload_fn_ptr,
+        jf_top_addr,
+        propagate_exception_descr,
+    );
+}
+
+fn emit_memory_error_check_local(
+    sink: &mut PeepSink<'_, '_>,
+    value_types: &ValueLocals,
+    result_id: Option<u32>,
+    residual_types: Option<&TypeInterner>,
+    ca_reload_fn_ptr: i64,
+    jf_top_addr: Option<u32>,
+    propagate_exception_descr: usize,
+) {
+    let Some(vi) = result_id else {
+        return;
+    };
+    emit_resolve_id(sink, value_types, vi);
     sink.i64_eqz();
     emit_memory_error_on_truthy(
         sink,
@@ -14262,12 +14213,11 @@ fn apply_binop(sink: &mut PeepSink<'_, '_>, op: BinOp) {
 }
 
 fn emit_binop(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op, binop: BinOp) {
-    let vi = op.pos().get().raw();
-    if OpRef::raw_is_constant(vi) {
+    let Some(vi) = result_value_raw(op) else {
         return;
-    }
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
-    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    };
+    emit_resolve(sink, value_types, &op.arg(0));
+    emit_resolve(sink, value_types, &op.arg(1));
     apply_binop(sink, binop);
     sink.local_set(value_types.local(vi));
 }
@@ -14286,10 +14236,9 @@ fn emit_umulhi(
     op: &Op,
     value_local_count: u32,
 ) {
-    let vi = op.pos().get().raw();
-    if OpRef::raw_is_constant(vi) {
+    let Some(vi) = result_value_raw(op) else {
         return;
-    }
+    };
     emit_umulhi_to_local(
         sink,
         value_types,
@@ -14307,8 +14256,8 @@ fn emit_umulhi_to_local(
     output_local: u32,
 ) {
     if sink.wide_arithmetic {
-        emit_resolve(sink, value_types, op.arg(0).to_opref());
-        emit_resolve(sink, value_types, op.arg(1).to_opref());
+        emit_resolve(sink, value_types, &op.arg(0));
+        emit_resolve(sink, value_types, &op.arg(1));
         // Pushes the low word, then the high word.
         sink.i64_mul_wide_u();
         sink.local_set(output_local);
@@ -14323,22 +14272,22 @@ fn emit_umulhi_to_local(
     let mid1 = value_local_count + 5;
 
     // al = a & 0xFFFFFFFF
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
     sink.i64_const(MASK32);
     sink.i64_and();
     sink.local_set(al);
     // ah = a >>u 32
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
     sink.i64_const(32);
     sink.i64_shr_u();
     sink.local_set(ah);
     // bl = b & 0xFFFFFFFF
-    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    emit_resolve(sink, value_types, &op.arg(1));
     sink.i64_const(MASK32);
     sink.i64_and();
     sink.local_set(bl);
     // bh = b >>u 32
-    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    emit_resolve(sink, value_types, &op.arg(1));
     sink.i64_const(32);
     sink.i64_shr_u();
     sink.local_set(bh);
@@ -14407,12 +14356,12 @@ fn ovf_const_bound(binop: BinOp, c: i64) -> Option<(i64, bool)> {
 /// take the [`ovf_const_bound`] test. Addition is commutative, so either side
 /// may supply the constant; for subtraction only the subtrahend does, since
 /// `c - a` has a different bound shape and keeps the general form.
-fn ovf_const_operand(op: &Op, binop: BinOp) -> Option<(OpRef, i64)> {
-    let (a, b) = (op.arg(0).to_opref(), op.arg(1).to_opref());
+fn ovf_const_operand(op: &Op, binop: BinOp) -> Option<(Operand, i64)> {
+    let (a, b) = (op.arg(0), op.arg(1));
     match binop {
-        BinOp::I64Add if a.is_constant() && !b.is_constant() => Some((b, resolve_const_bits(a))),
+        BinOp::I64Add if a.is_constant() && !b.is_constant() => Some((b, resolve_const_bits(&a))),
         BinOp::I64Add | BinOp::I64Sub if !a.is_constant() && b.is_constant() => {
-            Some((a, resolve_const_bits(b)))
+            Some((a, resolve_const_bits(&b)))
         }
         _ => None,
     }
@@ -14456,8 +14405,10 @@ fn overflow_failure_cmp(cmp: CmpOp, fused_guard: OpCode) -> CmpOp {
 /// `br_if 0` out of the enclosing block for each factor of `op` outside signed
 /// 32-bit, as `i64.ne(i64.extend32_s(x), x)`. A square tests its factor once.
 fn emit_br_if_not_signed32(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op) {
-    let (a, b) = (op.arg(0).to_opref(), op.arg(1).to_opref());
-    for arg in std::iter::once(a).chain((b != a).then_some(b)) {
+    let (a, b) = (op.arg(0), op.arg(1));
+    let is_square =
+        a.same_box(&b) || (value_box_raw(&a).is_some() && value_box_raw(&a) == value_box_raw(&b));
+    for arg in std::iter::once(&a).chain((!is_square).then_some(&b)) {
         emit_resolve(sink, value_types, arg);
         sink.i64_extend32_s();
         emit_resolve(sink, value_types, arg);
@@ -14477,16 +14428,16 @@ fn emit_mul_ovf_high_and_sign(
     let high_local = value_local_count + 1;
     emit_umulhi_to_local(sink, value_types, op, value_local_count, high_local);
     sink.local_get(high_local);
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
     sink.i64_const(63);
     sink.i64_shr_s();
-    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    emit_resolve(sink, value_types, &op.arg(1));
     sink.i64_and();
     sink.i64_sub();
-    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    emit_resolve(sink, value_types, &op.arg(1));
     sink.i64_const(63);
     sink.i64_shr_s();
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
     sink.i64_and();
     sink.i64_sub();
     sink.local_get(result_local);
@@ -14506,14 +14457,13 @@ fn emit_ovf_binop(
     fused_guard: Option<OpCode>,
     fused_exit: Option<(&Op, u32, u32, BridgeDispatch<'_>)>,
 ) -> OvfFlag {
-    let vi = op.pos().get().raw();
-    if OpRef::raw_is_constant(vi) {
+    let Some(vi) = result_value_raw(op) else {
         return OvfFlag::Absent;
-    }
+    };
     let result_local = value_types.local(vi);
 
-    emit_resolve(sink, value_types, op.arg(0).to_opref());
-    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    emit_resolve(sink, value_types, &op.arg(0));
+    emit_resolve(sink, value_types, &op.arg(1));
     apply_binop(sink, binop);
     sink.local_set(result_local);
 
@@ -14525,7 +14475,7 @@ fn emit_ovf_binop(
                 } else {
                     CmpOp::I64LtS
                 };
-                emit_resolve(sink, value_types, var);
+                emit_resolve(sink, value_types, &var);
                 sink.i64_const(limit);
                 if let Some(guard) = fused_guard {
                     apply_cmp(sink, overflow_failure_cmp(cmp, guard));
@@ -14549,20 +14499,20 @@ fn emit_ovf_binop(
     match binop {
         BinOp::I64Add => {
             // (a ^ result) & (b ^ result) — negative exactly when it overflowed
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
+            emit_resolve(sink, value_types, &op.arg(0));
             sink.local_get(result_local);
             sink.i64_xor();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
+            emit_resolve(sink, value_types, &op.arg(1));
             sink.local_get(result_local);
             sink.i64_xor();
             sink.i64_and();
         }
         BinOp::I64Sub => {
             // (a ^ b) & (a ^ result) — negative exactly when it overflowed
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
+            emit_resolve(sink, value_types, &op.arg(0));
+            emit_resolve(sink, value_types, &op.arg(1));
             sink.i64_xor();
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
+            emit_resolve(sink, value_types, &op.arg(0));
             sink.local_get(result_local);
             sink.i64_xor();
             sink.i64_and();
@@ -14757,13 +14707,13 @@ fn cond_kind_of(opcode: OpCode) -> Option<CondKind> {
 fn push_cond(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op, kind: CondKind) {
     match kind {
         CondKind::Int(cmpop) => {
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
+            emit_resolve(sink, value_types, &op.arg(0));
+            emit_resolve(sink, value_types, &op.arg(1));
             apply_cmp(sink, cmpop);
         }
         CondKind::Float(cmp) => {
-            emit_resolve_f64(sink, value_types, op.arg(0).to_opref());
-            emit_resolve_f64(sink, value_types, op.arg(1).to_opref());
+            emit_resolve_f64(sink, value_types, &op.arg(0));
+            emit_resolve_f64(sink, value_types, &op.arg(1));
             match cmp {
                 FloatCmp::Lt => {
                     sink.f64_lt();
@@ -14786,12 +14736,12 @@ fn push_cond(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op, ki
             }
         }
         CondKind::IsTrue => {
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
+            emit_resolve(sink, value_types, &op.arg(0));
             sink.i64_const(0);
             sink.i64_ne();
         }
         CondKind::IsZero => {
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
+            emit_resolve(sink, value_types, &op.arg(0));
             sink.i64_eqz();
         }
     }
@@ -14849,10 +14799,9 @@ fn push_guard_failure_cond(
 }
 
 fn emit_cond(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op, kind: CondKind) {
-    let vi = op.pos().get().raw();
-    if OpRef::raw_is_constant(vi) {
+    let Some(vi) = result_value_raw(op) else {
         return;
-    }
+    };
     push_cond(sink, value_types, op, kind);
     sink.i64_extend_i32_u();
     sink.local_set(value_types.local(vi));
@@ -14867,10 +14816,9 @@ fn emit_unary_vi(
     prefix: impl FnOnce(&mut PeepSink<'_, '_>),
     suffix: impl FnOnce(&mut PeepSink<'_, '_>),
 ) {
-    let vi = op.pos().get().raw();
-    if !OpRef::raw_is_constant(vi) {
+    if let Some(vi) = result_value_raw(op) {
         prefix(sink);
-        emit_resolve(sink, value_types, op.arg(0).to_opref());
+        emit_resolve(sink, value_types, &op.arg(0));
         suffix(sink);
         sink.local_set(value_types.local(vi));
     }
@@ -14919,9 +14867,9 @@ mod tests {
         assert_eq!(store_at.threshold(2), i32::MAX);
         let ref_homes = RefHomes::collect(inputargs, &ops, true, &[], &[]);
         let h1 = ref_homes
-            .home(OpRef::ref_op(1))
+            .home_id(1)
             .expect("r1 lives across the second malloc");
-        assert!(ref_homes.home(OpRef::ref_op(2)).is_none());
+        assert!(ref_homes.home_id(2).is_none());
         let at_first = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 0);
         let at_second = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
         assert!(
@@ -14968,7 +14916,7 @@ mod tests {
             "the first collecting site after LABEL stores the LABEL arg"
         );
         let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
-        let h0 = ref_homes.home(p0).expect("p0 lives across the malloc");
+        let h0 = ref_homes.home_id(0).expect("p0 lives across the malloc");
         let at_label = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 0);
         let at_malloc = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
         assert!(
@@ -15023,9 +14971,7 @@ mod tests {
             "CallMayForceN is the first collecting site after def"
         );
         let ref_homes = RefHomes::collect(inputargs, &ops, true, &[], &[]);
-        let h1 = ref_homes
-            .home(OpRef::ref_op(1))
-            .expect("r1 lives across CallMayForceN");
+        let h1 = ref_homes.home_id(1).expect("r1 lives across CallMayForceN");
         let at_check = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
         let at_force = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 2);
         assert!(
@@ -15070,7 +15016,7 @@ mod tests {
             "the malloc after CheckMemoryError stores the LABEL arg"
         );
         let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
-        let h0 = ref_homes.home(p0).expect("p0 lives across the malloc");
+        let h0 = ref_homes.home_id(0).expect("p0 lives across the malloc");
         let at_check = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
         let at_malloc = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 2);
         assert!(
@@ -15637,8 +15583,8 @@ mod tests {
             InputArg::from_type_rc(Type::Ref, 1),
         ];
         let homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
-        let h0 = homes.home(p0).expect("p0 lives across NewWithVtable");
-        let h1 = homes.home(p1).expect("p1 lives across NewWithVtable");
+        let h0 = homes.home_id(0).expect("p0 lives across NewWithVtable");
+        let h1 = homes.home_id(1).expect("p1 lives across NewWithVtable");
         assert_ne!(h0, h1, "swapped LABEL refs must keep distinct GC homes");
     }
 
@@ -15761,7 +15707,7 @@ mod tests {
         ];
         assert_eq!(count_ref_homes(&[], &ops), 1);
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
-        assert_eq!(homes.home(OpRef::ref_op(10)), homes.home(OpRef::ref_op(20)));
+        assert_eq!(homes.home_id(10), homes.home_id(20));
         assert_eq!(homes.len(), 1);
     }
 
@@ -15779,8 +15725,8 @@ mod tests {
         ];
         assert_eq!(count_ref_homes(&[], &ops), 2);
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
-        let h10 = homes.home(OpRef::ref_op(10)).expect("r10 is homed");
-        let h20 = homes.home(OpRef::ref_op(20)).expect("r20 is homed");
+        let h10 = homes.home_id(10).expect("r10 is homed");
+        let h20 = homes.home_id(20).expect("r20 is homed");
         assert_ne!(h10, h20);
         assert_eq!(homes.len(), 2);
     }
@@ -15805,8 +15751,8 @@ mod tests {
         ];
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
         assert_eq!(
-            homes.home(OpRef::ref_op(10)),
-            homes.home(OpRef::ref_op(20)),
+            homes.home_id(10),
+            homes.home_id(20),
             "GUARD_NOT_FORCED fail arg reuses its home after last_use"
         );
         assert_eq!(homes.len(), 1);
@@ -15833,9 +15779,9 @@ mod tests {
         ];
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
         let h_fail = homes
-            .home(OpRef::ref_op(10))
+            .home_id(10)
             .expect("GUARD_NOT_FORCED_2 fail arg is homed");
-        let h20 = homes.home(OpRef::ref_op(20)).expect("r20 is homed");
+        let h20 = homes.home_id(20).expect("r20 is homed");
         assert_ne!(h_fail, h20);
         for (id, h) in homes.iter() {
             if id != 10 {
@@ -15867,8 +15813,8 @@ mod tests {
         ];
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
         assert_eq!(
-            homes.home(OpRef::ref_op(10)),
-            homes.home(OpRef::ref_op(20)),
+            homes.home_id(10),
+            homes.home_id(20),
             "CALL_ASSEMBLER arg reuses its home after last_use"
         );
         assert_eq!(homes.len(), 1);

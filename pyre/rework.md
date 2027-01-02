@@ -138,9 +138,10 @@ and moved to *Settled*.
 - **F12 — two box identities. [v]** `opref_audit.rs` is deleted. Production
   `OpRef` vs `Operand`: `optimizeopt` (**394 vs 1,224**), `dynasm`
   (**57 vs 552**), `cranelift` (**34 vs 8**, 2,624 `OpRef` in in-file tests),
-  and `wasm` (**181 vs 16**). The `assemble_peeled_trace*` remap family remains
-  live in `optimizeopt/unroll.rs`. *Exit:* `Operand` end to end, `OpRef` an
-  opencoder wire tag.
+  and `wasm` (**19 vs 67**, 2 `to_opref` in `rebase_region_value_ids`; flipped
+  from 181 vs 16 / 217 `to_opref`). The `assemble_peeled_trace*` remap family
+  remains live in `optimizeopt/unroll.rs`. *Exit:* `Operand` end to end,
+  `OpRef` an opencoder wire tag.
 - **F13 — two recorders, three snapshot stores. [v]** `opencoder.rs::Trace`
   beside the hybrid `recorder.rs::Trace` (two numberings per op) and the 5
   `OptContext` / `Optimizer` `snapshot_*` side tables (plus dual `SnapshotFrame`

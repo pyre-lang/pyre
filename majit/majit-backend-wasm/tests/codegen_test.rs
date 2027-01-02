@@ -4442,7 +4442,7 @@ fn unbound_non_label_read_of_import_hole_is_declined() {
     };
     let msg = err.to_string();
     assert!(
-        msg.contains("InputArgRef(128)") && msg.contains("read with no producing op"),
+        msg.contains("InputArg(128)") && msg.contains("read with no producing op"),
         "expected unbound 128 decline, got {msg}"
     );
 }
@@ -11214,7 +11214,7 @@ fn guard_value_parks_its_operand_past_every_exits_fail_args() {
     );
     assert_eq!(
         guards[1].counter_value_spill,
-        Some(OpRef::int_op(1)),
+        Some((1, majit_ir::Type::Int)),
         "the GUARD_VALUE's own operand is not among its fail args"
     );
     validate_wasm(&bytes);
