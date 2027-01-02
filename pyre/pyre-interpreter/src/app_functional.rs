@@ -301,13 +301,13 @@ pub fn call_published(which: usize, args: &[PyObjectRef]) -> PyResult {
     crate::call::call_function_impl_result(w_func, &live_args)
 }
 
-fn call_published_args(which: usize, args: &crate::argument::Arguments) -> PyResult {
+fn call_published_args(which: usize, args: *mut crate::argument::Arguments) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
     install_applevel_builtins();
     let w_func = app_handle(which)?;
     crate::reload_arguments!(args, base);
-    crate::call::call_args(w_func, &args)
+    crate::call::call_args(w_func, args)
 }
 
 /// Trampoline occupying `builtins.sorted` until
@@ -323,7 +323,7 @@ pub fn __majit_wrap_builtin_sorted(args: &[PyObjectRef]) -> PyResult {
 /// Keyword path: names stay on `Arguments` (`func__args__`).  Applevel
 /// `sorted` reports unknown keywords as `sort()`, so this forwards the
 /// same `Arguments` object rather than binding a Signature on the trampoline.
-pub fn builtin_sorted_args(args: &crate::argument::Arguments) -> PyResult {
+pub fn builtin_sorted_args(args: *mut crate::argument::Arguments) -> PyResult {
     call_published_args(SORTED, args)
 }
 
@@ -335,7 +335,7 @@ pub fn __majit_wrap_builtin_sum(args: &[PyObjectRef]) -> PyResult {
 
 /// Keyword path for the `sum` trampoline.  Forwards the same `Arguments`
 /// object so `start=` binds on the app-level `sum(iterable, /, start=0)`.
-pub fn builtin_sum_args(args: &crate::argument::Arguments) -> PyResult {
+pub fn builtin_sum_args(args: *mut crate::argument::Arguments) -> PyResult {
     call_published_args(SUM, args)
 }
 

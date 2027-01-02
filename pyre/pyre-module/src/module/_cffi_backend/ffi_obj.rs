@@ -157,7 +157,7 @@ fn ffi_new(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
 /// `descr_init`; keywords stay on `Arguments`.
 fn ffi_new_args(
     w_type: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
     let _ = args;
     ffi_new(&[w_type])

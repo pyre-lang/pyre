@@ -218,13 +218,13 @@ fn struct_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
 
 pub fn struct_descr_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     struct_new_impl(
         w_type,
-        args.args_slice(),
-        args.keyword_names_slice(),
-        args.keywords_slice(),
+        unsafe { &*args }.args_slice(),
+        unsafe { &*args }.keyword_names_slice(),
+        unsafe { &*args }.keywords_slice(),
     )
 }
 
@@ -238,13 +238,13 @@ fn struct_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
 
 pub fn struct_descr_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     struct_s_init(
         w_self,
-        args.args_slice(),
-        args.keyword_names_slice(),
-        args.keywords_slice(),
+        unsafe { &*args }.args_slice(),
+        unsafe { &*args }.keyword_names_slice(),
+        unsafe { &*args }.keywords_slice(),
     )?;
     Ok(w_none())
 }

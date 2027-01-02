@@ -1865,7 +1865,7 @@ pub struct FbwWalkMode<Sym: WalkSym> {
     /// `latch_too_long_blackhole` declines a Python callee as well; the
     /// enclosing Python CALL latches its CALL-entry image instead.
     pub(crate) call_entry_helper_chain: bool,
-    /// The native `Arguments` an enclosing `_match_signature` descent passes
+    /// The recording-time `Arguments` an enclosing `_match_signature` descent passes
     /// as `self` (`HelperEntry::hold_native_arguments`). Set by
     /// `run_orthodox_helper_subwalk` alone; nested walks inherit it, and it
     /// goes with the mode of the descent. A binder that the sub-walk driver
@@ -1873,7 +1873,7 @@ pub struct FbwWalkMode<Sym: WalkSym> {
     ///
     /// `latch_abort_blackhole` and `splice_ancestor_helper_slice` decline an
     /// image that would still read it (`frame_holds_native_arguments`).
-    pub(crate) native_arguments: Option<std::rc::Rc<pyre_interpreter::argument::Arguments>>,
+    pub(crate) native_arguments: Option<majit_gc::shadow_stack::OwnerRootGuard>,
     /// `_match_signature` (and nested finditem) may record `CALL_MAY_FORCE`:
     /// `GUARD_NOT_FORCED` resumes in that numbered section (`pyjitpl.py`
     /// `perform_call` / `newframe`). Builtin wrappers also enter
@@ -1968,7 +1968,10 @@ impl<Sym: WalkSym> Clone for FbwWalkMode<Sym> {
             transparent_helper_jitcode_index: self.transparent_helper_jitcode_index,
             helper_return: self.helper_return,
             call_entry_helper_chain: self.call_entry_helper_chain,
-            native_arguments: self.native_arguments.clone(),
+            native_arguments: self
+                .native_arguments
+                .as_ref()
+                .map(residual_call::clone_owner_root),
             allow_numbered_may_force: self.allow_numbered_may_force,
             transparent_helper_effects_at_entry: self.transparent_helper_effects_at_entry,
             transparent_helper_journal_at_entry: self.transparent_helper_journal_at_entry,

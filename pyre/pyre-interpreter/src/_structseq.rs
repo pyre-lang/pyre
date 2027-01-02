@@ -96,16 +96,16 @@ fn match_args_names(cls: PyObjectRef) -> Result<Vec<String>, PyError> {
 /// back to a keyword and therefore reject replacement altogether.
 pub fn structseq_replace_args(
     inst: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
-    if !args.args_slice().is_empty() {
+    if !unsafe { &*args }.args_slice().is_empty() {
         return Err(PyError::type_error(
             "__replace__() takes no positional arguments",
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let (inst_slot, args) = crate::root_arguments!(inst, args);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
     structseq_replace_from(pyre_object::gc_roots::shadow_stack_get(inst_slot), kwargs)
 }
 

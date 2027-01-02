@@ -1224,11 +1224,11 @@ pub mod rlock_class {
 
     pub fn rlock_descr_new_args(
         w_type: PyObjectRef,
-        args: &crate::argument::Arguments,
+        args: *mut crate::argument::Arguments,
     ) -> Result<PyObjectRef, crate::PyError> {
         rlock_new(
             w_type,
-            !args.args_slice().is_empty(),
+            !unsafe { &*args }.args_slice().is_empty(),
             crate::builtins::arguments_has_keywords(args),
         )
     }
@@ -1967,11 +1967,11 @@ mod local_class {
     /// `descr_local__new__(space, w_subtype, __args__)`.
     pub(super) fn local_descr_new_args(
         w_type: PyObjectRef,
-        args: &crate::argument::Arguments,
+        args: *mut crate::argument::Arguments,
     ) -> Result<PyObjectRef, crate::PyError> {
         let roots = pyre_object::gc_roots::push_roots();
         let (type_slot, args) = crate::root_arguments!(w_type, args);
-        let (extra, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
+        let (extra, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
         let result = W_Local::descr_new(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
             &extra,
@@ -2498,7 +2498,7 @@ fn spawn_thread(
             let call_result = match args {
                 Ok(args) => {
                     let callable = pyre_object::gc_roots::shadow_stack_get(worker_base);
-                    crate::call::call_args(callable, &args)
+                    crate::call::call_args(callable, args)
                 }
                 Err(error) => Err(error),
             };

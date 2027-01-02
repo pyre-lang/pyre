@@ -635,10 +635,10 @@ fn expr_context_type() -> PyObjectRef {
 /// `ASTConstructorTests` require `ast_type_init`'s missing-field defaults,
 /// required-argument TypeError, and unexpected-keyword TypeError.  Abstract
 /// instantiation still warns (`DeprecationWarning` until 3.20).
-pub fn ast_init_args(self_: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn ast_init_args(self_: PyObjectRef, args: *mut crate::argument::Arguments) -> crate::PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_, args);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
     let mut positional = Vec::with_capacity(pos.len() + 1);
     positional.push(pyre_object::gc_roots::shadow_stack_get(self_slot));
     positional.extend_from_slice(&pos);
@@ -845,15 +845,15 @@ fn ast_init_from(positional: &[PyObjectRef], kwargs: Option<PyObjectRef>) -> cra
 /// `_attributes` sequences but predates `copy.replace`.  `ast_type_replace`
 /// copies declared instance entries, overlays keywords, and invokes the live
 /// node type so missing/unknown names surface through `ast_type_init`.
-pub fn ast_replace_args(self_: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
-    if !args.args_slice().is_empty() {
+pub fn ast_replace_args(self_: PyObjectRef, args: *mut crate::argument::Arguments) -> crate::PyResult {
+    if !unsafe { &*args }.args_slice().is_empty() {
         return Err(crate::PyError::type_error(
             "__replace__() takes no positional arguments",
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_, args);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
     ast_replace_from(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 

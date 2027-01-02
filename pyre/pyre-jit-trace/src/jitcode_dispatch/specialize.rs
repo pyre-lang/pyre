@@ -13125,7 +13125,7 @@ pub(crate) struct HelperEntry {
     /// The helper level pushed for the walk ([`helper_subwalk_level`]).
     level: Option<HelperLevel>,
     /// [`FbwWalkMode::native_arguments`] of the walk.
-    native_arguments: Option<std::rc::Rc<pyre_interpreter::argument::Arguments>>,
+    native_arguments: Option<majit_gc::shadow_stack::OwnerRootGuard>,
     /// Where a decline of this walk cuts the trace, when that is before the
     /// walk's own start (`FbwWalkMode::subwalk_floor`).
     rewind_floor: Option<majit_metainterp::recorder::TracePosition>,
@@ -13164,11 +13164,11 @@ impl HelperEntry {
         }
     }
 
-    /// Name the native `Arguments` this helper takes as `self`
+    /// Name the recording-time `Arguments` this helper takes as `self`
     /// ([`FbwWalkMode::native_arguments`]).
     pub(crate) fn hold_native_arguments(
         &mut self,
-        arguments: std::rc::Rc<pyre_interpreter::argument::Arguments>,
+        arguments: majit_gc::shadow_stack::OwnerRootGuard,
     ) {
         self.native_arguments = Some(arguments);
     }

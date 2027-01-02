@@ -3030,7 +3030,7 @@ fn sendmsg_afalg_w(
 #[cfg(all(unix, rsocket_have_sockaddr_alg))]
 fn sendmsg_afalg_args(
     self_: pyre_object::PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::pin_roots(&[self_]);
@@ -5560,7 +5560,7 @@ fn socket_descr_new(
 #[cfg(any(unix, windows))]
 fn socket_descr_new_args(
     w_type: pyre_object::PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
     let _ = args;
     socket_descr_new(&[w_type])

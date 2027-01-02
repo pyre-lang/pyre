@@ -243,16 +243,16 @@ fn sys_namespace_init(args: &[PyObjectRef]) -> crate::PyResult {
 
 pub fn sys_namespace_init_args(
     self_obj: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
-    if !args.args_slice().is_empty() {
+    if !unsafe { &*args }.args_slice().is_empty() {
         return Err(crate::PyError::type_error(
             "types.SimpleNamespace() takes no positional arguments",
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_obj, args);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
     namespace_apply_kwargs(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 
@@ -392,7 +392,7 @@ fn simple_namespace_new(args: &[PyObjectRef]) -> crate::PyResult {
 /// belong to `namespace_init`. Keywords stay on `Arguments`.
 pub fn simple_namespace_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
     crate::passthrough1_call!(w_type, args, |flat| simple_namespace_new(flat))
 }
@@ -450,18 +450,18 @@ fn simple_namespace_init(args: &[PyObjectRef]) -> crate::PyResult {
 
 pub fn simple_namespace_init_args(
     self_obj: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
-    if args.args_slice().len() > 1 {
+    if unsafe { &*args }.args_slice().len() > 1 {
         return Err(crate::PyError::type_error(format!(
             "SimpleNamespace expected at most 1 argument, got {}",
-            args.args_slice().len()
+            unsafe { &*args }.args_slice().len()
         )));
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_obj, args);
     let (nrest, had_kwargs, rest_slot, kwargs_slot) = {
-        let (rest, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
+        let (rest, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
         let nrest = rest.len();
         let had_kwargs = kwargs.is_some();
         let rest_slot = _roots.publish(&rest);
@@ -929,16 +929,16 @@ fn simple_namespace_reduce(args: &[PyObjectRef]) -> crate::PyResult {
 /// dict, then overlay keyword changes.
 pub fn simple_namespace_replace_args(
     self_obj: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
-    if !args.args_slice().is_empty() {
+    if !unsafe { &*args }.args_slice().is_empty() {
         return Err(crate::PyError::type_error(
             "__replace__() takes no positional arguments",
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_obj, args);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
     simple_namespace_replace_from(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 
@@ -1433,7 +1433,7 @@ fn sys_breakpointhook(args: &[PyObjectRef]) -> crate::PyResult {
 }
 
 /// Keyword path: `space.call_args(hook, __args__)`.
-fn sys_breakpointhook_args(args: &crate::argument::Arguments) -> crate::PyResult {
+fn sys_breakpointhook_args(args: *mut crate::argument::Arguments) -> crate::PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
     let hookname = match crate::importing::host::os::var("PYTHONBREAKPOINT") {
@@ -1465,7 +1465,7 @@ fn sys_breakpointhook_args(args: &crate::argument::Arguments) -> crate::PyResult
         return Ok(w_none());
     };
     crate::reload_arguments!(args, base);
-    crate::call::call_args(hook, &args)
+    crate::call::call_args(hook, args)
 }
 
 /// `sys._baserepl` — `PyRun_AnyFileExFlags(stdin, "<stdin>", 0, &cf)`: read

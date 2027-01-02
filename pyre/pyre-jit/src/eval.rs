@@ -6563,6 +6563,18 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::rordereddict_entries::BYTES_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
         pyre_object::rordereddict::set_bytes_key_i64_entries_gc_type_id,
     );
+    // `argument.py Arguments` is a plain GC object with three traced lists;
+    // it is registered last so that no older id moves.
+    let arguments_tid = gc.get_type_id(
+        GcTypeKey::of(&pyre_interpreter::argument::ARGUMENTS_GC_TYPE_ID_CELL),
+        || {
+            TypeInfo::with_gc_ptrs(
+                std::mem::size_of::<pyre_interpreter::argument::Arguments>(),
+                pyre_interpreter::argument::ARGUMENTS_GC_PTR_OFFSETS.to_vec(),
+            )
+        },
+    );
+    pyre_interpreter::argument::ARGUMENTS_GC_TYPE_ID_CELL.set(arguments_tid);
     gc.assign_inheritance_ids_now();
     // `rclass.ClassRepr.fill_vtable_root` publishes each class's bounds.
     // These interpreter-internal classes have no PyType alias publisher.
@@ -28368,6 +28380,29 @@ mod tests {
         assert!(unboxed.custom_trace.is_some());
         assert!(unboxed.destructor.is_some());
         assert!(unboxed.has_no_typedef);
+    }
+
+    /// `argument.py Arguments` is a plain GC object with three traced lists.
+    #[test]
+    fn arguments_is_a_gc_type_with_three_traced_lists() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let gc = build_gc();
+        let tid = pyre_interpreter::argument::ARGUMENTS_GC_TYPE_ID_CELL.get();
+        assert_ne!(tid, pyre_object::lltype::TypeIdCell::UNASSIGNED);
+        assert!(
+            (tid as usize) < gc.types.len(),
+            "arguments tid {tid} is outside the registry ({})",
+            gc.types.len()
+        );
+        let info = gc.types.get(tid);
+        assert_eq!(
+            info.size,
+            std::mem::size_of::<pyre_interpreter::argument::Arguments>()
+        );
+        assert_eq!(
+            info.gc_ptr_offsets,
+            pyre_interpreter::argument::ARGUMENTS_GC_PTR_OFFSETS.to_vec()
+        );
     }
 
     /// `InternalSpaceCache._build` constructs an ordinary object: the space's

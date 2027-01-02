@@ -839,7 +839,7 @@ fn simplecdata_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter
 /// Evidence: v3.15.1 `Modules/_ctypes/_ctypes.c` `generic_pycdata_new`.
 fn simplecdata_new_args(
     w_type: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _ = args;
     simplecdata_new(&[w_type])
@@ -888,7 +888,7 @@ fn simplecdata_init(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interprete
 /// Evidence: v3.15.1 `Modules/_ctypes/_ctypes.c` `Simple_init`.
 fn simplecdata_init_args(
     self_: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     pyre_interpreter::passthrough1_call!(self_, args, |flat| simplecdata_init(flat))
 }

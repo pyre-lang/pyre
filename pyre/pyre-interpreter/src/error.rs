@@ -303,7 +303,7 @@ fn call_with_tuple(
         pyre_object::w_tuple_items_copy_as_vec(w_tuple)
     });
     let args = crate::argument::Arguments::positional_only(&items)?;
-    crate::baseobjspace::call_args(w_type, &args)
+    crate::baseobjspace::call_args(w_type, args)
 }
 
 /// The TypeError raised when instantiating a raised exception class yields

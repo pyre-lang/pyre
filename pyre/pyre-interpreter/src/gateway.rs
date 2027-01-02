@@ -739,11 +739,11 @@ pub type BuiltinCodeFn = fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 /// `call_with_kwargs` / `funcrun`; the traced wrapper ABI stays
 /// `BuiltinCodeFn`.
 pub type BuiltinCodePassThroughFn0 =
-    fn(&crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError>;
+    fn(*mut crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError>;
 
 /// `gateway.py BuiltinCodePassThroughArguments1.func__args__(space, w_obj, args)`.
 pub type BuiltinCodePassThroughFn1 =
-    fn(PyObjectRef, &crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError>;
+    fn(PyObjectRef, *mut crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError>;
 
 /// Cold interp2app arity-error formatter.
 ///
@@ -1098,7 +1098,7 @@ pub struct MethodOwner {
 pub type WrapperCallArgsFn = fn(
     *const std::ffi::c_void,
     PyObjectRef,
-    &crate::argument::Arguments,
+    *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError>;
 
 pub struct WrapperCall {
@@ -2078,46 +2078,37 @@ unsafe fn builtin_code_activation_can_run(code: *const BuiltinCode) -> bool {
 pub unsafe fn builtin_code_funcrun_obj(
     func: PyObjectRef,
     w_obj: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let func_slot = roots.publish(&[
-        func,
-        w_obj,
-        args.arguments_w as PyObjectRef,
-        args.keyword_names_w as PyObjectRef,
-        args.keywords_w as PyObjectRef,
-    ]);
-    roots.normalize(func_slot, 5);
+    let func_slot = roots.publish(&[func, w_obj, args as PyObjectRef]);
+    roots.normalize(func_slot, 3);
     let func = roots.get(func_slot);
     let w_obj = roots.get(func_slot + 1);
-    let args = &crate::argument::Arguments {
-        arguments_w: roots.get(func_slot + 2) as *mut pyre_object::FixedObjectArray,
-        keyword_names_w: roots.get(func_slot + 3) as *mut pyre_object::FixedObjectArray,
-        keywords_w: roots.get(func_slot + 4) as *mut pyre_object::FixedObjectArray,
-        jit_few_keywords: args.jit_few_keywords,
-        methodcall: args.methodcall,
-    };
+    let args = roots.get(func_slot + 2) as *mut crate::argument::Arguments;
     let obj = unsafe { crate::getcode(func) } as PyObjectRef;
     let sig = unsafe { builtin_code_get_signature(obj) }.expect("BuiltinCode.sig");
     let defs_w = unsafe { crate::function_get_defaults(func) };
     let ndef = unsafe { crate::function::function_list_len(defs_w) };
     let w_kw_defs = unsafe { crate::function_get_kwdefaults(func) };
-    let bound = args._parse(w_obj, sig, defs_w, w_kw_defs, 0);
+    let bound = crate::argument::Arguments::_parse(args, w_obj, sig, defs_w, w_kw_defs, 0);
     let obj = unsafe { crate::getcode(roots.get(func_slot)) } as PyObjectRef;
     match bound {
         Ok(scope_w) => unsafe { builtin_code_run_scope(obj, scope_w) },
-        Err(err) => Err(unsafe {
-            builtin_code_binding_error(
-                obj,
-                sig,
-                roots.get(func_slot + 1),
-                roots.get(func_slot + 2),
-                roots.get(func_slot + 3),
-                ndef,
-                err,
-            )
-        }),
+        Err(err) => {
+            let args = roots.get(func_slot + 2) as *mut crate::argument::Arguments;
+            Err(unsafe {
+                builtin_code_binding_error(
+                    obj,
+                    sig,
+                    roots.get(func_slot + 1),
+                    (*args).arguments_w as PyObjectRef,
+                    (*args).keyword_names_w as PyObjectRef,
+                    ndef,
+                    err,
+                )
+            })
+        }
     }
 }
 
@@ -2704,7 +2695,7 @@ pub unsafe fn builtin_code_passthrough1(obj: PyObjectRef) -> Option<BuiltinCodeP
 pub unsafe fn builtin_code_passthrough1_funcrun_obj(
     code: PyObjectRef,
     w_obj: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w_obj]) }?;
     match unsafe { (*(code as *const BuiltinCode)).func_args1 } {
@@ -4476,7 +4467,7 @@ mod tests {
         let func = register_g234_pair();
         let run = |w_obj, args: &[PyObjectRef]| {
             let args = crate::argument::Arguments::positional_only(args).unwrap();
-            unsafe { builtin_code_funcrun_obj(func, w_obj, &args) }
+            unsafe { builtin_code_funcrun_obj(func, w_obj, args) }
         };
         let (w_40, w_3) = (pyre_object::w_int_new(40), pyre_object::w_int_new(3));
         for (w_obj, args, expected) in [

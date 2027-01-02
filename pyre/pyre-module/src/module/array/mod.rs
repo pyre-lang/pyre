@@ -557,7 +557,7 @@ fn array_descr_new(args: &[PyObjectRef]) -> PyResult {
 /// type rejects keywords (`interp_array.py` `w_array`).
 fn array_descr_new_args(
     w_type: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> PyResult {
     let canonical = pyre_interpreter::typedef::gettypefor(&pyre_object::interp_array::ARRAY_TYPE)
         .map_or(PY_NULL, |ty| ty.as_ptr());

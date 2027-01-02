@@ -4118,7 +4118,7 @@ pub fn descr_method_call(args: &[PyObjectRef]) -> crate::PyResult {
 /// `function.py Method.descr_call` keyword path — `space.call_args`.
 pub fn descr_method_call_args(
     method: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
     let method = require_method(method, "__call__")?;
     crate::call::call_args(method, args)
@@ -4566,7 +4566,7 @@ pub fn funccall_result(
     }
     // `return self.call_args(Arguments(self.space, list(args_w)))`.
     let args = crate::argument::Arguments::positional_only(args)?;
-    crate::call::function_call_args(func, &args)
+    crate::call::function_call_args(func, args)
 }
 
 /// `Function.funccall(w_obj)` — the arity-1 graph `hash_w` reaches through
@@ -4587,7 +4587,7 @@ pub fn funccall_1(func: PyObjectRef, arg0: PyObjectRef) -> Result<PyObjectRef, c
         return funccall_passthrough_1(code as PyObjectRef, arg0);
     }
     let args = crate::argument::Arguments::positional_only(&[arg0])?;
-    crate::call::function_call_args(func, &args)
+    crate::call::function_call_args(func, args)
 }
 
 /// `Function.funccall(w1, w2)` — the arity-2 graph `call_method_add`
@@ -4614,7 +4614,7 @@ pub fn funccall_2(
         return funccall_passthrough_2(code as PyObjectRef, a0, a1);
     }
     let args = crate::argument::Arguments::positional_only(&[a0, a1])?;
-    crate::call::function_call_args(func, &args)
+    crate::call::function_call_args(func, args)
 }
 
 /// `Function.funccall` FLATPYCALL arm at `nargs == 1`.
@@ -4719,7 +4719,7 @@ fn funccall_passthrough_2(
 fn funccall_passthrough_valuestack(
     code: PyObjectRef,
     w_obj: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> PyObjectRef {
     match unsafe { crate::gateway::builtin_code_passthrough1_funcrun_obj(code, w_obj, args) } {
         Ok(v) => v,
@@ -5126,7 +5126,7 @@ pub fn funccall_valuestack(
         let code = _entry_roots.get(pair_base);
         let w_obj = _entry_roots.get(pair_base + 1);
         unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-        return funccall_passthrough_valuestack(code, w_obj, &args);
+        return funccall_passthrough_valuestack(code, w_obj, args);
     }
 
     // function.py:201-203 — fallback: build Arguments via make_arguments
@@ -5147,7 +5147,7 @@ pub fn funccall_valuestack(
         };
     let args = crate::rooted_arguments!(args);
     unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-    match crate::call::function_call_args(_roots.get(root_base), &args) {
+    match crate::call::function_call_args(_roots.get(root_base), args) {
         Ok(v) => v,
         Err(e) => {
             crate::call::set_call_error(e);

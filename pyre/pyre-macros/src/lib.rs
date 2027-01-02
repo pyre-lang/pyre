@@ -4810,7 +4810,7 @@ fn expand_pyre_methods(
                         #[allow(non_snake_case)]
                         pub fn #args_name(
                             w_type: ::pyre_object::PyObjectRef,
-                            args: &::pyre_interpreter::argument::Arguments,
+                            args: *mut ::pyre_interpreter::argument::Arguments,
                         ) -> ::std::result::Result<
                             ::pyre_object::PyObjectRef,
                             ::pyre_interpreter::PyError,

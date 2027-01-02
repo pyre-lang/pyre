@@ -1854,11 +1854,11 @@ fn cfuncptr_call(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::
 /// Keyword path: names stay on `Arguments` (`func__args__`).
 fn cfuncptr_call_args(
     self_: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = pyre_interpreter::root_arguments!(self_, args);
-    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(args)?;
     cfuncptr_call_from(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         &pos,

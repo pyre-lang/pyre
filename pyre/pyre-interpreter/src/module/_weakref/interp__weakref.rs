@@ -1315,7 +1315,7 @@ fn descr__new__weakref_typecall(args: &[PyObjectRef]) -> Result<PyObjectRef, PyE
 
 pub fn descr__new__weakref_typecall_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
     crate::passthrough1_call!(w_type, args, |flat| descr__new__weakref_typecall(flat))
 }
@@ -1401,13 +1401,13 @@ pub fn callable_proxy_descr__call__(args: &[PyObjectRef]) -> Result<PyObjectRef,
 /// Keyword path: `space.call_args(force(self), __args__)`.
 fn callable_proxy_descr__call_args(
     self_: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (base, mut args) = crate::root_arguments!(self_, args);
     let w_obj = force(_roots.get(base))?;
     crate::reload_arguments!(args, base);
-    crate::call::call_args(w_obj, &args)
+    crate::call::call_args(w_obj, args)
 }
 
 /// pypy/module/_weakref/interp__weakref.py proxy

@@ -489,6 +489,29 @@ pub(crate) fn owner_root_if_gc(addr: usize) -> Option<majit_gc::shadow_stack::Ow
     ))
 }
 
+/// Pin a recording-time `Arguments` object. `OwnerRootGuard::new` writes
+/// `OWNER_ROOTS` only and does not collect.
+pub(crate) fn pin_arguments_object(
+    ptr: *mut pyre_interpreter::argument::Arguments,
+) -> majit_gc::shadow_stack::OwnerRootGuard {
+    owner_root_if_gc(ptr as usize).unwrap_or_else(|| {
+        majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(ptr as usize))
+    })
+}
+
+pub(crate) fn clone_owner_root(
+    g: &majit_gc::shadow_stack::OwnerRootGuard,
+) -> majit_gc::shadow_stack::OwnerRootGuard {
+    majit_gc::shadow_stack::OwnerRootGuard::new(g.get())
+}
+
+#[inline]
+pub(crate) fn arguments_from_pin(
+    pin: &majit_gc::shadow_stack::OwnerRootGuard,
+) -> *mut pyre_interpreter::argument::Arguments {
+    pin.get().0 as *mut pyre_interpreter::argument::Arguments
+}
+
 /// `pin_argbox_ref_roots` / `framework.py` `push_roots` for residual
 /// `execute_varargs` Ref arguments. Held across last_instr publish and the
 /// callee itself. The i64 word is a `Copy` the collector does not see.
@@ -2120,7 +2143,7 @@ pub(crate) fn helper_blackhole_resumes_at_call<Sym: WalkSym>(
             || ctx.fbw_mode.call_entry_helper_chain)
 }
 
-/// Whether the blackhole would find `address`, the native `Arguments` of a
+/// Whether the blackhole would find `address`, the recording-time `Arguments` of a
 /// `_match_signature` descent ([`FbwWalkMode::native_arguments`]), in a
 /// register of `frame`.
 ///
@@ -2135,10 +2158,9 @@ pub(crate) fn frame_holds_native_arguments(
     banks: &majit_metainterp::BlackholeAbortBanks,
     address: usize,
 ) -> bool {
-    // `Arguments` (`argument.py`) is a GC object that a frame of the image
-    // would keep alive. Here it is a native box that the descent frees before
-    // the blackhole runs. Once `Arguments` is a GC object, this check and
-    // `native_arguments` go away.
+    // `Arguments` (`argument.py`) is a GC object, so a frame of the image can
+    // keep it alive like any other Ref. This check is left from the time it
+    // was a native box and goes away together with `native_arguments`.
     let live = frame.jitcode.try_index().and_then(|index| {
         crate::state::try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
             i32::try_from(index).ok()?,
@@ -2338,7 +2360,7 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
             .native_arguments
             .as_ref()
             .is_some_and(|arguments| {
-                let address = std::rc::Rc::as_ptr(arguments) as usize;
+                let address = arguments.get().0;
                 framestack
                     .frames
                     .iter()
