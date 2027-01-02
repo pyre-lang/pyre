@@ -505,7 +505,7 @@ pub unsafe fn pyre_object_eq_w_trampoline(
     match pyre_interpreter::baseobjspace::eq_w(a, b) {
         Ok(v) => v,
         Err(mut e) => {
-            pyre_interpreter::baseobjspace::note_dict_callback_raise(&e, false);
+            pyre_interpreter::baseobjspace::note_dict_callback_raise(false);
             crate::call_jit::publish_residual_call_error(e);
             false
         }
@@ -530,7 +530,7 @@ pub unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i6
     match pyre_interpreter::builtins::try_hash_value(obj) {
         Ok(h) => h,
         Err(mut e) => {
-            pyre_interpreter::baseobjspace::note_dict_callback_raise(&e, true);
+            pyre_interpreter::baseobjspace::note_dict_callback_raise(true);
             crate::call_jit::publish_residual_call_error(e);
             0
         }
@@ -6821,7 +6821,6 @@ fn walk_rescan_tls_exception_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)
     walk_jit_exc_value(visitor);
     walk_bh_last_exc_value(visitor);
     walk_guard_exc_value(visitor);
-    pyre_interpreter::baseobjspace::walk_pending_callback_carrier(visitor);
 }
 
 /// The exceptions no thread owns, as one root source.

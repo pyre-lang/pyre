@@ -55,7 +55,6 @@ thread_local! {
             .with(|cell| cell as *const _),
         guard_exception: majit_metainterp::blackhole::GUARD_EXC_VALUE
             .with(|cell| cell as *const _),
-        pending_callback_carrier: crate::baseobjspace::capture_pending_callback_carrier_area(),
         pending_call_error: crate::call::capture_pending_call_error_area(),
     };
 }
@@ -71,9 +70,6 @@ struct PyFrameRootArea {
     jit_exception: *const Cell<i64>,
     bh_last_exception: *const Cell<i64>,
     guard_exception: *const Cell<i64>,
-    /// The `OperationError` a dict-key callback raised, until the
-    /// container's handler takes it.
-    pending_callback_carrier: *const Cell<i64>,
     pending_call_error: *const (),
 }
 use crate::pyframe::PyFrame;
@@ -1214,7 +1210,6 @@ pub unsafe fn walk_pyframe_roots_area(
             walk_raw_exception_cell_area(area.jit_exception, visitor);
             walk_raw_exception_cell_area(area.bh_last_exception, visitor);
             walk_raw_exception_cell_area(area.guard_exception, visitor);
-            walk_raw_exception_cell_area(area.pending_callback_carrier, visitor);
         }
         crate::call::walk_pending_call_error_area(area.pending_call_error, visitor);
     }

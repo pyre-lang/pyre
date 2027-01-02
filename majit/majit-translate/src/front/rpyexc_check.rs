@@ -23,6 +23,8 @@
 //! A gets `LastException` exits: normal → the false arm, `Exception` → the
 //! true arm. Bind an immediate rpyexc_fetch to the caught value via the
 //! link, retaining the conversion from the exception word to its W value.
+//! Other handlers implement the low-level checked-call ABI. Restore the
+//! caught word on their incoming edge for the eventual exception fetch.
 //!
 //! A failed call defines no result on the exception edge. If the handler
 //! consumes a sentinel, its value must come from the source or from
@@ -184,18 +186,6 @@ fn find_site(graph: &FunctionGraph, call_block: usize) -> Option<CheckSite> {
     {
         return None;
     }
-    // Never change a shared handler's signature behind its other callers.
-    if binds_exception(graph, raised)
-        && graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.exits)
-            .filter(|exit| exit.target == raised.target)
-            .count()
-            != 1
-    {
-        return None;
-    }
     Some(CheckSite {
         call_block,
         normal: Link::new_mixed(normal_args, normal.target, None),
@@ -232,7 +222,16 @@ pub(crate) fn rewire_rpyexc_checks(graph: &mut FunctionGraph) -> usize {
         raised.last_exception = Some(last_exception);
         let caught = LinkArg::Value(graph.alloc_value_var());
         raised.last_exc_value = Some(caught.clone());
-        if binds_exception(graph, &raised) {
+        // Renaming a shared input would also change unrelated predecessors.
+        if binds_exception(graph, &raised)
+            && graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.exits)
+                .filter(|exit| exit.target == raised.target)
+                .count()
+                == 1
+        {
             let input = graph.alloc_value_var();
             graph.push_inputarg_var(raised.target, input.clone());
             raised.args.push(caught);
@@ -246,6 +245,29 @@ pub(crate) fn rewire_rpyexc_checks(graph: &mut FunctionGraph) -> usize {
                 "rpyexc_value",
             ]);
             args.push(LinkArg::Value(input));
+        } else {
+            // flatten.py generate_last_exc puts the caught word in this
+            // continuation's register. The native checked ABI returns a
+            // status and leaves the exception in exc_data for its caller
+            // (exceptiontransform.py rpyexc_restore_exception).
+            let (handler, mut inputs) = graph.create_block_with_arg_vars(raised.args.len() + 1);
+            let value = inputs.pop().unwrap();
+            graph.push_op_var(
+                handler,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path([
+                        "pyre_interpreter",
+                        "runtime_ops",
+                        "rpyexc_restore_exception",
+                    ]),
+                    args: vec![LinkArg::Value(value)],
+                    result_ty: crate::model::ValueType::Void,
+                },
+                false,
+            );
+            graph.set_goto(handler, raised.target, inputs);
+            raised.target = handler;
+            raised.args.push(caught);
         }
         let call_block = graph.blocks[call_block].id;
         graph.set_control_flow_metadata(
@@ -344,7 +366,21 @@ mod tests {
             (normal.target, normal.args.as_slice()),
             (kept, &[LinkArg::Value(result)][..])
         );
-        assert_eq!(exc.target, raised);
+        let handler = graph.block(exc.target);
+        assert_eq!(handler.exits[0].target, raised);
+        assert_eq!(exc.args.last(), exc.last_exc_value.as_ref());
+        let OpKind::Call { target, args, .. } = &handler.operations[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            target.path_segments().unwrap().last().copied(),
+            Some("rpyexc_restore_exception")
+        );
+        assert_eq!(args[0].as_variable(), handler.inputargs.last());
+        assert_eq!(
+            handler.exits[0].args[0].as_variable(),
+            handler.inputargs.first()
+        );
         assert!(exc.catches_all_exceptions());
         assert!(
             matches!(&exc.args[0], LinkArg::Const(sentinel) if sentinel.value == ConstValue::Int(-7)),

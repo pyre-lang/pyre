@@ -9043,6 +9043,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::rpyexc_raise",
         pyre_object::interp_exceptions::rpyexc_raise,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::rpyexc_restore_exception",
+        "pyre_interpreter::rpyexc_restore_exception",
+        crate::runtime_ops::rpyexc_restore_exception,
+    );
     cpa0!(
         &mut entries,
         "pyre_object::interp_exceptions::rpyexc_occurred",
