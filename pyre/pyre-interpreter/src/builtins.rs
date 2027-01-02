@@ -12036,8 +12036,10 @@ pub(crate) fn is_exception_canonical_fget(descr: PyObjectRef) -> bool {
     let gs = unsafe { &*(descr as *const crate::typedef::GetSetProperty) };
     if let Some(fget) = gs.fget_fn {
         let fget = fget as *const () as usize;
-        return fget == crate::typedef::exception_fget_cause as *const () as usize
-            || fget == crate::typedef::exception_fget_context as *const () as usize;
+        if fget != crate::typedef::getset_fget_function as *const () as usize {
+            return fget == crate::typedef::exception_fget_cause as *const () as usize
+                || fget == crate::typedef::exception_fget_context as *const () as usize;
+        }
     }
     let fget = gs.fget;
     !fget.is_null()

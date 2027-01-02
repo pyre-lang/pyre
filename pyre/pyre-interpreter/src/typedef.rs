@@ -406,8 +406,8 @@ pub type GetSetDelFn = fn(PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate
 /// `fget_fn` / `fset_fn` / `fdel_fn` are the interp-level callees
 /// `typedef.py` stores in those slots: `self.fget(self, space, w_obj)` /
 /// `self.fset(self, space, w_obj, w_value)` /
-/// `self.fdel(self, space, w_obj)`. The getter and setter still support
-/// object slots. Deletion always calls the wrapper bound at construction.
+/// `self.fdel(self, space, w_obj)`. Each slot holds the wrapper bound at
+/// construction or None when the accessor is absent.
 #[crate::pyre_class(
     "getset_descriptor",
     type_id = 40,
@@ -650,8 +650,8 @@ pub fn w_getset_property_new(
         w_objclass: PY_NULL,
         w_qualname: PY_NULL,
         use_closure,
-        fget_fn: None,
-        fset_fn: None,
+        fget_fn: wrap_getset_getter(pyre_object::gc_roots::shadow_stack_get(save)),
+        fset_fn: wrap_getset_setter(pyre_object::gc_roots::shadow_stack_get(save + 1)),
         fdel_fn: wrap_getset_deleter(pyre_object::gc_roots::shadow_stack_get(save + 2)),
     };
     if raw.is_null() {
@@ -712,8 +712,8 @@ pub fn w_getset_property_instantiate(
         w_objclass: pyre_object::gc_roots::shadow_stack_get(save + 6),
         w_qualname: PY_NULL,
         use_closure,
-        fget_fn: None,
-        fset_fn: None,
+        fget_fn: wrap_getset_getter(pyre_object::gc_roots::shadow_stack_get(save)),
+        fset_fn: wrap_getset_setter(pyre_object::gc_roots::shadow_stack_get(save + 1)),
         fdel_fn: wrap_getset_deleter(pyre_object::gc_roots::shadow_stack_get(save + 2)),
     };
     if raw.is_null() {
@@ -754,6 +754,22 @@ pub unsafe fn w_getset_get_fset(obj: PyObjectRef) -> PyObjectRef {
 
 /// typedef.py GetSetProperty.__init__ binds the wrapper once, before
 /// _init. An absent callable stays absent even for a copied descriptor.
+fn wrap_getset_getter(callable: PyObjectRef) -> Option<GetSetGetFn> {
+    if callable.is_null() || unsafe { pyre_object::is_none(callable) } {
+        None
+    } else {
+        Some(getset_fget_function)
+    }
+}
+
+fn wrap_getset_setter(callable: PyObjectRef) -> Option<GetSetSetFn> {
+    if callable.is_null() || unsafe { pyre_object::is_none(callable) } {
+        None
+    } else {
+        Some(getset_fset_function)
+    }
+}
+
 fn wrap_getset_deleter(callable: PyObjectRef) -> Option<GetSetDelFn> {
     if callable.is_null() || unsafe { pyre_object::is_none(callable) } {
         None
@@ -761,6 +777,50 @@ fn wrap_getset_deleter(callable: PyObjectRef) -> Option<GetSetDelFn> {
         Some(getset_fdel_function)
     }
 }
+
+pub(crate) fn getset_fget_function(
+    mut w_self: PyObjectRef,
+    mut w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(getset_fget_function)
+    ));
+    let fget = read_fget(w_self);
+    let mut reqcls = read_reqcls(w_self);
+    match unsafe { crate::gateway::builtin_fixed_arity_fn(fget, 2) } {
+        Some(func) => call_getset_fget_direct(func, w_self, w_obj),
+        None => {
+            pyre_object::with_roots!(reqcls, w_obj, w_self => crate::call::call_function_impl_result(fget, &[w_self, w_obj]))
+        }
+    }
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FGET_FUNCTION, Get, getset_fget_function);
+
+/// Bound only for an object-backed setter.
+pub(crate) fn getset_fset_function(
+    mut w_self: PyObjectRef,
+    mut w_obj: PyObjectRef,
+    mut w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(getset_fset_function)
+    ));
+    let fset = read_fset(w_self);
+    let mut reqcls = read_reqcls(w_self);
+    match unsafe { crate::gateway::builtin_fixed_arity_fn(fset, 3) } {
+        Some(func) => call_getset_fset_direct(func, w_self, w_obj, w_value),
+        None => pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => {
+            crate::call::call_function_impl_result(fset, &[w_self, w_obj, w_value])
+        }),
+    }
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FSET_FUNCTION, Set, getset_fset_function);
 
 pub(crate) fn getset_fdel_function(w_self: PyObjectRef, w_obj: PyObjectRef) -> crate::PyResult {
     let callable = unsafe { (*(w_self as *const GetSetProperty)).w_del_callable };
@@ -15966,22 +16026,10 @@ pub(crate) fn getset_property_get(
         }
         return Err(e);
     }
-    let result = match unsafe { (*(w_self as *const GetSetProperty)).fget_fn } {
-        Some(fget) => {
-            pyre_object::with_roots!(reqcls, w_obj, w_self => fget(w_self, w_obj))
-        }
-        None => {
-            let fget = read_fget(w_self);
-            if fget.is_null() {
-                return Err(getset_no_accessor(w_self, "readable"));
-            }
-            let func = unsafe { crate::gateway::builtin_fixed_arity_fn(fget, 2) };
-            pyre_object::with_roots!(reqcls, w_obj, w_self => match func {
-                Some(func) => call_getset_fget_direct(func, w_self, w_obj),
-                None => crate::call::call_function_impl_result(fget, &[w_self, w_obj]),
-            })
-        }
+    let Some(fget) = (unsafe { (*(w_self as *const GetSetProperty)).fget_fn }) else {
+        return Err(getset_no_accessor(w_self, "readable"));
     };
+    let result = pyre_object::with_roots!(reqcls, w_obj, w_self => fget(w_self, w_obj));
     match result {
         Ok(v) => Ok(v),
         Err(e) if e.kind == crate::PyErrorKind::DescrMismatch => {
@@ -16011,13 +16059,9 @@ pub(crate) fn getset_property_set(
     // refusal, so a receiver that is wrong in both respects reports itself
     // rather than the setter.
     unsafe { getset_descr_check(w_self, w_obj) }?;
-    let fset_fn = unsafe { (*(w_self as *const GetSetProperty)).fset_fn };
-    if fset_fn.is_none() {
-        let fset = read_fset(w_self);
-        if fset.is_null() || unsafe { pyre_object::is_none(fset) } {
-            return Err(getset_no_accessor(w_self, "writable"));
-        }
-    }
+    let Some(fset) = (unsafe { (*(w_self as *const GetSetProperty)).fset_fn }) else {
+        return Err(getset_no_accessor(w_self, "writable"));
+    };
     let mut reqcls = read_reqcls(w_self);
     if !reqcls.is_null()
         && let Err(e) = crate::baseobjspace::descr_self_interp_w(reqcls, w_obj)
@@ -16027,19 +16071,8 @@ pub(crate) fn getset_property_set(
         }
         return Err(e);
     }
-    let result = match fset_fn {
-        Some(fset) => pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => {
-            fset(w_self, w_obj, w_value)
-        }),
-        None => {
-            let fset = read_fset(w_self);
-            let func = unsafe { crate::gateway::builtin_fixed_arity_fn(fset, 3) };
-            pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => match func {
-                Some(func) => call_getset_fset_direct(func, w_self, w_obj, w_value),
-                None => crate::call::call_function_impl_result(fset, &[w_self, w_obj, w_value]),
-            })
-        }
-    };
+    let result =
+        pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => fset(w_self, w_obj, w_value));
     match result {
         Ok(_) => Ok(pyre_object::w_none()),
         Err(e) if e.kind == crate::PyErrorKind::DescrMismatch => {
@@ -16202,12 +16235,7 @@ fn init_getset_descriptor_type(ns: PyObjectRef) {
                         // A delete reaches `getset_set` with a null value, so
                         // a getset with no setter either refuses as one that
                         // is not writable...
-                        let fset_present =
-                            unsafe { (*(w_self as *const GetSetProperty)).fset_fn }.is_some() || {
-                                let fset = read_fset(w_self);
-                                !(fset.is_null() || unsafe { pyre_object::is_none(fset) })
-                            };
-                        if !fset_present {
+                        if unsafe { (*(w_self as *const GetSetProperty)).fset_fn }.is_none() {
                             return Err(getset_no_accessor(w_self, "writable"));
                         }
                         // ...or reports the refusal below.  A setter with a
@@ -42303,7 +42331,7 @@ mod tests {
     }
 
     #[test]
-    fn getset_without_set_accessors_calls_function_objects() {
+    fn getset_binds_function_objects_at_construction() {
         use pyre_object::*;
         super::init_typeobjects();
         let _roots = gc_roots::push_roots();
@@ -42324,6 +42352,11 @@ mod tests {
             false,
             w_str_new("field"),
         );
+        assert!(!descr.is_null());
+        let bound = unsafe { &*(descr as *const super::GetSetProperty) };
+        assert!(bound.fget_fn.is_some());
+        assert!(bound.fset_fn.is_some());
+        assert!(bound.fdel_fn.is_none());
         let descr_slot = gc_roots::shadow_stack_len();
         let _ = gc_roots::pin_root(descr);
         let obj = w_int_new(0);
@@ -42366,7 +42399,7 @@ mod tests {
         super::for_each_getset_accessor_descriptor(|descr| {
             seen.push((descr.path, descr.accessor.as_ptr() as usize));
         });
-        assert_eq!(seen.len(), 31);
+        assert_eq!(seen.len(), 33);
         for i in 0..seen.len() {
             for j in (i + 1)..seen.len() {
                 assert_ne!(seen[i].1, seen[j].1, "{} vs {}", seen[i].0, seen[j].0);
