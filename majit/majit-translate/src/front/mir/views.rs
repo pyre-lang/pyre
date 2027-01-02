@@ -16134,6 +16134,35 @@ fn rust_vec_deref_reverse_only_watched_with_ids(
     )
 }
 
+impl Lowering<'_> {
+    /// A shared one-word slice passed to a translated function that only
+    /// iterates it is still the list (rlist.py ListIteratorRepr). Check the
+    /// callee's actual uses. A host call or a ptr/len ABI needs its own view.
+    pub(in crate::front::mir) fn slice_formal_only_iterated(&self, reg: &RegularCall) -> bool {
+        let Some(fd) = regular_call_fun_decl_id(&reg.kind).and_then(|id| self.llbc.fn_by_id(id))
+        else {
+            return false;
+        };
+        let [formal] = fd.signature.inputs.as_slice() else {
+            return false;
+        };
+        if !tyref_is_fat_slice(formal, self.llbc)
+            || ref_kind_is_mut(formal, self.llbc)
+            || slice_ty_item_is_object_pointer(formal, self.llbc)
+            || self.pair_or_window_fun_inputs(fd, &reg.generics).0[0]
+            || fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
+        {
+            return false;
+        }
+        fd.unstructured_shared().is_some_and(|body| {
+            rust_vec_deref_only_used_by(&body, self.llbc, 1, |call| {
+                self.is_concrete_iter_constructor(call)
+            })
+            .is_some()
+        })
+    }
+}
+
 /// A whole-list operation can use the Vec header only if no alias also
 /// needs a window. Follow copies and reborrows up to every consuming call.
 pub(in crate::front::mir) fn rust_vec_deref_only_used_by(
@@ -16144,6 +16173,10 @@ pub(in crate::front::mir) fn rust_vec_deref_only_used_by(
 ) -> Option<bit_set::BitSet> {
     let forward_blocks = forward_reachable_mask(llbc, body);
     let watched = forwarded_locals(body, &forward_blocks, local);
+    // A forwarded return value escapes to a caller whose ABI is unknown.
+    if watched.contains(0) {
+        return None;
+    }
     let mut uses = 0;
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
@@ -16171,15 +16204,15 @@ pub(in crate::front::mir) fn rust_vec_deref_only_used_by(
                     }
                     return None;
                 }
-                if !accepts(reg) {
-                    return None;
-                }
                 let arg_local =
                     operand_local(call.args.first()).or_else(|| match call.args.first()? {
                         Operand::Copy(place) | Operand::Move(place) => place_base_local(place),
                         Operand::Const(_) => None,
                     });
                 if call.args.len() != 1 || arg_local.is_none_or(|arg| !watched.contains(arg)) {
+                    return None;
+                }
+                if !accepts(reg) {
                     return None;
                 }
                 uses += 1;

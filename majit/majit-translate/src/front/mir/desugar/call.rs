@@ -3183,7 +3183,10 @@ impl<'a> Lowering<'a> {
                                 self.body,
                                 self.llbc,
                                 dest_local,
-                                |callee| self.is_concrete_iter_constructor(callee),
+                                |callee| {
+                                    self.is_concrete_iter_constructor(callee)
+                                        || self.slice_formal_only_iterated(callee)
+                                },
                             )
                             .is_some())
                     {
