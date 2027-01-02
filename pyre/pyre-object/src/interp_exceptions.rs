@@ -3565,11 +3565,16 @@ pub extern "C" fn rpyexc_occurred() -> bool {
 #[majit_macros::dont_look_inside]
 pub extern "C" fn rpyexc_fetch() -> PyObjectRef {
     std::hint::black_box(9u32);
-    let value = match load_residual_exc_word_fn(&RESIDUAL_EXC_FETCH) {
+    rpyexc_value(rpyexc_fetch_exception())
+}
+
+/// Fetch the carrier itself, before OperationError.get_w_value. A checked
+/// handler propagates that same exception, including its traceback.
+pub fn rpyexc_fetch_exception() -> PyObjectRef {
+    match load_residual_exc_word_fn(&RESIDUAL_EXC_FETCH) {
         Some(fetch) => fetch() as PyObjectRef,
         None => std::ptr::null_mut(),
-    };
-    rpyexc_value(value)
+    }
 }
 
 /// Convert the word already consumed by the handler. The JIT receives

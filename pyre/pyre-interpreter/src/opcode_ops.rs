@@ -2231,7 +2231,7 @@ mod tests {
         use pyre_object::setobject::SetUpdateError;
         let item = pyre_object::w_list_new(vec![]);
         let eq_err = crate::PyError::type_error("eq boom");
-        crate::baseobjspace::note_dict_callback_raise(&eq_err, false);
+        crate::baseobjspace::note_dict_callback_raise(false);
         let _ = crate::runtime_ops::jit_publish_residual_error(eq_err);
         let eq_mapped =
             crate::baseobjspace::map_set_add_error(item, SetUpdateError::Key(DictKeyError));
@@ -2239,7 +2239,7 @@ mod tests {
         assert_eq!(eq_mapped.message_text(), "eq boom");
 
         let hash_err = crate::PyError::type_error("hash boom");
-        crate::baseobjspace::note_dict_callback_raise(&hash_err, true);
+        crate::baseobjspace::note_dict_callback_raise(true);
         let _ = crate::runtime_ops::jit_publish_residual_error(hash_err);
         let hash_mapped =
             crate::baseobjspace::map_set_add_error(item, SetUpdateError::Hash(DictKeyError));
@@ -2250,7 +2250,7 @@ mod tests {
         );
 
         let value_err = crate::PyError::value_error("hash boom");
-        crate::baseobjspace::note_dict_callback_raise(&value_err, true);
+        crate::baseobjspace::note_dict_callback_raise(true);
         let _ = crate::runtime_ops::jit_publish_residual_error(value_err);
         let value_mapped =
             crate::baseobjspace::map_set_add_error(item, SetUpdateError::Hash(DictKeyError));
@@ -2277,7 +2277,7 @@ mod tests {
         .expect("MyTypeError instance");
         let mut subclass_type_error = crate::PyError::type_error("hash boom");
         subclass_type_error.set_exc_object(subclass_exc);
-        crate::baseobjspace::note_dict_callback_raise(&subclass_type_error, true);
+        crate::baseobjspace::note_dict_callback_raise(true);
         let _ = crate::runtime_ops::jit_publish_residual_error(subclass_type_error);
         let subclass_mapped =
             crate::baseobjspace::map_set_add_error(item, SetUpdateError::Hash(DictKeyError));

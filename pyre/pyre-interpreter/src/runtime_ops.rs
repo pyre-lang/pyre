@@ -374,7 +374,7 @@ pub fn register_jit_exc_raiser(raiser: JitExcRaiser) {
 }
 
 extern "C" fn object_exc_cell_w_value(value: PyObjectRef) -> PyObjectRef {
-    crate::baseobjspace::forget_fetched_callback(value);
+    crate::baseobjspace::take_noted_callback_raise();
     crate::error::exc_cell_w_value(value)
 }
 
@@ -453,6 +453,21 @@ pub fn register_sandbox_stub_publisher() {
 pub(crate) fn jit_clear_published_exception() {
     if let Some(clearer) = JIT_EXC_CLEARER.get() {
         clearer();
+    }
+}
+
+/// `exceptiontransform.py rpyexc_restore_exception` restores exc_data
+/// for the checked native caller. This is a normal return, so publishing
+/// a new residual raise to the blackhole would unwind the handler itself.
+/// The interpreter-only configuration uses BH_LAST_EXC_VALUE as exc_data.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub extern "C" fn rpyexc_restore_exception(value: PyObjectRef) {
+    if !value.is_null() {
+        if JIT_EXC_RAISER.get().is_some() {
+            jit_publish_exception(value);
+        } else {
+            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(value as i64));
+        }
     }
 }
 

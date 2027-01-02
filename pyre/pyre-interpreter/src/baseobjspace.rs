@@ -150,76 +150,18 @@ pub fn space_lookup_builtin(name: &str) -> Option<PyObjectRef> {
 // a checked dict op recovers passes through one of the two trampolines,
 // so the note always describes the exception being fetched.
 //
-// The state carries the exception instance, not the `OperationError`
-// that wrapped it, and the fetch builds a new carrier around the
-// instance. The note also keeps the carrier's
-// `_context_recorded` (`error.py OperationError.record_context`), so
-// a frame the error unwinds through does not record a context the
-// raising frame already decided.
-//
-// In a trace and in the blackhole interpreter the exception state holds
-// only between the raising residual and the `catch_exception` that takes
-// it (`pyjitpl.py handle_possible_exception`, `clear_exception`), so it is
-// empty by the time the container's handler runs. The carrier is therefore
-// noted as well: it is the `e` that handler's `except OperationError, e`
-// binds.
-#[derive(Clone, Copy)]
-struct DictCallbackRaise {
-    from_hash: bool,
-    context_recorded: bool,
-}
-
-const NO_DICT_CALLBACK_RAISE: DictCallbackRaise = DictCallbackRaise {
-    from_hash: false,
-    context_recorded: false,
-};
-
+// The carrier already holds _context_recorded and the traceback. Only
+// the origin of a TypeError is needed to choose the container wording.
 thread_local! {
-    static PENDING_CALLBACK_RAISE: Cell<DictCallbackRaise> =
-        const { Cell::new(NO_DICT_CALLBACK_RAISE) };
-
-    /// Carrier word of the noted raise, 0 for none. A GC root of this thread
-    /// (`PyFrameRootArea`).
-    static PENDING_CALLBACK_CARRIER: Cell<i64> = const { Cell::new(0) };
+    static PENDING_CALLBACK_FROM_HASH: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn capture_pending_callback_carrier_area() -> *const Cell<i64> {
-    PENDING_CALLBACK_CARRIER.with(|cell| cell as *const _)
+pub fn note_dict_callback_raise(from_hash: bool) {
+    PENDING_CALLBACK_FROM_HASH.with(|cell| cell.set(from_hash));
 }
 
-/// Visit the noted carrier of the calling thread.
-pub fn walk_pending_callback_carrier(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    unsafe {
-        crate::eval::walk_raw_exception_cell_area(capture_pending_callback_carrier_area(), visitor)
-    };
-}
-
-/// Record the raise a dict-key callback is about to publish: whether
-/// `hash_w` (`from_hash`) or `eq_w` raised it, its carrier's
-/// `context_recorded`, and the carrier.
-pub fn note_dict_callback_raise(err: &PyError, from_hash: bool) {
-    let raise = DictCallbackRaise {
-        from_hash,
-        context_recorded: err.context_recorded,
-    };
-    PENDING_CALLBACK_RAISE.with(|cell| cell.set(raise));
-    PENDING_CALLBACK_CARRIER.with(|cell| cell.set(err.as_raw() as i64));
-}
-
-/// A native rpyexc_fetch consumes the exception, including when an
-/// infallible probe discards it. A JIT catch instead takes the backend
-/// word directly, without going through the object-level converter.
-pub(crate) fn forget_fetched_callback(value: PyObjectRef) {
-    PENDING_CALLBACK_CARRIER.with(|cell| {
-        if cell.get() == value as i64 {
-            cell.set(0);
-            take_noted_callback_raise();
-        }
-    });
-}
-
-fn take_noted_callback_raise() -> DictCallbackRaise {
-    PENDING_CALLBACK_RAISE.with(|cell| cell.replace(NO_DICT_CALLBACK_RAISE))
+pub(crate) fn take_noted_callback_raise() -> bool {
+    PENDING_CALLBACK_FROM_HASH.with(|cell| cell.replace(false))
 }
 
 /// Recover the exception a failed `hash_w` / `eq_w` residual left in the
@@ -231,29 +173,20 @@ fn take_noted_callback_raise() -> DictCallbackRaise {
 /// raise (`jit_fnaddr` leaves this unpublished).
 #[majit_macros::dont_look_inside]
 pub fn take_pending_hash_error() -> PyError {
-    fetch_pending_callback_error(take_noted_callback_raise())
+    take_noted_callback_raise();
+    fetch_pending_callback_error()
 }
 
 /// The one ll exception state also carries a collector failure from the
 /// checked op (`AbstractTypedStrategy.switch_to_object_strategy`), so the
 /// fetched word may be the low-level MemoryError singleton
 /// (`runtime_ops::fetch_memory_error`).
-fn fetch_pending_callback_error(noted: DictCallbackRaise) -> PyError {
-    // Taken before the fetch, which can collect; only the empty-state arm,
-    // which does not, reads it.
-    let carrier = PENDING_CALLBACK_CARRIER.with(|cell| cell.replace(0));
-    let obj = pyre_object::interp_exceptions::rpyexc_fetch();
-    if obj.is_null() {
-        if carrier != 0 {
-            return PyError::from_raw(carrier as PyObjectRef);
-        }
+fn fetch_pending_callback_error() -> PyError {
+    let word = pyre_object::interp_exceptions::rpyexc_fetch_exception();
+    if word.is_null() {
         PyError::type_error("unhashable type")
-    } else if crate::runtime_ops::rpyexc_fetched_is_memory_error_singleton(obj) {
-        crate::runtime_ops::asynchronous_memory_error()
     } else {
-        let mut err = unsafe { PyError::from_exc_object(obj) };
-        err.set_context_recorded(noted.context_recorded);
-        err
+        crate::runtime_ops::pyerror_from_rpyexc_value(word)
     }
 }
 
@@ -355,15 +288,14 @@ fn take_pending_hash_error_for(
     subject: PyObjectRef,
     wrap: fn(PyObjectRef, PyError) -> PyError,
 ) -> PyError {
-    let noted = take_noted_callback_raise();
-    if !noted.from_hash {
-        return fetch_pending_callback_error(noted);
+    if !take_noted_callback_raise() {
+        return fetch_pending_callback_error();
     }
     // The fetch builds the carrier (`from_exc_object`), which can collect;
     // `subject` is read again after it.
     let _roots = pyre_object::gc_roots::push_roots();
     let subject_slot = pyre_object::gc_roots::pin_roots(&[subject]);
-    let err = fetch_pending_callback_error(noted);
+    let err = fetch_pending_callback_error();
     wrap(pyre_object::gc_roots::shadow_stack_get(subject_slot), err)
 }
 
@@ -28040,9 +27972,7 @@ mod tests {
     }
 
     /// `error.py OperationError.record_context`: a dict-callback raise
-    /// crosses the ll exception state as its instance, and the recovered
-    /// carrier keeps the raising carrier's `_context_recorded`, whichever
-    /// way it was set.
+    /// keeps the original carrier and its `_context_recorded` flag.
     #[test]
     fn dict_callback_raise_keeps_context_recorded() {
         crate::typedef::init_typeobjects();
@@ -28050,45 +27980,44 @@ mod tests {
         for recorded in [true, false] {
             let mut err = PyError::value_error("boom");
             err.set_context_recorded(recorded);
-            note_dict_callback_raise(&err, true);
+            let original = err.as_raw();
+            note_dict_callback_raise(true);
             crate::runtime_ops::jit_publish_residual_error(err);
             let fetched = take_pending_dict_key_error(w_int_new(1));
             assert_eq!(fetched.kind, PyErrorKind::ValueError);
+            assert_eq!(fetched.as_raw(), original);
             assert_eq!(fetched.context_recorded, recorded);
             assert!(!pyre_object::interp_exceptions::rpyexc_occurred());
         }
     }
 
     #[test]
-    fn dict_callback_discard_releases_the_carrier() {
+    fn dict_callback_discard_clears_the_origin() {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         let err = PyError::value_error("discarded");
-        note_dict_callback_raise(&err, true);
+        note_dict_callback_raise(true);
         crate::runtime_ops::jit_publish_residual_error(err);
         assert!(!pyre_object::interp_exceptions::rpyexc_fetch().is_null());
-        assert_eq!(PENDING_CALLBACK_CARRIER.with(|cell| cell.get()), 0);
-        assert!(!take_noted_callback_raise().from_hash);
+        assert!(!take_noted_callback_raise());
     }
 
-    /// A trace takes the raise off the exception state at the residual that
-    /// raised it, so the handler finds the state empty and still gets the
-    /// error with its container message.
     #[test]
-    fn dict_callback_raise_survives_a_cleared_exception_state() {
+    fn dict_callback_raise_is_restored_by_the_catching_continuation() {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         let err = PyError::type_error("unhashable type: 'x'");
-        note_dict_callback_raise(&err, true);
+        note_dict_callback_raise(true);
         crate::runtime_ops::jit_publish_residual_error(err);
-        let _ = crate::runtime_ops::rpyexc_fetch_exception();
+        let caught = crate::runtime_ops::rpyexc_fetch_exception();
+        assert!(!pyre_object::interp_exceptions::rpyexc_occurred());
+        crate::runtime_ops::rpyexc_restore_exception(caught);
         let fetched = take_pending_dict_key_error(w_int_new(1));
         assert_eq!(fetched.kind, PyErrorKind::TypeError);
         assert_eq!(
             fetched.message_text(),
             "cannot use 'int' as a dict key (unhashable type: 'x')"
         );
-        assert_eq!(PENDING_CALLBACK_CARRIER.with(|cell| cell.get()), 0);
     }
 
     /// `W_Zip.next_w`: one tuple iterator in both slots. An odd remainder

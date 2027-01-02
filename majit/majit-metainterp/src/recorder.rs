@@ -2884,6 +2884,24 @@ impl Trace {
         Some((descr, obj))
     }
 
+    /// `resoperation.py getdescr` for a recorded value. A byte trace
+    /// reuses positions after a cut, so look up the live box first.
+    pub(crate) fn value_descr(&self, value: OpRef) -> Option<DescrRef> {
+        let Some(trb) = self.trb.as_ref() else {
+            return self.get_op_by_raw_pos(value.raw())?.getdescr();
+        };
+        let position = self.position_of(value);
+        let mut index = None;
+        trb.for_each_encoded_op(|op| {
+            if op.box_index == position && op.opcode.result_type() != Type::Void {
+                index = Some(op.descr_index);
+                return false;
+            }
+            op.box_index <= position
+        });
+        trb.resolve_descr_index(index?)
+    }
+
     /// First argument of the op that produced the live value box `opref`,
     /// the funcbox when that op is a call. Decoded from the byte stream like
     /// [`Self::getfield_gc_r_at`], which is indexed by
@@ -4794,6 +4812,30 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&descr, &field));
         assert_eq!(base, obj);
         assert!(rec.ops().is_empty());
+    }
+
+    #[test]
+    fn call_descriptor_uses_the_live_box_after_a_cut() {
+        let mut rec = Trace::new();
+        let x = rec.record_input_arg(Type::Int);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
+        let start = rec.get_position();
+        rec.record_op(OpCode::IntNeg, &[x]);
+        rec.cut(start);
+        let descr: DescrRef = std::sync::Arc::new(majit_ir::SimpleCallDescr::new(
+            0,
+            vec![],
+            Type::Int,
+            false,
+            8,
+            majit_ir::EffectInfo::default(),
+        ));
+        let result = rec.record_op_with_descr(OpCode::CallI, &[x], descr.clone());
+        assert_ne!(rec.position_of(result), result.raw());
+        assert!(std::sync::Arc::ptr_eq(
+            &rec.value_descr(result).unwrap(),
+            &descr
+        ));
     }
 
     #[test]

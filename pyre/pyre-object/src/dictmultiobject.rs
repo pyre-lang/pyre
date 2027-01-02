@@ -5035,24 +5035,27 @@ pub unsafe fn w_dict_object_setitem_callback_free(
     value: *mut PyObject,
 ) -> i64 {
     debug_assert!(!value.is_null(), "w_dict_store_object_strategy: null value");
-    let _roots = crate::gc_roots::push_roots();
-    let obj_slot = crate::gc_roots::pin_roots(&[obj, value]);
-    let value_slot = obj_slot + 1;
-    let object_key = object_key_hashed(key);
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let value = crate::gc_roots::shadow_stack_get(value_slot);
+    // framework.py gct_direct_call: publish all three livevars together.
+    // Even pin_roots can collect while normalizing the published run.
+    let roots = crate::gc_roots::push_roots();
+    let obj_slot = roots.pin_roots(&[obj, key, value]);
+    let key_slot = obj_slot + 1;
+    let value_slot = obj_slot + 2;
     if let Some(result) = callback_free_dict_op!({
-        let dict = &mut *(obj as *mut W_DictObject);
-        let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
-        let index = entries.index_of_with_hash(hash as u64, &object_key);
+        let table = object_dict_table(roots.get(obj_slot));
+        let index = (*table).index_of_with_hash(hash as u64, &RootedObjectKey { slot: key_slot });
         if !crate::dict_eq_hook::callback_free_probe_broken() {
+            let obj = roots.get(obj_slot);
+            let value = roots.get(value_slot);
+            let dict = &mut *(obj as *mut W_DictObject);
+            let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
             match index {
                 Some(i) => {
                     *entries.get_slot_mut(i).unwrap().1 = value;
                     dict_write_barrier(obj);
                 }
                 None => {
-                    dict_entries_insert_hashed(entries, hash, object_key.0, value);
+                    dict_entries_insert_hashed(entries, hash, roots.get(key_slot), value);
                     // `pop_roots`: `w_dict` is a livevar across
                     // `_ll_dict_setitem_lookup_done`.
                     let live_obj = crate::gc_roots::shadow_stack_get(obj_slot);
@@ -5086,6 +5089,8 @@ pub unsafe fn w_dict_object_setitem_reentrant(
 ) -> i64 {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::pin_roots(&[obj, key, value]);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
     let index = scan_dict_key_reentrant(obj, hash, key);
     if take_dict_key_error() {
         return -1;
@@ -5128,6 +5133,8 @@ unsafe fn w_dict_store_object_strategy_checked_inner(
     // `__pos_0` read, which phase A cannot lower.
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::pin_roots(&[obj, key, value]);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
     let hash = if hash_known != 0 {
         hash
     } else {
@@ -5173,6 +5180,9 @@ unsafe fn w_module_dict_object_setitem_hashed(
 ) -> i64 {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::pin_roots(&[obj, key, value]);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
+    let value = crate::gc_roots::shadow_stack_get(obj_slot + 2);
     let probed = w_dict_object_setitem_callback_free(obj, key, hash, value);
     if probed < 0 {
         return -1;
