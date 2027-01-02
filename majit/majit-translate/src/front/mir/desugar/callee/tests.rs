@@ -1190,7 +1190,44 @@ fn fnptr_field_family_option_fn_some_and_none_do_not_poison() {
         ],
         vec![],
     );
-    let rows = discover_fnptr_field_families(&llbc);
+    let mut inputs = collect_fnptr_family_inputs(&llbc);
+    let (rows, nullable) = super::resolve_fnptr_field_sources(&inputs);
+    let key = ("mod::Table".to_owned(), "slot".to_owned());
+    assert!(nullable.contains(&key));
+    // Local 2 copies the entire slot. Local 3 extracts its Some payload.
+    // Both carry the same call targets, but only local 2 may carry None.
+    let body = llbc.fn_by_id(30).unwrap().unstructured_transient().unwrap();
+    let assigns = super::collect_local_assigns(&llbc, &body);
+    for (local, ty, expected) in [(2, &option_ty, true), (3, &fn_ty, false)] {
+        let mut copied = inputs.clone();
+        let operand: Operand = serde_json::from_value(copy_local(local, ty)).unwrap();
+        let source = super::FnPtrStoreCx::new(&llbc, 2, "dest")
+            .with_body(body.clone())
+            .of_operand(30, 1, &assigns, &operand);
+        super::record_fnptr_store(
+            &llbc,
+            "mod::Other",
+            "dest",
+            source,
+            &mut copied.stores,
+            &mut Default::default(),
+        );
+        let (targets, may_be_none) = super::resolve_fnptr_field_sources(&copied);
+        assert_eq!(
+            family_members(&targets, "mod::Other", "dest"),
+            ["c::mod::f", "c::mod::g"]
+        );
+        assert_eq!(
+            may_be_none.contains(&("mod::Other".into(), "dest".into())),
+            expected
+        );
+    }
+    inputs
+        .stores
+        .retain(|store| !matches!(store, super::FieldStore::Absent { .. }));
+    let (present_rows, present_nullable) = super::resolve_fnptr_field_sources(&inputs);
+    assert_eq!(present_rows, rows);
+    assert!(!present_nullable.contains(&key));
     assert_eq!(
         family_members(&rows, "mod::Table", "slot"),
         ["c::mod::f", "c::mod::g"],
@@ -1642,7 +1679,7 @@ fn fnptr_field_family_follows_tuple_payload_into_closure_env() {
 /// A closure body that calls a constructor with an env capture of the
 /// enclosing function's Option<fn-ptr> parameter. `FlowContext.init_closure`
 /// / `LOAD_DEREF` cells; `FunctionDesc.pycall` unions the enclosing sites.
-/// `None` does not Unknown-poison (`of_option_const` ClosedCopy).
+/// `None` does not Unknown-poison (it contributes only nullability).
 #[test]
 fn fnptr_field_family_unions_closure_env_capture_of_enclosing_param() {
     let env = adt_ty(2);
@@ -5770,6 +5807,7 @@ fn cached_unique_local_defs_handles_single_multiple_and_empty_locals() {
 fn resolve_fnptr_field_families_ignores_unreachable_call_args_chains() {
     let mut inputs = super::FnPtrFamilyInputs::default();
     inputs.stores.push(super::FieldStore::Param {
+        narrowed: false,
         struct_path: "mod::Table".into(),
         field: "slot".into(),
         fn_path: "c::mod::outer".into(),
@@ -5778,6 +5816,7 @@ fn resolve_fnptr_field_families_ignores_unreachable_call_args_chains() {
     inputs.call_args.insert(
         "c::mod::outer".into(),
         vec![vec![super::PathArg::Sources(super::PathSources {
+            can_be_none: false,
             funs: ["c::mod::target".into()].into(),
             params: Default::default(),
             fields: Default::default(),
@@ -5786,8 +5825,9 @@ fn resolve_fnptr_field_families_ignores_unreachable_call_args_chains() {
     inputs.call_args.insert(
         "c::mod::unrelated".into(),
         vec![vec![super::PathArg::Sources(super::PathSources {
+            can_be_none: false,
             funs: Default::default(),
-            params: [("c::mod::unrelated".into(), 0)].into(),
+            params: [super::FnPtrSource::whole(("c::mod::unrelated".into(), 0))].into(),
             fields: Default::default(),
         })]],
     );
@@ -6759,6 +6799,7 @@ fn resolve_fnptr_field_families_seeds_opaque_slot_params() {
         struct_path: "mod::Table".into(),
         field_idx: 1,
         kind: super::OpaqueSlotKind::Param {
+            narrowed: false,
             fn_path: "c::mod::outer".into(),
             arg_pos: 0,
         },
@@ -6766,18 +6807,20 @@ fn resolve_fnptr_field_families_seeds_opaque_slot_params() {
     inputs.call_args.insert(
         "c::mod::outer".into(),
         vec![vec![super::PathArg::Sources(super::PathSources {
-            params: [("c::mod::outermost".into(), 0)].into(),
+            params: [super::FnPtrSource::whole(("c::mod::outermost".into(), 0))].into(),
             ..Default::default()
         })]],
     );
     inputs.call_args.insert(
         "c::mod::outermost".into(),
         vec![vec![super::PathArg::Sources(super::PathSources {
+            can_be_none: true,
             funs: ["c::mod::target".into()].into(),
             ..Default::default()
         })]],
     );
-    let rows = super::resolve_fnptr_field_families(&inputs);
+    let (rows, nullable) = super::resolve_fnptr_field_sources(&inputs);
+    assert!(nullable.contains(&("mod::Table".into(), "slot".into())));
     assert_eq!(
         rows,
         vec![("mod::Table".into(), "slot".into(), "c::mod::target".into())]

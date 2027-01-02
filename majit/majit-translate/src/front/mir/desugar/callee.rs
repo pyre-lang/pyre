@@ -19,8 +19,7 @@ pub(in crate::front::mir) enum FnPtrFamily {
     /// plus `family_key = FnPtrField { gateway::BuiltinCode, fastfunc_2 }`
     /// is the marker `rpbc::lower_indirect_calls` fills from the registered
     /// `__majit_fastfunc_2_*` graphs.  The slice `BuiltinWrapper` family
-    /// must not own this pointer: the signatures differ. Harvest does not
-    /// see `Option<fn>`, so this is not a `discover_fnptr_field_families` row.
+    /// must not own this pointer: the signatures differ.
     BuiltinFastFunc2,
     /// The candidate set is not recoverable from the LLBC: the pointer is
     /// installed at runtime (a host-registered callback, a settable hook),
@@ -642,22 +641,38 @@ impl FnPtrFamilyInputs {
 /// `(defining struct path, field)` a closed FnPtr-field PBC names.
 type FnPtrFieldKey = (String, String);
 
+/// binaryop.py is__default.bind and annrpython.py follow_link narrow
+/// the successful Some branch. Keep this constraint on each incoming
+/// edge so a whole Option joined with a payload still carries None.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct FnPtrSource<T> {
+    key: T,
+    narrowed: bool,
+}
+
+impl<T> FnPtrSource<T> {
+    fn whole(key: T) -> Self {
+        Self {
+            key,
+            narrowed: false,
+        }
+    }
+
+    fn nonnoneify(mut self) -> Self {
+        self.narrowed = true;
+        self
+    }
+}
+
 /// Closed sources of one constructor argument
 /// (`dictdef.py DictKey.update_rdict_annotations` unions rather than
 /// turning a PBC copy into top).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PathSources {
+    can_be_none: bool,
     funs: BTreeSet<String>,
-    params: BTreeSet<(String, usize)>,
-    fields: BTreeSet<FnPtrFieldKey>,
-}
-
-impl PathSources {
-    fn field(struct_path: String, field: String) -> Self {
-        let mut sources = Self::default();
-        sources.fields.insert((struct_path, field));
-        sources
-    }
+    params: BTreeSet<FnPtrSource<(String, usize)>>,
+    fields: BTreeSet<FnPtrSource<FnPtrFieldKey>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -669,6 +684,10 @@ enum PathArg {
 
 #[derive(Clone, Debug)]
 enum FieldStore {
+    Absent {
+        struct_path: String,
+        field: String,
+    },
     Fun {
         struct_path: String,
         field: String,
@@ -679,6 +698,7 @@ enum FieldStore {
         field: String,
         fn_path: String,
         arg_pos: usize,
+        narrowed: bool,
     },
     /// Copy of another FnPtr field (`FunctionDesc` of that PBC).
     /// Resolve unions the source field's FunDecls (`s_pbc.descriptions`);
@@ -688,6 +708,7 @@ enum FieldStore {
         field: String,
         src_struct_path: String,
         src_field: String,
+        narrowed: bool,
     },
     Unknown {
         struct_path: String,
@@ -706,16 +727,19 @@ enum FieldStore {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OpaqueSlotKind {
+    Absent,
     Fun {
         fun_path: String,
     },
     Param {
         fn_path: String,
         arg_pos: usize,
+        narrowed: bool,
     },
     Alias {
         src_struct_path: String,
         src_field: String,
+        narrowed: bool,
     },
     Unknown,
 }
@@ -776,6 +800,10 @@ fn named_stores_from_inputs(inputs: &FnPtrFamilyInputs) -> Vec<FieldStore> {
                 };
                 let field = field.clone();
                 named.push(match kind {
+                    OpaqueSlotKind::Absent => FieldStore::Absent {
+                        struct_path: struct_path.clone(),
+                        field,
+                    },
                     OpaqueSlotKind::Unknown => FieldStore::Unknown {
                         struct_path: struct_path.clone(),
                         field,
@@ -785,20 +813,27 @@ fn named_stores_from_inputs(inputs: &FnPtrFamilyInputs) -> Vec<FieldStore> {
                         field,
                         fun_path: fun_path.clone(),
                     },
-                    OpaqueSlotKind::Param { fn_path, arg_pos } => FieldStore::Param {
+                    OpaqueSlotKind::Param {
+                        fn_path,
+                        arg_pos,
+                        narrowed,
+                    } => FieldStore::Param {
                         struct_path: struct_path.clone(),
                         field,
                         fn_path: fn_path.clone(),
                         arg_pos: *arg_pos,
+                        narrowed: *narrowed,
                     },
                     OpaqueSlotKind::Alias {
                         src_struct_path,
                         src_field,
+                        narrowed,
                     } => FieldStore::Alias {
                         struct_path: struct_path.clone(),
                         field,
                         src_struct_path: src_struct_path.clone(),
                         src_field: src_field.clone(),
+                        narrowed: *narrowed,
                     },
                 });
             }
@@ -861,15 +896,27 @@ type ClosureEnvCtors = std::collections::HashMap<u64, Vec<(u64, Vec<Operand>)>>;
 pub(crate) fn resolve_fnptr_field_families(
     inputs: &FnPtrFamilyInputs,
 ) -> Vec<(String, String, String)> {
+    resolve_fnptr_field_sources(inputs).0
+}
+
+/// classdesc.py InstanceSource.s_get_value contributes None only for
+/// a stored None. A self-copy contributes nothing, even for Option<fn>.
+pub(crate) fn resolve_fnptr_field_sources(
+    inputs: &FnPtrFamilyInputs,
+) -> (Vec<(String, String, String)>, BTreeSet<FnPtrFieldKey>) {
+    let mut nullable = BTreeSet::new();
     // Name the opaque slots first: a parameter store seeds the fixpoint
     // whichever artefact holds the struct layout.
     let stores = named_stores_from_inputs(inputs);
     let values = resolve_path_arg_fixpoint(inputs, &stores);
     let mut out = Vec::new();
     let mut unknown: Vec<(String, String)> = Vec::new();
-    let mut aliases: Vec<(String, String, String, String)> = Vec::new();
+    let mut aliases: Vec<(String, String, String, String, bool)> = Vec::new();
     for store in &stores {
         match store {
+            FieldStore::Absent { struct_path, field } => {
+                nullable.insert((struct_path.clone(), field.clone()));
+            }
             FieldStore::Unknown { struct_path, field } => {
                 push_unknown(&mut unknown, struct_path, field)
             }
@@ -883,12 +930,14 @@ pub(crate) fn resolve_fnptr_field_families(
                 field,
                 src_struct_path,
                 src_field,
+                narrowed,
             } => {
                 let edge = (
                     struct_path.clone(),
                     field.clone(),
                     src_struct_path.clone(),
                     src_field.clone(),
+                    *narrowed,
                 );
                 if !aliases.contains(&edge) {
                     aliases.push(edge);
@@ -899,22 +948,31 @@ pub(crate) fn resolve_fnptr_field_families(
                 field,
                 fn_path,
                 arg_pos,
+                narrowed,
             } => match path_arg_value(&values, fn_path, *arg_pos) {
                 PathArg::Unknown => push_unknown(&mut unknown, struct_path, field),
                 PathArg::ClosedCopy => {}
                 PathArg::Sources(sources) => {
+                    if !*narrowed && sources.can_be_none {
+                        nullable.insert((struct_path.clone(), field.clone()));
+                    }
                     for fun_path in sources.funs {
                         push_family_row(&mut out, struct_path, field, &fun_path);
                     }
                     if !sources.params.is_empty() {
                         push_unknown(&mut unknown, struct_path, field);
                     }
-                    for (src_struct_path, src_field) in sources.fields {
+                    for FnPtrSource {
+                        key: (src_struct_path, src_field),
+                        narrowed: source_narrowed,
+                    } in sources.fields
+                    {
                         let edge = (
                             struct_path.clone(),
                             field.clone(),
                             src_struct_path,
                             src_field,
+                            *narrowed || source_narrowed,
                         );
                         if !aliases.contains(&edge) {
                             aliases.push(edge);
@@ -925,26 +983,28 @@ pub(crate) fn resolve_fnptr_field_families(
             FieldStore::OpaqueSlot { .. } => {}
         }
     }
-    resolve_field_aliases(&mut out, &mut unknown, &aliases);
+    resolve_field_aliases(&mut out, &mut unknown, &aliases, &mut nullable);
     out.retain(|(path, field, _)| {
         !unknown
             .iter()
             .any(|(unknown_path, unknown_field)| unknown_path == path && unknown_field == field)
     });
-    out
+    nullable.retain(|key| !unknown.contains(key));
+    (out, nullable)
 }
 
 fn resolve_field_aliases(
     out: &mut Vec<(String, String, String)>,
     unknown: &mut Vec<(String, String)>,
-    aliases: &[(String, String, String, String)],
+    aliases: &[(String, String, String, String, bool)],
+    nullable: &mut BTreeSet<FnPtrFieldKey>,
 ) {
     if aliases.is_empty() {
         return;
     }
     for _ in 0..aliases.len().saturating_add(1) {
         let mut changed = false;
-        for (dest_path, dest_field, src_path, src_field) in aliases {
+        for (dest_path, dest_field, src_path, src_field, narrowed) in aliases {
             if unknown
                 .iter()
                 .any(|(path, field)| path == dest_path && field == dest_field)
@@ -958,6 +1018,9 @@ fn resolve_field_aliases(
                 push_unknown(unknown, dest_path, dest_field);
                 changed = true;
                 continue;
+            }
+            if !*narrowed && nullable.contains(&(src_path.clone(), src_field.clone())) {
+                changed |= nullable.insert((dest_path.clone(), dest_field.clone()));
             }
             let src_funs: Vec<String> = out
                 .iter()
@@ -1220,16 +1283,12 @@ fn path_arg_from(
             ) {
                 (None, _) | (_, None) => PathArg::Unknown,
                 (Some(funs), Some(params)) => {
-                    let mut path_sources = PathSources {
+                    let path_sources = PathSources {
+                        can_be_none: sources.can_be_none,
                         funs,
                         params,
-                        fields: BTreeSet::new(),
+                        fields: sources.fields,
                     };
-                    for (struct_path, field) in sources.fields {
-                        path_sources
-                            .fields
-                            .extend(PathSources::field(struct_path, field).fields);
-                    }
                     PathArg::Sources(path_sources)
                 }
             }
@@ -1251,13 +1310,20 @@ fn funs_to_paths(
 
 fn params_to_paths(
     llbc: &Llbc,
-    params: std::collections::BTreeSet<(u64, usize)>,
+    params: BTreeSet<FnPtrSource<(u64, usize)>>,
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
-) -> Option<std::collections::BTreeSet<(String, usize)>> {
+) -> Option<BTreeSet<FnPtrSource<(String, usize)>>> {
     let mut paths = std::collections::BTreeSet::new();
-    for (fun_id, arg_local) in params {
+    for FnPtrSource {
+        key: (fun_id, arg_local),
+        narrowed,
+    } in params
+    {
         let path = fun_decl_callpath_cached(llbc, fun_id, callpaths)?;
-        paths.insert((path, arg_local - 1));
+        paths.insert(FnPtrSource {
+            key: (path, arg_local - 1),
+            narrowed,
+        });
     }
     Some(paths)
 }
@@ -1326,7 +1392,7 @@ fn path_arg_nodes(inputs: &FnPtrFamilyInputs, stores: &[FieldStore]) -> Vec<(Str
                 Some(PathArg::Sources(sources)) => &sources.params,
                 _ => continue,
             };
-            for pred in params {
+            for FnPtrSource { key: pred, .. } in params {
                 if seen.insert(pred.clone()) {
                     work.push_back(pred.clone());
                 }
@@ -1354,7 +1420,7 @@ fn path_arg_dependents(
                 Some(PathArg::Sources(sources)) => &sources.params,
                 _ => continue,
             };
-            for pred in params {
+            for FnPtrSource { key: pred, .. } in params {
                 if node_set.contains(pred) {
                     dependents
                         .entry(pred.clone())
@@ -1408,6 +1474,7 @@ fn eval_path_arg(
             Some(PathArg::ClosedCopy) => PathArg::ClosedCopy,
             Some(PathArg::Sources(sources)) => {
                 let closed = PathArg::Sources(PathSources {
+                    can_be_none: sources.can_be_none,
                     funs: sources.funs.clone(),
                     params: BTreeSet::new(),
                     fields: sources.fields.clone(),
@@ -1432,11 +1499,22 @@ fn eval_path_arg(
 
 fn join_param_nodes(
     values: &std::collections::HashMap<(String, usize), PathArg>,
-    params: &std::collections::BTreeSet<(String, usize)>,
+    params: &BTreeSet<FnPtrSource<(String, usize)>>,
 ) -> PathArg {
     let mut acc: Option<PathArg> = None;
-    for (fn_path, arg_pos) in params {
-        let next = path_arg_value(values, fn_path, *arg_pos);
+    for FnPtrSource {
+        key: (fn_path, arg_pos),
+        narrowed,
+    } in params
+    {
+        let mut next = path_arg_value(values, fn_path, *arg_pos);
+        if *narrowed && let PathArg::Sources(sources) = &mut next {
+            sources.can_be_none = false;
+            sources.fields = std::mem::take(&mut sources.fields)
+                .into_iter()
+                .map(FnPtrSource::nonnoneify)
+                .collect();
+        }
         acc = Some(match acc {
             None => next,
             Some(prev) => merge_path_arg(prev, next),
@@ -1452,32 +1530,12 @@ fn merge_path_arg(left: PathArg, right: PathArg) -> PathArg {
     match (left, right) {
         (PathArg::Unknown, _) | (_, PathArg::Unknown) => PathArg::Unknown,
         (PathArg::ClosedCopy, other) | (other, PathArg::ClosedCopy) => other,
-        (PathArg::Sources(left), PathArg::Sources(right)) => {
-            let (mut funs, mut params, mut fields) = path_arg_parts(PathArg::Sources(left));
-            let (f2, p2, d2) = path_arg_parts(PathArg::Sources(right));
-            funs.extend(f2);
-            params.extend(p2);
-            fields.extend(d2);
-            PathArg::Sources(PathSources {
-                funs,
-                params,
-                fields,
-            })
-        }
-    }
-}
-
-fn path_arg_parts(
-    arg: PathArg,
-) -> (
-    BTreeSet<String>,
-    BTreeSet<(String, usize)>,
-    BTreeSet<FnPtrFieldKey>,
-) {
-    match arg {
-        PathArg::Sources(sources) => (sources.funs, sources.params, sources.fields),
-        PathArg::ClosedCopy | PathArg::Unknown => {
-            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
+        (PathArg::Sources(mut left), PathArg::Sources(right)) => {
+            left.can_be_none |= right.can_be_none;
+            left.funs.extend(right.funs);
+            left.params.extend(right.params);
+            left.fields.extend(right.fields);
+            PathArg::Sources(left)
         }
     }
 }
@@ -1612,6 +1670,9 @@ fn record_indexed_store(
         StoreSource::ClosedCopy => {}
         StoreSource::Unknown => push(OpaqueSlotKind::Unknown),
         StoreSource::Sources(sources) => {
+            if sources.can_be_none {
+                push(OpaqueSlotKind::Absent);
+            }
             match funs_to_paths(llbc, sources.funs, callpaths) {
                 None => push(OpaqueSlotKind::Unknown),
                 Some(paths) => {
@@ -1623,15 +1684,28 @@ fn record_indexed_store(
             match params_to_paths(llbc, sources.params, callpaths) {
                 None => push(OpaqueSlotKind::Unknown),
                 Some(paths) => {
-                    for (fn_path, arg_pos) in paths {
-                        push(OpaqueSlotKind::Param { fn_path, arg_pos });
+                    for FnPtrSource {
+                        key: (fn_path, arg_pos),
+                        narrowed,
+                    } in paths
+                    {
+                        push(OpaqueSlotKind::Param {
+                            fn_path,
+                            arg_pos,
+                            narrowed,
+                        });
                     }
                 }
             }
-            for (src_struct_path, src_field) in sources.fields {
+            for FnPtrSource {
+                key: (src_struct_path, src_field),
+                narrowed,
+            } in sources.fields
+            {
                 push(OpaqueSlotKind::Alias {
                     src_struct_path,
                     src_field,
+                    narrowed,
                 });
             }
         }
@@ -1653,14 +1727,25 @@ fn record_fnptr_store(
             field: field.to_string(),
         }),
         StoreSource::Sources(sources) => {
+            if sources.can_be_none {
+                stores.push(FieldStore::Absent {
+                    struct_path: struct_path.to_owned(),
+                    field: field.to_owned(),
+                });
+            }
             record_fun_stores(llbc, struct_path, field, sources.funs, stores, callpaths);
             record_param_stores(llbc, struct_path, field, sources.params, stores, callpaths);
-            for (src_struct_path, src_field) in sources.fields {
+            for FnPtrSource {
+                key: (src_struct_path, src_field),
+                narrowed,
+            } in sources.fields
+            {
                 stores.push(FieldStore::Alias {
                     struct_path: struct_path.to_string(),
                     field: field.to_string(),
                     src_struct_path,
                     src_field,
+                    narrowed,
                 });
             }
         }
@@ -1696,7 +1781,7 @@ fn record_param_stores(
     llbc: &Llbc,
     struct_path: &str,
     field: &str,
-    params: BTreeSet<(u64, usize)>,
+    params: BTreeSet<FnPtrSource<(u64, usize)>>,
     stores: &mut Vec<FieldStore>,
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
@@ -1706,12 +1791,17 @@ fn record_param_stores(
             field: field.to_string(),
         }),
         Some(paths) => {
-            for (fn_path, arg_pos) in paths {
+            for FnPtrSource {
+                key: (fn_path, arg_pos),
+                narrowed,
+            } in paths
+            {
                 stores.push(FieldStore::Param {
                     struct_path: struct_path.to_string(),
                     field: field.to_string(),
                     fn_path,
                     arg_pos,
+                    narrowed,
                 });
             }
         }
@@ -1732,12 +1822,20 @@ fn record_param_stores(
 /// (`graphanalyze.py` `graphs is None`).
 #[derive(Clone, Debug, Default)]
 struct StoreSources {
+    can_be_none: bool,
     funs: BTreeSet<u64>,
-    params: BTreeSet<(u64, usize)>,
-    fields: BTreeSet<FnPtrFieldKey>,
+    params: BTreeSet<FnPtrSource<(u64, usize)>>,
+    fields: BTreeSet<FnPtrSource<FnPtrFieldKey>>,
 }
 
 impl StoreSources {
+    fn absent() -> Self {
+        Self {
+            can_be_none: true,
+            ..Self::default()
+        }
+    }
+
     fn fun(id: u64) -> Self {
         let mut sources = Self::default();
         sources.funs.insert(id);
@@ -1746,13 +1844,17 @@ impl StoreSources {
 
     fn param(fun_id: u64, arg_local: usize) -> Self {
         let mut sources = Self::default();
-        sources.params.insert((fun_id, arg_local));
+        sources
+            .params
+            .insert(FnPtrSource::whole((fun_id, arg_local)));
         sources
     }
 
     fn field(src_struct_path: String, src_field: String) -> Self {
         let mut sources = Self::default();
-        sources.fields.insert((src_struct_path, src_field));
+        sources
+            .fields
+            .insert(FnPtrSource::whole((src_struct_path, src_field)));
         sources
     }
 }
@@ -1763,11 +1865,32 @@ enum StoreSource {
     Unknown,
 }
 
+impl StoreSource {
+    fn nonnoneify(self) -> Self {
+        let Self::Sources(mut sources) = self else {
+            return self;
+        };
+        sources.can_be_none = false;
+        sources.params = sources
+            .params
+            .into_iter()
+            .map(FnPtrSource::nonnoneify)
+            .collect();
+        sources.fields = sources
+            .fields
+            .into_iter()
+            .map(FnPtrSource::nonnoneify)
+            .collect();
+        Self::Sources(sources)
+    }
+}
+
 fn merge_store_source(left: StoreSource, right: StoreSource) -> StoreSource {
     match (left, right) {
         (StoreSource::Unknown, _) | (_, StoreSource::Unknown) => StoreSource::Unknown,
         (StoreSource::ClosedCopy, other) | (other, StoreSource::ClosedCopy) => other,
         (StoreSource::Sources(mut left), StoreSource::Sources(right)) => {
+            left.can_be_none |= right.can_be_none;
             left.funs.extend(right.funs);
             left.params.extend(right.params);
             left.fields.extend(right.fields);
@@ -1848,9 +1971,9 @@ impl<'a> FnPtrStoreCx<'a> {
             return StoreSource::Unknown;
         };
         match variant {
-            0 => StoreSource::ClosedCopy,
+            0 => StoreSource::Sources(StoreSources::absent()),
             1 => match operands.first() {
-                Some(op) => self.of_operand(fun_id, arg_count, assigns, op),
+                Some(op) => self.of_operand(fun_id, arg_count, assigns, op).nonnoneify(),
                 None => StoreSource::Unknown,
             },
             _ => StoreSource::Unknown,
@@ -1875,6 +1998,17 @@ impl<'a> FnPtrStoreCx<'a> {
             let Some(place) = operand_place(&cur) else {
                 return StoreSource::Unknown;
             };
+            let option = peel_option_payload_projections(self.llbc, place);
+            if !std::ptr::eq(option, place) {
+                return self
+                    .of_operand(
+                        fun_id,
+                        arg_count,
+                        assigns,
+                        &operand_with_place(&cur, option.clone()),
+                    )
+                    .nonnoneify();
+            }
             if let Some((struct_id, src_struct_path, field)) = fnptr_field_slot(self.llbc, place) {
                 if struct_id == self.dest_struct && field == self.dest_field {
                     return StoreSource::ClosedCopy;
@@ -1968,7 +2102,7 @@ impl<'a> FnPtrStoreCx<'a> {
         let adt = kind.get("Adt")?.as_array()?;
         let variant_idx = adt.first()?.as_u64()?;
         match variant_idx {
-            0 => Some(StoreSource::ClosedCopy),
+            0 => Some(StoreSource::Sources(StoreSources::absent())),
             1 => {
                 let payload = adt.get(1)?;
                 if let Some(id) = const_fn_def_regular_id(self.llbc, payload) {
@@ -2075,7 +2209,10 @@ impl<'a> FnPtrStoreCx<'a> {
             let [arg] = call.args.as_slice() else {
                 return Some(StoreSource::Unknown);
             };
-            return Some(self.of_operand(fun_id, arg_count, assigns, arg));
+            return Some(
+                self.of_operand(fun_id, arg_count, assigns, arg)
+                    .nonnoneify(),
+            );
         }
         if fd.has_unstructured_body() {
             return Some(self.of_fun_return(*id));

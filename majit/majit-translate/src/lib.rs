@@ -539,8 +539,8 @@ fn build_semantic_program_via_active_frontend(
                 profilefunc_graphs.clone(),
                 profilefunc_spellings.clone(),
             );
-            let fnptr_field_families =
-                front::mir::resolve_fnptr_field_families(&fnptr_family_inputs);
+            let (fnptr_field_families, nullable_fnptr_fields) =
+                front::mir::resolve_fnptr_field_sources(&fnptr_family_inputs);
 
             let mut graph_bodies = front::graph_body::GraphBodyProvider::new(
                 static_addrs,
@@ -714,6 +714,7 @@ fn build_semantic_program_via_active_frontend(
             program.fun_decl_identity_aliases = fun_decl_identity_aliases;
             program.foreign_opaque_method_externals = foreign_opaque_method_externals;
             program.fnptr_field_families = fnptr_field_families;
+            program.struct_fields.nullable_fnptr_fields = nullable_fnptr_fields;
             program.residual_fn_catalog = residual_fn_catalog;
             program.inherited_trait_defaults = inherited_trait_defaults;
             // Headers and locals are already projected. Drop the artefact

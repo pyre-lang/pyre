@@ -10119,6 +10119,20 @@ pub(crate) fn descr_getcontext(obj: PyObjectRef) -> PyResult {
     Ok(if stored.is_null() { w_none() } else { stored })
 }
 
+/// PyPy interp_exceptions.py W_BaseException.descr_setcontext.
+pub(crate) fn descr_setcontext(obj: PyObjectRef, value: PyObjectRef) -> PyResult {
+    if !unsafe { pyre_object::is_none(value) } {
+        let value_type = crate::typedef::r#type(value).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+        if value_type.is_null() || !unsafe { exception_is_valid_class_w(value_type) } {
+            return Err(PyError::type_error(
+                "exception context must be None or derive from BaseException",
+            ));
+        }
+    }
+    unsafe { pyre_object::interp_exceptions::w_exception_set_context(obj, value) };
+    Ok(w_none())
+}
+
 /// `interp_exceptions.py W_BaseException.descr_gettraceback`.  The traceback
 /// reaches app level, so its frame is marked escaped.  Empty slot is `None`.
 pub(crate) fn exception_descr_gettraceback(obj: PyObjectRef) -> PyResult {
@@ -16110,21 +16124,7 @@ pub(crate) fn exception_attr_set(
     match name {
         "__dict__" => return descr_set_dict(obj, value),
         "__cause__" => return exception_descr_setcause(obj, value),
-        "__context__" => {
-            // `interp_exceptions.py descr_setcontext` — None
-            // OR an instance whose type derives from `BaseException`.
-            if !unsafe { pyre_object::is_none(value) } {
-                let value_type =
-                    crate::typedef::r#type(value).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
-                if value_type.is_null() || !unsafe { exception_is_valid_class_w(value_type) } {
-                    return Err(PyError::type_error(
-                        "exception context must be None or derive from BaseException",
-                    ));
-                }
-            }
-            unsafe { pyre_object::interp_exceptions::w_exception_set_context(obj, value) };
-            return Ok(w_none());
-        }
+        "__context__" => return descr_setcontext(obj, value),
         "__traceback__" => return exception_descr_settraceback(obj, value),
         "__suppress_context__" => {
             // `interp_exceptions.py descr_setsuppresscontext`
@@ -16647,8 +16647,7 @@ fn is_exception_typedef_getset(descr: PyObjectRef) -> bool {
     if descr.is_null() || !unsafe { crate::typedef::is_getset_property(descr) } {
         return false;
     }
-    let fget = unsafe { crate::typedef::w_getset_get_fget(descr) };
-    !fget.is_null() && crate::builtins::is_exception_canonical_fget(fget)
+    crate::builtins::is_exception_canonical_fget(descr)
 }
 
 /// The member-descriptor half of [`is_exception_typedef_getset`].

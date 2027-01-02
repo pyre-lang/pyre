@@ -800,7 +800,7 @@ unsafe fn walk_raw_getset_roots(value: PyObjectRef, visitor: &mut dyn FnMut(&mut
             let d = &mut *(value as *mut crate::typedef::GetSetProperty);
             visit_slot(&mut d.fget, visitor);
             visit_slot(&mut d.fset, visitor);
-            visit_slot(&mut d.fdel, visitor);
+            visit_slot(&mut d.w_del_callable, visitor);
             visit_slot(&mut d.doc, visitor);
             visit_slot(&mut d.reqcls, visitor);
             visit_slot(&mut d.name, visitor);
@@ -810,7 +810,7 @@ unsafe fn walk_raw_getset_roots(value: PyObjectRef, visitor: &mut dyn FnMut(&mut
             // defaults) must stay reachable as well.
             walk_raw_function_roots(d.fget, visitor);
             walk_raw_function_roots(d.fset, visitor);
-            walk_raw_function_roots(d.fdel, visitor);
+            walk_raw_function_roots(d.w_del_callable, visitor);
         }
     }
 }

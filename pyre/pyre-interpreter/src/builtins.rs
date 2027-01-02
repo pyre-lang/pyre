@@ -11851,26 +11851,6 @@ fn exc_gs_del_args(_args: &[PyObjectRef]) -> crate::PyResult {
     crate::baseobjspace::exception_descr_del_refused("args")
 }
 
-fn exc_gs_get_cause(args: &[PyObjectRef]) -> crate::PyResult {
-    crate::baseobjspace::exception_descr_getcause(args[1])
-}
-fn exc_gs_set_cause(args: &[PyObjectRef]) -> crate::PyResult {
-    exception_getset_store(args, "__cause__")
-}
-fn exc_gs_del_cause(_args: &[PyObjectRef]) -> crate::PyResult {
-    crate::baseobjspace::exception_descr_del_refused("__cause__")
-}
-
-fn exc_gs_get_context(args: &[PyObjectRef]) -> crate::PyResult {
-    crate::baseobjspace::descr_getcontext(args[1])
-}
-fn exc_gs_set_context(args: &[PyObjectRef]) -> crate::PyResult {
-    exception_getset_store(args, "__context__")
-}
-fn exc_gs_del_context(_args: &[PyObjectRef]) -> crate::PyResult {
-    crate::baseobjspace::exception_descr_del_refused("__context__")
-}
-
 fn exc_gs_get_traceback(args: &[PyObjectRef]) -> crate::PyResult {
     crate::baseobjspace::exception_descr_gettraceback(args[1])
 }
@@ -11943,7 +11923,7 @@ type ExcGetsetSpec = (
     crate::gateway::BuiltinCodeFn,
 );
 
-const EXC_GETSET_SPECS: [ExcGetsetSpec; 8] = [
+const EXC_GETSET_SPECS: [ExcGetsetSpec; 6] = [
     (
         "__dict__",
         exc_gs_get_dict,
@@ -11951,18 +11931,6 @@ const EXC_GETSET_SPECS: [ExcGetsetSpec; 8] = [
         exc_gs_del_dict,
     ),
     ("args", exc_gs_get_args, exc_gs_set_args, exc_gs_del_args),
-    (
-        "__cause__",
-        exc_gs_get_cause,
-        exc_gs_set_cause,
-        exc_gs_del_cause,
-    ),
-    (
-        "__context__",
-        exc_gs_get_context,
-        exc_gs_set_context,
-        exc_gs_del_context,
-    ),
     (
         "__traceback__",
         exc_gs_get_traceback,
@@ -11991,8 +11959,8 @@ const EXC_GETSET_SPECS: [ExcGetsetSpec; 8] = [
 
 static EXC_GETSET_ROWS: std::sync::OnceLock<Vec<ExcGetsetRow>> = std::sync::OnceLock::new();
 
-/// One builtin function object per accessor.  `exception_attr_slot_fold`
-/// recognises a canonical descriptor by membership of its `fget` in this
+/// One builtin function object per object-slot accessor.  `exception_attr_slot_fold`
+/// recognises a canonical object-slot descriptor by membership of its `fget` in this
 /// table (`interp_exceptions.py` `GetSetProperty` / `readwrite_attrproperty_w`).
 ///
 /// Each accessor is pinned while the rest are built, and the published table
@@ -12056,11 +12024,28 @@ fn exception_getset_for(attr: &str) -> (PyObjectRef, PyObjectRef, PyObjectRef) {
     (load(&row.fget), load(&row.fset), load(&row.fdel))
 }
 
-/// True when `fget` is one of the canonical exception-typedef getters.
-pub(crate) fn is_exception_canonical_fget(fget: PyObjectRef) -> bool {
-    exception_getset_rows()
-        .iter()
-        .any(|row| row.fget.load(std::sync::atomic::Ordering::Relaxed) == fget as usize)
+/// True when `descr` is a canonical exception-typedef GetSetProperty.
+///
+/// A descriptor with `fget_fn` is identified by function address against the
+/// canonical accessor. A descriptor whose getter lives in the object slot is
+/// identified by that slot's identity in [`exception_getset_rows`].
+pub(crate) fn is_exception_canonical_fget(descr: PyObjectRef) -> bool {
+    if descr.is_null() {
+        return false;
+    }
+    let gs = unsafe { &*(descr as *const crate::typedef::GetSetProperty) };
+    if let Some(fget) = gs.fget_fn {
+        let fget = fget as *const () as usize;
+        if fget != crate::typedef::getset_fget_function as *const () as usize {
+            return fget == crate::typedef::exception_fget_cause as *const () as usize
+                || fget == crate::typedef::exception_fget_context as *const () as usize;
+        }
+    }
+    let fget = gs.fget;
+    !fget.is_null()
+        && exception_getset_rows()
+            .iter()
+            .any(|row| row.fget.load(std::sync::atomic::Ordering::Relaxed) == fget as usize)
 }
 
 /// Store `value` under `key` in the type namespace dict rooted at shadow-stack
@@ -12095,17 +12080,28 @@ fn install_exception_getsets(ns: PyObjectRef, class_name: &str) {
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(ns);
     for attr in exception_typedef_attrs(class_name) {
-        let (fget, fset, fdel) = exception_getset_for(attr);
-        let descr = crate::typedef::make_getset_property_named(fget, fset, fdel, attr);
-        if *attr == "__cause__" {
-            unsafe {
-                crate::typedef::w_getset_set_accessors(
-                    descr,
-                    crate::typedef::exception_fget_cause,
-                    crate::typedef::exception_fset_cause,
-                )
-            };
-        }
+        let descr = match *attr {
+            "__cause__" => crate::typedef::make_getset(
+                Some(crate::typedef::exception_fget_cause),
+                Some(crate::typedef::exception_fset_cause),
+                Some(crate::typedef::exception_fdel_cause),
+                None,
+                PY_NULL,
+                "__cause__",
+            ),
+            "__context__" => crate::typedef::make_getset(
+                Some(crate::typedef::exception_fget_context),
+                Some(crate::typedef::exception_fset_context),
+                Some(crate::typedef::exception_fdel_context),
+                None,
+                PY_NULL,
+                "__context__",
+            ),
+            _ => {
+                let (fget, fset, fdel) = exception_getset_for(attr);
+                crate::typedef::make_getset_property_named(fget, fset, fdel, attr)
+            }
+        };
         type_ns_store(ns_slot, attr, descr);
     }
 }
