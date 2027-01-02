@@ -8215,9 +8215,8 @@ fn call_kw_recorded_default_items<Sym: WalkSym>(
 ///
 /// Upstream `argument.py Arguments` is a GC object, so a GETFIELD of
 /// `_jit_few_keywords` (`_match_signature` → `_match_keywords` `jiton`)
-/// names a heap ref the loop token keeps. The recording-time native box
-/// is not; serving those loads from the heapcache keeps the ConstPtr
-/// out of the recorded trace.
+/// names a heap ref the loop token keeps. Serving those loads from the
+/// heapcache keeps the ConstPtr out of the recorded trace.
 fn seed_match_signature_argument_fields<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     helper_code: &[u8],
@@ -8269,13 +8268,13 @@ fn seed_match_signature_argument_fields<Sym: WalkSym>(
 }
 
 /// Recorded ops that still name `box_op` (the recording-time
-/// `Rc<Arguments>` ConstPtr) as an operand or fail-arg.
+/// `Arguments` ConstPtr) as an operand or fail-arg.
 ///
 /// `seed_match_signature_argument_fields` serves `_match_signature`
 /// GETFIELDs of `arguments_w` / `keyword_names_w` / `keywords_w`
 /// from the heapcache, so a successful descent should leave no GETFIELD
-/// of that native box in the trace. Upstream `argument.py Arguments` is
-/// GC-managed; this native box is dropped after the walk when that holds.
+/// of that object in the trace. The recording-time pin is dropped after
+/// the walk when that holds.
 fn recorded_ops_holding_const_ptr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     box_op: OpRef,
@@ -8464,7 +8463,7 @@ struct MatchSignatureTail {
     has_closure: bool,
     refs: MatchSignatureRefs,
     /// Named by `self_op`, a constant, for as long as the matcher runs.
-    args_box: std::rc::Rc<pyre_interpreter::argument::Arguments>,
+    args_box: majit_gc::shadow_stack::OwnerRootGuard,
     self_op: OpRef,
     /// The function `parse_into_scope` names when the matcher raises.
     func_box: OpRef,
@@ -8933,7 +8932,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     };
     let early_base = _bind_roots.pin_roots(&early);
 
-    let mut args_box: Option<std::rc::Rc<pyre_interpreter::argument::Arguments>> = None;
+    let mut args_box: Option<majit_gc::shadow_stack::OwnerRootGuard> = None;
     let mut arrays_base = 0usize;
     let mut combine_pos_array: Option<OpRef> = None;
     let mut combine_names_array: Option<OpRef> = None;
@@ -8973,18 +8972,19 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         };
         // `keyword_names_w is None or jit.isconstant(len(keyword_names_w))`:
         // the length comes from the constant names tuple of this CALL_KW.
-        args_box = Some(std::rc::Rc::new(pyre_interpreter::argument::Arguments {
-            jit_few_keywords: true,
-            ..parsed
-        }));
-        let args_box = args_box.as_ref().expect("CALL_KW Arguments");
+        unsafe {
+            (*parsed).jit_few_keywords = true;
+        }
+        args_box = Some(residual_call::pin_arguments_object(parsed));
+        let args_now =
+            residual_call::arguments_from_pin(args_box.as_ref().expect("CALL_KW Arguments"));
         // One `pin_roots` for the three `make_sure_not_resized` arrays
         // (`framework.py push_roots`); sequential `pin_root` would query
         // after the first write and leave later arrays invisible.
         arrays_base = _bind_roots.pin_roots(&[
-            args_box.arguments_w as pyre_object::PyObjectRef,
-            args_box.keyword_names_w as pyre_object::PyObjectRef,
-            args_box.keywords_w as pyre_object::PyObjectRef,
+            unsafe { (*args_now).arguments_w } as pyre_object::PyObjectRef,
+            unsafe { (*args_now).keyword_names_w } as pyre_object::PyObjectRef,
+            unsafe { (*args_now).keywords_w } as pyre_object::PyObjectRef,
         ]);
     }
 
@@ -9122,8 +9122,10 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     pre.extend_from_slice(&keyword_name_objs);
     let args_w_off = pre.len();
     pre.extend_from_slice(&live_arguments_w);
-    if let Some(args_box) = args_box.as_ref() {
-        pre.extend_from_slice(args_box.keyword_names_slice());
+    if let Some(pin) = args_box.as_ref() {
+        pre.extend_from_slice(
+            unsafe { &*residual_call::arguments_from_pin(pin) }.keyword_names_slice(),
+        );
     }
     let keywords_w_off = pre.len();
     pre.extend_from_slice(&live_keywords_w);
@@ -9360,6 +9362,22 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             as *mut pyre_object::FixedObjectArray;
         let keywords_w = pyre_object::gc_roots::shadow_stack_get(arrays_base + 2)
             as *mut pyre_object::FixedObjectArray;
+        let parsed = match pyre_interpreter::argument::Arguments::new(
+            arguments_w,
+            keyword_names_w,
+            keywords_w,
+            None,
+            None,
+            false,
+            None,
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                crate::trace::set_walk_end_propagated_exception(err);
+                return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
+            }
+        };
+        args_box = Some(residual_call::pin_arguments_object(parsed));
         ctx.trace_ctx.try_set_opref_concrete(
             pos_array,
             majit_ir::Value::Ref(majit_ir::GcRef(pyre_object::gc_roots::shadow_stack_get(
@@ -9398,19 +9416,15 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         } else {
             false
         };
-        args_box = Some(std::rc::Rc::new(pyre_interpreter::argument::Arguments {
-            arguments_w,
-            keyword_names_w,
-            keywords_w,
-            jit_few_keywords,
-            methodcall: false,
-        }));
+        unsafe {
+            (*parsed).jit_few_keywords = jit_few_keywords;
+        }
         combine_pos_array = Some(pos_array);
         combine_names_array = names_array_op;
         combine_kw_array = kw_array_op;
     }
-    let mut args_box = args_box.expect("match_signature Arguments");
-    let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
+    let args_box = args_box.expect("match_signature Arguments");
+    let args_ptr = residual_call::arguments_from_pin(&args_box) as usize;
     let array_descr = crate::state::pyobject_gcarray_descr();
     let scope_len_op = ctx.trace_ctx.const_int(nlocals as i64);
     let scope_array = ctx.trace_ctx.record_op_with_descr(
@@ -9845,10 +9859,13 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
                 record_live_object_array(ctx, &name_ops, &array_descr),
             )
         };
+    let args_now = residual_call::arguments_from_pin(&args_box);
     let few_kw_op = ctx
         .trace_ctx
-        .const_int(i64::from(args_box.jit_few_keywords));
-    let methodcall_op = ctx.trace_ctx.const_int(i64::from(args_box.methodcall));
+        .const_int(i64::from(unsafe { (*args_now).jit_few_keywords }));
+    let methodcall_op = ctx
+        .trace_ctx
+        .const_int(i64::from(unsafe { (*args_now).methodcall }));
     seed_match_signature_argument_fields(
         ctx,
         prep.body.code,
@@ -9890,14 +9907,18 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         prep.nested.push_parent(descr_call);
     }
     prep.nested.push_parent(funcrun);
-    let args = std::rc::Rc::get_mut(&mut args_box).expect("no other holder yet");
-    args.arguments_w =
-        pyre_object::gc_roots::shadow_stack_get(arrays_base) as *mut pyre_object::FixedObjectArray;
-    args.keyword_names_w = pyre_object::gc_roots::shadow_stack_get(arrays_base + 1)
-        as *mut pyre_object::FixedObjectArray;
-    args.keywords_w = pyre_object::gc_roots::shadow_stack_get(arrays_base + 2)
-        as *mut pyre_object::FixedObjectArray;
-    prep.nested.hold_native_arguments(args_box.clone());
+    let args = residual_call::arguments_from_pin(&args_box);
+    pyre_object::gc_hook::try_gc_write_barrier_managed(args as pyre_object::gc_hook::GCREF);
+    unsafe {
+        (*args).arguments_w = pyre_object::gc_roots::shadow_stack_get(arrays_base)
+            as *mut pyre_object::FixedObjectArray;
+        (*args).keyword_names_w = pyre_object::gc_roots::shadow_stack_get(arrays_base + 1)
+            as *mut pyre_object::FixedObjectArray;
+        (*args).keywords_w = pyre_object::gc_roots::shadow_stack_get(arrays_base + 2)
+            as *mut pyre_object::FixedObjectArray;
+    }
+    prep.nested
+        .hold_native_arguments(residual_call::clone_owner_root(&args_box));
     // SAFETY: `prepare_orthodox_descent` rejected a null sym.
     let sym = unsafe { &*prep.sym_ptr };
     // Recording the arrays above can collect; read every operand from its
@@ -10075,10 +10096,9 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
     let binder_can_cut = || binder_rewind.nothing_unrewindable_applied();
     match walk {
         Ok(outcome @ (DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. })) => {
-            // GETFIELDs of this native `Rc<Arguments>` were served from
+            // GETFIELDs of this recording-time `Arguments` were served from
             // the seeded heapcache (`seed_match_signature_argument_fields`);
-            // compiled code does not read the box. `argument.py Arguments`
-            // is GC-managed; drop the recording-time box with the walk.
+            // compiled code does not read the box. Drop the pin with the walk.
             // Ops that still name the ConstPtr would dangle after that drop:
             // cut them so the CALL_KW goes residual, then drop.
             let holders = recorded_ops_holding_const_ptr(ctx, self_op);
@@ -11921,15 +11941,16 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
     };
     // `keyword_names_w is None or jit.isconstant(len(keyword_names_w))`:
     // the length comes from the constant names tuple of this CALL_KW.
-    let args_box = std::rc::Rc::new(pyre_interpreter::argument::Arguments {
-        jit_few_keywords: true,
-        ..parsed
-    });
-    let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
+    unsafe {
+        (*parsed).jit_few_keywords = true;
+    }
+    let args_box = residual_call::pin_arguments_object(parsed);
+    let args_now = residual_call::arguments_from_pin(&args_box);
+    let args_ptr = args_now as usize;
     let arrays_base = _bind_roots.pin_roots(&[
-        args_box.arguments_w as pyre_object::PyObjectRef,
-        args_box.keyword_names_w as pyre_object::PyObjectRef,
-        args_box.keywords_w as pyre_object::PyObjectRef,
+        unsafe { (*args_now).arguments_w } as pyre_object::PyObjectRef,
+        unsafe { (*args_now).keyword_names_w } as pyre_object::PyObjectRef,
+        unsafe { (*args_now).keywords_w } as pyre_object::PyObjectRef,
     ]);
 
     let func = pyre_object::gc_roots::shadow_stack_get(early_base);
@@ -12117,10 +12138,13 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
         })
         .collect();
     let names_array = record_live_object_array(ctx, &name_ops, &array_descr);
+    let args_now = residual_call::arguments_from_pin(&args_box);
     let few_kw_op = ctx
         .trace_ctx
-        .const_int(i64::from(args_box.jit_few_keywords));
-    let methodcall_op = ctx.trace_ctx.const_int(i64::from(args_box.methodcall));
+        .const_int(i64::from(unsafe { (*args_now).jit_few_keywords }));
+    let methodcall_op = ctx
+        .trace_ctx
+        .const_int(i64::from(unsafe { (*args_now).methodcall }));
     seed_match_signature_argument_fields(
         ctx,
         bind_prep.body.code,
@@ -12143,7 +12167,9 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
     ) else {
         return cut_decline(ctx, "funcrun_obj binder NESTED-ENTRY");
     };
-    bind_prep.nested.hold_native_arguments(args_box.clone());
+    bind_prep
+        .nested
+        .hold_native_arguments(residual_call::clone_owner_root(&args_box));
 
     let bind_sym = unsafe { &*bind_prep.sym_ptr };
     // The binder returns to this walk, which then enters the activation: no
@@ -12152,9 +12178,6 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
     // caller). Its guards and aborts resume at the CALL entry; every store up
     // to there is into the arrays this trace allocated.
     residual_call::refresh_pinned_concretes(&mut ref_concretes, &ref_concrete_pins);
-    let arguments_pins = [arrays_base, arrays_base + 1, arrays_base + 2].map(|slot| {
-        residual_call::owner_root_if_gc(pyre_object::gc_roots::shadow_stack_get(slot) as usize)
-    });
     let scope_block = pyre_object::gc_roots::shadow_stack_get(scope_slot);
     let mut tail = Some(Box::new(BuiltinBindTail {
         dst_bank,
@@ -12169,7 +12192,6 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
         scope_array,
         args_box,
         self_op,
-        _arguments_pins: arguments_pins,
         callable_pin,
         rewind,
         park_pc: op.pc,
@@ -12229,10 +12251,8 @@ struct BuiltinBindTail {
     scope_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
     scope_array: OpRef,
     /// Named by `self_op`, a constant, for as long as the binder runs.
-    args_box: std::rc::Rc<pyre_interpreter::argument::Arguments>,
+    args_box: majit_gc::shadow_stack::OwnerRootGuard,
     self_op: OpRef,
-    /// The arrays `args_box` points to. Its fields do not root them.
-    _arguments_pins: [Option<majit_gc::shadow_stack::OwnerRootGuard>; 3],
     rewind: SubWalkRewind,
 }
 
@@ -12286,7 +12306,10 @@ fn finish_builtin_bind_after_walk<Sym: WalkSym>(
                 // The binder frame is not numbered, so no snapshot names it.
                 #[cfg(debug_assertions)]
                 assert!(
-                    !snapshots_hold_const_ptr(ctx, std::rc::Rc::as_ptr(&tail.args_box) as usize),
+                    !snapshots_hold_const_ptr(
+                        ctx,
+                        residual_call::arguments_from_pin(&tail.args_box) as usize
+                    ),
                     "a guard snapshot names the recording-time Arguments box"
                 );
                 None
@@ -34038,7 +34061,7 @@ fn splice_ancestor_helper_slice<Sym: WalkSym>(
             .native_arguments
             .as_ref()
             .is_some_and(|arguments| {
-                let address = std::rc::Rc::as_ptr(arguments) as usize;
+                let address = arguments.get().0;
                 residual_call::frame_holds_native_arguments(
                     &miframe.miframe,
                     &miframe.banks,

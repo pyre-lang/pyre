@@ -76,30 +76,17 @@ macro_rules! scope_store {
     }};
 }
 
-/// Publish the three arrays of an `Arguments` (`shadowstack.py`
-/// `push_roots`) in the enclosing root scope and rebuild it from the slots.
-/// A macro, so the pins belong to the caller's scope and a looked-inside
-/// caller keeps an ordinary struct literal.
+/// Publish an `Arguments` object (`shadowstack.py` `push_roots`) in the
+/// enclosing root scope and yield the pointer read back after
+/// `normalize_roots`.
 #[macro_export]
 macro_rules! rooted_arguments {
     ($arguments:expr) => {{
         let arguments = $arguments;
-        let base = ::pyre_object::gc_roots::publish_roots(&[
-            arguments.arguments_w as ::pyre_object::PyObjectRef,
-            arguments.keyword_names_w as ::pyre_object::PyObjectRef,
-            arguments.keywords_w as ::pyre_object::PyObjectRef,
-        ]);
-        ::pyre_object::gc_roots::normalize_roots(base, 3);
-        $crate::argument::Arguments {
-            arguments_w: ::pyre_object::gc_roots::shadow_stack_get(base)
-                as *mut ::pyre_object::FixedObjectArray,
-            keyword_names_w: ::pyre_object::gc_roots::shadow_stack_get(base + 1)
-                as *mut ::pyre_object::FixedObjectArray,
-            keywords_w: ::pyre_object::gc_roots::shadow_stack_get(base + 2)
-                as *mut ::pyre_object::FixedObjectArray,
-            jit_few_keywords: arguments.jit_few_keywords,
-            methodcall: arguments.methodcall,
-        }
+        let base =
+            ::pyre_object::gc_roots::publish_roots(&[arguments as ::pyre_object::PyObjectRef]);
+        ::pyre_object::gc_roots::normalize_roots(base, 1);
+        ::pyre_object::gc_roots::shadow_stack_get(base) as *mut $crate::argument::Arguments
     }};
 }
 
@@ -541,8 +528,8 @@ pub fn do_combine_starstarargs_wrapped(
 /// ```
 ///
 /// Concatenation `self.arguments_w + args_w` (`argument.py`
-/// `_combine_starargs_wrapped`). Returns the new array because the
-/// `Arguments` struct does not exist yet.
+/// `_combine_starargs_wrapped`). Returns the new array; `_combine_wrapped`
+/// stores it.
 pub fn combine_starargs_wrapped(
     args_w: *mut FixedObjectArray,
     w_stararg: PyObjectRef,
@@ -659,7 +646,7 @@ pub fn call_function_ex_arguments_w(
 /// item-lookup path below, preserving mapping overrides and their exceptions.
 ///
 /// Upstream assigns `self.keyword_names_w` and `self.keywords_w`. This
-/// returns the two arrays because the struct does not exist yet.
+/// returns the two arrays; `_combine_wrapped` stores them.
 pub fn combine_starstarargs_wrapped(
     keyword_names_w: *mut FixedObjectArray,
     keywords_w: *mut FixedObjectArray,
@@ -979,6 +966,8 @@ pub fn list_from_slice(
 /// / `keywords_w` are null for PyPy `None`; a present empty list is a
 /// zero-length array (`_ll_prebuilt_empty_array`). `_jit_few_keywords`
 /// and `**{}` depend on that difference.
+/// The layout is fixed because the collector and the JIT name its fields by offset.
+#[repr(C)]
 pub struct Arguments {
     /// `argument.py` `self.arguments_w = args_w`. Never null.
     pub arguments_w: *mut FixedObjectArray,
@@ -994,15 +983,23 @@ pub struct Arguments {
     pub methodcall: bool,
 }
 
-/// Reload a pinned `make_sure_not_resized` array from its shadow-stack slot.
-/// `publish_roots` publishes the pointer; a collecting call
-/// forwards the slot in place (`framework.py pop_roots`).
-/// Always inlined so the caller is not a param_slots callee of this get
-/// (`copy_shadow_range_to_vec`).
-#[inline(always)]
-fn gcarray_from_slot(slot: usize) -> *mut pyre_object::FixedObjectArray {
-    pyre_object::gc_roots::shadow_stack_get(slot) as *mut pyre_object::FixedObjectArray
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `Arguments`.
+pub static ARGUMENTS_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
+    pyre_object::lltype::TypeIdCell::auto();
+
+impl pyre_object::lltype::GcType for Arguments {
+    fn type_id() -> u32 {
+        ARGUMENTS_GC_TYPE_ID_CELL.get()
+    }
+    const SIZE: usize = std::mem::size_of::<Arguments>();
 }
+
+/// Byte offsets of `arguments_w`, `keyword_names_w`, `keywords_w`.
+pub const ARGUMENTS_GC_PTR_OFFSETS: [usize; 3] = [
+    std::mem::offset_of!(Arguments, arguments_w),
+    std::mem::offset_of!(Arguments, keyword_names_w),
+    std::mem::offset_of!(Arguments, keywords_w),
+];
 
 /// Expanded at each `_match_signature` site so the Gets stay in that
 /// body. A helper that takes slot indices is ParamSlots and refuses
@@ -1021,47 +1018,32 @@ macro_rules! reload_gc_twins {
 }
 pub(crate) use reload_gc_twins;
 
-/// Root the receiver and the three lists of an `Arguments` as one livevar
-/// set (`shadowstack.py` `push_roots`), for a `func__args__` body that keeps
+/// Root the receiver and the `Arguments` object as one livevar set
+/// (`shadowstack.py` `push_roots`), for a `func__args__` body that keeps
 /// using them past its first safepoint. A pin is itself a safepoint, so
-/// pinning the receiver alone would leave the lists invisible to it.
+/// pinning the receiver alone would leave the object invisible to it.
 ///
-/// Answers the receiver's slot and an `Arguments` over the live lists. The
+/// Answers the receiver's slot (`base`) and the object at `base + 1`. The
 /// caller owns the enclosing `push_roots` scope and runs
 /// [`reload_arguments!`] after each collecting call.
 #[macro_export]
 macro_rules! root_arguments {
     ($w_obj:expr, $args:expr) => {{
-        let args: &$crate::argument::Arguments = $args;
-        let base = pyre_object::gc_roots::pin_roots(&[
-            $w_obj,
-            args.arguments_w as pyre_object::PyObjectRef,
-            args.keyword_names_w as pyre_object::PyObjectRef,
-            args.keywords_w as pyre_object::PyObjectRef,
-        ]);
-        let mut rooted = $crate::argument::Arguments {
-            arguments_w: args.arguments_w,
-            keyword_names_w: args.keyword_names_w,
-            keywords_w: args.keywords_w,
-            jit_few_keywords: args.jit_few_keywords,
-            methodcall: args.methodcall,
-        };
-        $crate::reload_arguments!(rooted, base);
-        (base, rooted)
+        let args: *mut $crate::argument::Arguments = $args;
+        let base = pyre_object::gc_roots::pin_roots(&[$w_obj, args as pyre_object::PyObjectRef]);
+        let args =
+            pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut $crate::argument::Arguments;
+        (base, args)
     }};
 }
 
-/// `shadowstack.py` `pop_roots` for the lists [`root_arguments!`] published
+/// `shadowstack.py` `pop_roots` for the object [`root_arguments!`] published
 /// after the receiver's slot.
 #[macro_export]
 macro_rules! reload_arguments {
     ($args:ident, $base:expr) => {{
-        $args.arguments_w = pyre_object::gc_roots::shadow_stack_get($base + 1)
-            as *mut pyre_object::FixedObjectArray;
-        $args.keyword_names_w = pyre_object::gc_roots::shadow_stack_get($base + 2)
-            as *mut pyre_object::FixedObjectArray;
-        $args.keywords_w = pyre_object::gc_roots::shadow_stack_get($base + 3)
-            as *mut pyre_object::FixedObjectArray;
+        $args =
+            pyre_object::gc_roots::shadow_stack_get($base + 1) as *mut $crate::argument::Arguments;
     }};
 }
 
@@ -1095,13 +1077,14 @@ fn jit_few_keywords_from(keyword_names_w: *mut pyre_object::FixedObjectArray) ->
 impl Arguments {
     /// `argument.py Arguments.__init__` up to `_combine_wrapped`, for the
     /// callers that pass neither `w_stararg` nor `w_starstararg`. It stores
-    /// the lists it is given and allocates nothing.
+    /// the lists it is given on a newly allocated object
+    /// (`malloc_typed_young_nonmoving`).
     fn from_lists(
         args_w: *mut pyre_object::FixedObjectArray,
         keyword_names_w: *mut pyre_object::FixedObjectArray,
         keywords_w: *mut pyre_object::FixedObjectArray,
         methodcall: bool,
-    ) -> Result<Self, crate::PyError> {
+    ) -> Result<*mut Self, crate::PyError> {
         debug_assert!(!args_w.is_null(), "arguments_w is never null");
         debug_assert_eq!(
             keyword_names_w.is_null(),
@@ -1113,13 +1096,18 @@ impl Arguments {
                 (*keywords_w).len()
             });
         }
-        Ok(Self {
+        let ptr = pyre_object::lltype::malloc_typed_young_nonmoving(Arguments {
             arguments_w: args_w,
             keyword_names_w,
             keywords_w,
             jit_few_keywords: jit_few_keywords_from(keyword_names_w),
             methodcall,
-        })
+        });
+        if ptr.is_null() {
+            Err(crate::runtime_ops::fetch_memory_error())
+        } else {
+            Ok(ptr)
+        }
     }
 
     /// pypy/interpreter/argument.py `__init__` (full port).
@@ -1157,10 +1145,13 @@ impl Arguments {
         w_starstararg: Option<PyObjectRef>,
         methodcall: bool,
         w_function: Option<PyObjectRef>,
-    ) -> Result<Self, crate::PyError> {
-        let mut arguments = Self::from_lists(args_w, keyword_names_w, keywords_w, methodcall)?;
-        arguments._combine_wrapped(w_stararg, w_starstararg, w_function)?;
-        arguments.jit_few_keywords = jit_few_keywords_from(arguments.keyword_names_w);
+    ) -> Result<*mut Self, crate::PyError> {
+        // `from_lists` does not collect; `_combine_wrapped` roots what it uses.
+        let arguments = Self::from_lists(args_w, keyword_names_w, keywords_w, methodcall)?;
+        let arguments = Self::_combine_wrapped(arguments, w_stararg, w_starstararg, w_function)?;
+        unsafe {
+            (*arguments).jit_few_keywords = jit_few_keywords_from((*arguments).keyword_names_w);
+        }
         Ok(arguments)
     }
 
@@ -1174,12 +1165,14 @@ impl Arguments {
     ///     if w_starstararg is not None:
     ///         self._combine_starstarargs_wrapped(w_starstararg, w_function)
     /// ```
+    ///
+    /// Returns `this` at its live address: unpacking can move it.
     fn _combine_wrapped(
-        &mut self,
+        this: *mut Self,
         w_stararg: Option<PyObjectRef>,
         w_starstararg: Option<PyObjectRef>,
         w_function: Option<PyObjectRef>,
-    ) -> Result<(), crate::PyError> {
+    ) -> Result<*mut Self, crate::PyError> {
         let has_stararg = match w_stararg {
             Some(_) => true,
             None => false,
@@ -1191,17 +1184,12 @@ impl Arguments {
         // Without either star, neither arm runs Python and the native
         // shadow-stack bracket is unnecessary.
         if !has_stararg && !has_starstar {
-            return Ok(());
+            return Ok(this);
         }
-        // Unpacking runs Python. The three arrays, the mapping the `**` arm
-        // has yet to read and the callable are published here and read back
-        // after each call; a native `self` is not storage the collector updates.
+        // Unpacking runs Python. The object and the three star operands are
+        // published here; arrays are read from the re-read object.
         let _roots = pyre_object::gc_roots::push_roots();
-        let arr_base = pyre_object::gc_roots::publish_roots(&[
-            self.arguments_w as PyObjectRef,
-            self.keyword_names_w as PyObjectRef,
-            self.keywords_w as PyObjectRef,
-        ]);
+        let obj_slot = pyre_object::gc_roots::publish_roots(&[this as PyObjectRef]);
         let star_w = match w_stararg {
             Some(w) => w,
             None => pyre_object::PY_NULL,
@@ -1215,32 +1203,37 @@ impl Arguments {
             None => pyre_object::PY_NULL,
         };
         let star_base = pyre_object::gc_roots::publish_roots(&[star_w, starstar_w, fn_w]);
-        pyre_object::gc_roots::normalize_roots(arr_base, 6);
+        pyre_object::gc_roots::normalize_roots(obj_slot, 4);
         if has_stararg {
-            self.arguments_w = combine_starargs_wrapped(
-                pyre_object::gc_roots::shadow_stack_get(arr_base) as *mut FixedObjectArray,
+            let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
+            let arguments_w = unsafe { (*this).arguments_w };
+            let combined = combine_starargs_wrapped(
+                arguments_w,
                 pyre_object::gc_roots::shadow_stack_get(star_base),
                 pyre_object::gc_roots::shadow_stack_get(star_base + 2),
             )?;
-            self.keyword_names_w =
-                pyre_object::gc_roots::shadow_stack_get(arr_base + 1) as *mut FixedObjectArray;
-            self.keywords_w =
-                pyre_object::gc_roots::shadow_stack_get(arr_base + 2) as *mut FixedObjectArray;
-            pyre_object::gc_roots::shadow_stack_set(arr_base, self.arguments_w as PyObjectRef);
+            let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
+            pyre_object::gc_hook::try_gc_write_barrier_managed(this as pyre_object::gc_hook::GCREF);
+            unsafe {
+                (*this).arguments_w = combined;
+            }
         }
         if has_starstar {
+            let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
             let (keyword_names_w, keywords_w) = combine_starstarargs_wrapped(
-                pyre_object::gc_roots::shadow_stack_get(arr_base + 1) as *mut FixedObjectArray,
-                pyre_object::gc_roots::shadow_stack_get(arr_base + 2) as *mut FixedObjectArray,
+                unsafe { (*this).keyword_names_w },
+                unsafe { (*this).keywords_w },
                 pyre_object::gc_roots::shadow_stack_get(star_base + 1),
                 pyre_object::gc_roots::shadow_stack_get(star_base + 2),
             )?;
-            self.arguments_w =
-                pyre_object::gc_roots::shadow_stack_get(arr_base) as *mut FixedObjectArray;
-            self.keyword_names_w = keyword_names_w;
-            self.keywords_w = keywords_w;
+            let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
+            pyre_object::gc_hook::try_gc_write_barrier_managed(this as pyre_object::gc_hook::GCREF);
+            unsafe {
+                (*this).keyword_names_w = keyword_names_w;
+                (*this).keywords_w = keywords_w;
+            }
         }
-        Ok(())
+        Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments)
     }
 
     /// `self.arguments_w` as a slice. The array is never null.
@@ -1277,24 +1270,16 @@ impl Arguments {
         &self,
         func: PyObjectRef,
     ) -> Result<PyObjectRef, crate::PyError> {
-        let arguments_w = self.arguments_w;
-        let keyword_names_w = self.keyword_names_w;
-        let keywords_w = self.keywords_w;
-        let methodcall = self.methodcall;
+        let this = self as *const Self as *mut Self;
+        let methodcall = unsafe { (*this).methodcall };
         let _roots = pyre_object::gc_roots::push_roots();
         let func_slot = pyre_object::gc_roots::publish_roots(&[func]);
-        let arr_base = pyre_object::gc_roots::publish_roots(&[
-            arguments_w as PyObjectRef,
-            keyword_names_w as PyObjectRef,
-            keywords_w as PyObjectRef,
-        ]);
-        pyre_object::gc_roots::normalize_roots(func_slot, 4);
-        let arguments_w =
-            pyre_object::gc_roots::shadow_stack_get(arr_base) as *mut FixedObjectArray;
-        let keyword_names_w =
-            pyre_object::gc_roots::shadow_stack_get(arr_base + 1) as *mut FixedObjectArray;
-        let keywords_w =
-            pyre_object::gc_roots::shadow_stack_get(arr_base + 2) as *mut FixedObjectArray;
+        let obj_slot = pyre_object::gc_roots::publish_roots(&[this as PyObjectRef]);
+        pyre_object::gc_roots::normalize_roots(func_slot, 2);
+        let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
+        let arguments_w = unsafe { (*this).arguments_w };
+        let keyword_names_w = unsafe { (*this).keyword_names_w };
+        let keywords_w = unsafe { (*this).keywords_w };
         let pos = unsafe { (*arguments_w).as_slice() };
         let names = if keyword_names_w.is_null() {
             &[][..]
@@ -1324,7 +1309,7 @@ impl Arguments {
     /// kwargs, no star expansion). `list_from_slice` is a no-collect
     /// alloc; a refused malloc raises MemoryError.
     #[inline]
-    pub fn positional_only(args_w: &[PyObjectRef]) -> Result<Self, crate::PyError> {
+    pub fn positional_only(args_w: &[PyObjectRef]) -> Result<*mut Self, crate::PyError> {
         Self::from_lists(
             list_from_slice(args_w)?,
             std::ptr::null_mut(),
@@ -1343,7 +1328,7 @@ impl Arguments {
         args_w: &[PyObjectRef],
         keyword_names_w: &[PyObjectRef],
         keywords_w: &[PyObjectRef],
-    ) -> Result<Self, crate::PyError> {
+    ) -> Result<*mut Self, crate::PyError> {
         let arguments_w = copy_args_list(args_w);
         if arguments_w.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
@@ -1369,8 +1354,8 @@ impl Arguments {
         keyword_names_w: Option<&[PyObjectRef]>,
         keywords_w: Option<&[PyObjectRef]>,
         methodcall: bool,
-    ) -> Result<Self, crate::PyError> {
-        let mut arguments = match (keyword_names_w, keywords_w) {
+    ) -> Result<*mut Self, crate::PyError> {
+        let arguments = match (keyword_names_w, keywords_w) {
             (Some(names), Some(values)) => Self::with_kw(args_w, names, values)?,
             (names, values) => {
                 debug_assert!(
@@ -1380,7 +1365,9 @@ impl Arguments {
                 Self::positional_only(args_w)?
             }
         };
-        arguments.methodcall = methodcall;
+        unsafe {
+            (*arguments).methodcall = methodcall;
+        }
         Ok(arguments)
     }
 
@@ -1471,31 +1458,29 @@ impl Arguments {
         ),
         crate::PyError,
     > {
+        let this = self as *const Self as *mut Self;
+        let _roots = pyre_object::gc_roots::push_roots();
+        let obj_slot = pyre_object::gc_roots::publish_roots(&[this as PyObjectRef]);
+        pyre_object::gc_roots::normalize_roots(obj_slot, 1);
         // `argument.py` `unpack`: `kwds_w = {}` then maybe fill.
         let kwds_w = pyre_object::celldict::new_module_dict_storage();
         if kwds_w.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        if !self.keyword_names_w.is_null() {
-            // `text_w` / `ll_dict_setitem` can collect. Pin the three list
-            // pointers (`argument.py` `Arguments.arguments_w` /
-            // `keyword_names_w` / `keywords_w`) and the dicttable (a GC
-            // object published in one slot).
-            let _roots = pyre_object::gc_roots::push_roots();
-            let args_slot =
-                pyre_object::gc_roots::publish_roots(&[self.arguments_w as PyObjectRef]);
-            let names_slot =
-                pyre_object::gc_roots::publish_roots(&[self.keyword_names_w as PyObjectRef]);
-            let values_slot =
-                pyre_object::gc_roots::publish_roots(&[self.keywords_w as PyObjectRef]);
+        let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
+        if !unsafe { (*this).keyword_names_w.is_null() } {
+            // `text_w` / `ll_dict_setitem` can collect. The object and the
+            // dicttable sit in one livevar set.
             let kwds_slot = pyre_object::gc_roots::publish_roots(&[kwds_w as PyObjectRef]);
-            pyre_object::gc_roots::normalize_roots(args_slot, 4);
-            let names_n = unsafe { (*gcarray_from_slot(names_slot)).len() };
+            pyre_object::gc_roots::normalize_roots(obj_slot, 2);
+            let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
+            let names_n = unsafe { (*(*this).keyword_names_w).len() };
             for i in 0..names_n {
+                let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
                 let d = pyre_object::gc_roots::shadow_stack_get(kwds_slot)
                     as *mut pyre_object::celldict::ModuleDictStorage;
-                let w_name = unsafe { (*gcarray_from_slot(names_slot)).as_slice()[i] };
-                let w_value = unsafe { (*gcarray_from_slot(values_slot)).as_slice()[i] };
+                let w_name = unsafe { (*(*this).keyword_names_w).as_slice()[i] };
+                let w_value = unsafe { (*(*this).keywords_w).as_slice()[i] };
                 if unsafe { pyre_object::is_str(w_name) } {
                     // argument.py `unpack` — `space.text_w(...)`.
                     // `W_UnicodeObject.text_w` returns `self._utf8`.
@@ -1522,12 +1507,13 @@ impl Arguments {
                     ));
                 }
             }
+            let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut Arguments;
             return Ok((
-                gcarray_from_slot(args_slot),
+                unsafe { (*this).arguments_w },
                 pyre_object::gc_roots::shadow_stack_get(kwds_slot) as *mut _,
             ));
         }
-        Ok((self.arguments_w, kwds_w))
+        Ok((unsafe { (*this).arguments_w }, kwds_w))
     }
 
     /// pypy/interpreter/argument.py `replace_arguments`.
@@ -1544,7 +1530,10 @@ impl Arguments {
     /// surface a stale "Did you forget 'self'" hint at the next
     /// signature mismatch. The existing keyword arrays are passed
     /// through (`argument.py` `replace_arguments`).
-    pub fn replace_arguments(&self, args_w: *mut FixedObjectArray) -> Result<Self, crate::PyError> {
+    pub fn replace_arguments(
+        &self,
+        args_w: *mut FixedObjectArray,
+    ) -> Result<*mut Self, crate::PyError> {
         debug_assert!(!args_w.is_null(), "arguments_w is never null");
         Self::from_lists(args_w, self.keyword_names_w, self.keywords_w, false)
     }
@@ -1556,7 +1545,7 @@ impl Arguments {
     ///     "Return a new Arguments with a new argument inserted first."
     ///     return self.replace_arguments([w_firstarg] + self.arguments_w)
     /// ```
-    pub fn prepend(&self, w_firstarg: PyObjectRef) -> Result<Self, crate::PyError> {
+    pub fn prepend(&self, w_firstarg: PyObjectRef) -> Result<*mut Self, crate::PyError> {
         self.replace_arguments(concat_arrays(&[w_firstarg], self.args_slice())?)
     }
 
@@ -1661,8 +1650,8 @@ impl Arguments {
         // the no-kwarg arm rebinds the special and refuses erase.
         let kwds_slot = pyre_object::gc_roots::publish_roots(&[pyre_object::PY_NULL]);
         pyre_object::gc_roots::normalize_roots(args_gc_slot, 8);
-        // Gets stay in this body: `gcarray_from_slot` is ParamSlots and
-        // refuses erase (`copy_shadow_range_to_vec`).
+        // Gets stay in this body: a helper that takes slot indices is
+        // ParamSlots and refuses erase (`copy_shadow_range_to_vec`).
         let (arguments_w, mut keyword_names_w, mut keywords_w) =
             reload_gc_twins!(args_gc_slot, names_gc_slot, keywords_gc_slot);
         let w_kw_defs = pyre_object::gc_roots::shadow_stack_get(kw_defs_slot);
@@ -2061,7 +2050,7 @@ impl Arguments {
     ///     return scope_w
     /// ```
     pub(crate) fn _parse(
-        &self,
+        this: *mut Self,
         w_firstarg: PyObjectRef,
         signature: &crate::gateway::Signature,
         defaults_w: *mut FixedObjectArray,
@@ -2070,22 +2059,19 @@ impl Arguments {
     ) -> Result<PyObjectRef, crate::PyError> {
         let _roots = pyre_object::gc_roots::push_roots();
         let base = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::publish_roots(&[
-            self.arguments_w as PyObjectRef,
-            self.keyword_names_w as PyObjectRef,
-            self.keywords_w as PyObjectRef,
-        ]);
+        let _ = pyre_object::gc_roots::publish_roots(&[this as PyObjectRef]);
         let first_slot = pyre_object::gc_roots::publish_roots(&[w_firstarg]);
         let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
         let defaults_slot = pyre_object::gc_roots::publish_roots(&[defaults_w as PyObjectRef]);
-        pyre_object::gc_roots::normalize_roots(base, 6);
+        pyre_object::gc_roots::normalize_roots(base, 4);
         let scopelen = signature.scope_length();
-        // `newlist_clear` can collect. The arrays are already published;
+        // `newlist_clear` can collect. The object is already published;
         // pin the array before `_match_signature`.
         let scope_w = alloc_scope_array(scopelen)?;
         let scope_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
-        self.match_signature(
+        let this = pyre_object::gc_roots::shadow_stack_get(base) as *mut Arguments;
+        unsafe { &*this }.match_signature(
             pyre_object::gc_roots::shadow_stack_get(first_slot),
             pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut FixedObjectArray,
             signature,
@@ -2146,7 +2132,7 @@ impl Arguments {
     ///         raise oefmt(self.space.w_TypeError, "%s() %8", fnname, e.getmsg())
     /// ```
     pub fn parse_obj(
-        &self,
+        this: *mut Self,
         w_firstarg: PyObjectRef,
         fnname: &str,
         signature: &crate::gateway::Signature,
@@ -2154,8 +2140,10 @@ impl Arguments {
         w_kw_defs: PyObjectRef,
         blindargs: usize,
     ) -> Result<PyObjectRef, crate::PyError> {
-        self._parse(w_firstarg, signature, defaults_w, w_kw_defs, blindargs)
-            .map_err(|e| parse_obj_except_arg_err(fnname, signature, e))
+        Self::_parse(
+            this, w_firstarg, signature, defaults_w, w_kw_defs, blindargs,
+        )
+        .map_err(|e| parse_obj_except_arg_err(fnname, signature, e))
     }
 
     /// pypy/interpreter/argument.py `frompacked`.
@@ -2170,7 +2158,7 @@ impl Arguments {
     pub fn frompacked(
         w_args: Option<PyObjectRef>,
         w_kwds: Option<PyObjectRef>,
-    ) -> Result<Self, crate::PyError> {
+    ) -> Result<*mut Self, crate::PyError> {
         Self::new(
             pyre_object::object_array::prebuilt_empty_object_array(),
             std::ptr::null_mut(),
@@ -2718,11 +2706,11 @@ pub(crate) fn mapping_contains(mapping_ptr: *const i64, mapping_len: usize, targ
 /// Residual count of CALL_KW names so `call_args` does not getattr the
 /// array in a look-inside caller. Null is PyPy `None`.
 #[majit_macros::dont_look_inside]
-pub(crate) fn arguments_keyword_count(args: &Arguments) -> usize {
-    if args.keyword_names_w.is_null() {
+pub(crate) fn arguments_keyword_count(args: *mut Arguments) -> usize {
+    if unsafe { (*args).keyword_names_w.is_null() } {
         0
     } else {
-        unsafe { (*args.keyword_names_w).len() }
+        unsafe { (*(*args).keyword_names_w).len() }
     }
 }
 
@@ -3638,7 +3626,7 @@ mod tests {
         let arguments = Arguments::positional_only(&args).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
-            arguments.match_signature(
+            unsafe { &*arguments }.match_signature(
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
@@ -3672,7 +3660,7 @@ mod tests {
         ];
         let arguments = Arguments::positional_only(&args).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
-        match arguments.match_signature(
+        match unsafe { &*arguments }.match_signature(
             pyre_object::PY_NULL,
             scope,
             &sig,
@@ -3697,7 +3685,7 @@ mod tests {
         let args = [pyre_object::w_int_new(1)];
         let arguments = Arguments::positional_only(&args).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
-        match arguments.match_signature(
+        match unsafe { &*arguments }.match_signature(
             pyre_object::PY_NULL,
             scope,
             &sig,
@@ -3750,7 +3738,7 @@ mod tests {
             }
             let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
             let scope = alloc_scope_array(sig.scope_length()).expect(prefix);
-            match arguments.match_signature(
+            match unsafe { &*arguments }.match_signature(
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
@@ -3785,7 +3773,7 @@ mod tests {
         let arguments = Arguments::positional_only(&args).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
-            arguments.match_signature(
+            unsafe { &*arguments }.match_signature(
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
@@ -3813,7 +3801,7 @@ mod tests {
         let arguments = Arguments::with_kw(&[], &names, &values).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
-            arguments.match_signature(
+            unsafe { &*arguments }.match_signature(
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
@@ -3851,7 +3839,7 @@ mod tests {
         let arguments = Arguments::with_kw(&[], &names, &values).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
-            arguments.match_signature(
+            unsafe { &*arguments }.match_signature(
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
@@ -3998,7 +3986,7 @@ mod tests {
             None,
         )
         .expect("star expansion should succeed");
-        let args = arguments.args_slice();
+        let args = unsafe { &*arguments }.args_slice();
         assert_eq!(args.len(), 3);
         unsafe {
             assert_eq!(pyre_object::w_int_get_value(args[0]), 1);
@@ -4046,7 +4034,7 @@ mod tests {
         let sig = crate::gateway::Signature::new(vec![], None, Some("kw"), 0, 0);
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
-            arguments.match_signature(
+            unsafe { &*arguments }.match_signature(
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
@@ -4091,10 +4079,10 @@ mod tests {
             None,
         )
         .expect("starstar expansion should succeed");
-        assert_eq!(arguments.args_slice().len(), 1);
-        assert!(!arguments.keyword_names_w.is_null());
-        let names = arguments.keyword_names_slice();
-        let values = arguments.keywords_slice();
+        assert_eq!(unsafe { &*arguments }.args_slice().len(), 1);
+        assert!(!unsafe { &*arguments }.keyword_names_w.is_null());
+        let names = unsafe { &*arguments }.keyword_names_slice();
+        let values = unsafe { &*arguments }.keywords_slice();
         assert_eq!(names.len(), 1);
         assert_eq!(values.len(), 1);
         unsafe {
@@ -4113,15 +4101,15 @@ mod tests {
         let values = [pyre_object::w_int_new(99)];
         let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
         let new_pos = test_array(&[pyre_object::w_int_new(2), pyre_object::w_int_new(3)]);
-        let replaced = arguments.replace_arguments(new_pos).unwrap();
-        let args = replaced.args_slice();
+        let replaced = unsafe { &*arguments }.replace_arguments(new_pos).unwrap();
+        let args = unsafe { &*replaced }.args_slice();
         assert_eq!(args.len(), 2);
         unsafe {
             assert_eq!(pyre_object::w_int_get_value(args[0]), 2);
             assert_eq!(pyre_object::w_int_get_value(args[1]), 3);
         }
-        assert!(!replaced.keyword_names_w.is_null());
-        assert_eq!(replaced.keyword_names_slice().len(), 1);
+        assert!(!unsafe { (*replaced).keyword_names_w.is_null() });
+        assert_eq!(unsafe { &*replaced }.keyword_names_slice().len(), 1);
     }
 
     /// pypy/interpreter/argument.py `prepend` — `[w_firstarg] + args_w`.
@@ -4129,8 +4117,10 @@ mod tests {
     fn prepend_inserts_at_front() {
         let pos = [pyre_object::w_int_new(2), pyre_object::w_int_new(3)];
         let arguments = Arguments::positional_only(&pos).unwrap();
-        let prepended = arguments.prepend(pyre_object::w_int_new(1)).unwrap();
-        let args = prepended.args_slice();
+        let prepended = unsafe { &*arguments }
+            .prepend(pyre_object::w_int_new(1))
+            .unwrap();
+        let args = unsafe { &*prepended }.args_slice();
         assert_eq!(args.len(), 3);
         unsafe {
             assert_eq!(pyre_object::w_int_get_value(args[0]), 1);
@@ -4147,7 +4137,9 @@ mod tests {
         let names = [pyre_object::w_str_new("k")];
         let values = [pyre_object::w_int_new(99)];
         let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
-        let (arr, kwds_w) = arguments.unpack().expect("string keys are valid");
+        let (arr, kwds_w) = unsafe { &*arguments }
+            .unpack()
+            .expect("string keys are valid");
         let args_w = unsafe { (*arr).as_slice() };
         assert_eq!(args_w.len(), 1);
         unsafe {
@@ -4173,7 +4165,9 @@ mod tests {
         let names = [pyre_object::w_str_new("dup"), pyre_object::w_str_new("dup")];
         let values = [pyre_object::w_int_new(1), pyre_object::w_int_new(2)];
         let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
-        let (_, kwds_w) = arguments.unpack().expect("string keys are valid");
+        let (_, kwds_w) = unsafe { &*arguments }
+            .unpack()
+            .expect("string keys are valid");
         assert_eq!(
             unsafe { (*kwds_w).len() },
             1,
@@ -4198,7 +4192,7 @@ mod tests {
         let names = [pyre_object::w_int_new(7)];
         let values = [pyre_object::w_int_new(42)];
         let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
-        match arguments.unpack() {
+        match unsafe { &*arguments }.unpack() {
             Ok(_) => panic!("non-string keyword name should TypeError"),
             Err(err) => {
                 assert_eq!(err.kind, crate::PyErrorKind::TypeError);
@@ -4219,7 +4213,9 @@ mod tests {
         let names = [pyre_object::w_str_from_wtf8(name.clone())];
         let values = [pyre_object::w_int_new(2)];
         let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
-        let (_, kwds_w) = arguments.unpack().expect("surrogate names stay WTF-8");
+        let (_, kwds_w) = unsafe { &*arguments }
+            .unpack()
+            .expect("surrogate names stay WTF-8");
         assert_eq!(unsafe { (*kwds_w).len() }, 1);
         let key = pyre_object::celldict::StrKey(unsafe {
             pyre_object::unicodeobject::w_str_storage(names[0])
@@ -4239,21 +4235,21 @@ mod tests {
     fn jit_few_keywords_follows_keyword_names_presence() {
         let pos = [pyre_object::w_int_new(1)];
         let arguments = Arguments::positional_only(&pos).unwrap();
-        assert!(arguments.jit_few_keywords);
-        let replaced = arguments
+        assert!(unsafe { &*arguments }.jit_few_keywords);
+        let replaced = unsafe { &*arguments }
             .replace_arguments(test_array(&[pyre_object::w_int_new(2)]))
             .unwrap();
-        assert!(replaced.jit_few_keywords);
+        assert!(unsafe { (*replaced).jit_few_keywords });
 
         let pos: [PyObjectRef; 0] = [];
         let names = [pyre_object::w_str_new("k")];
         let values = [pyre_object::w_int_new(1)];
         let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
-        assert!(!arguments.jit_few_keywords);
-        let replaced = arguments
+        assert!(!unsafe { &*arguments }.jit_few_keywords);
+        let replaced = unsafe { &*arguments }
             .replace_arguments(pyre_object::object_array::prebuilt_empty_object_array())
             .unwrap();
-        assert!(!replaced.jit_few_keywords);
+        assert!(!unsafe { (*replaced).jit_few_keywords });
     }
 
     /// argument.py `__init__`: a present-but-empty `keyword_names_w`
@@ -4262,13 +4258,13 @@ mod tests {
     #[test]
     fn jit_few_keywords_false_for_present_empty_names_at_interp() {
         let arguments = Arguments::with_kw(&[], &[], &[]).expect("empty keyword lists");
-        assert!(!arguments.keyword_names_w.is_null());
-        assert!(!arguments.jit_few_keywords);
-        let replaced = arguments
+        assert!(!unsafe { &*arguments }.keyword_names_w.is_null());
+        assert!(!unsafe { &*arguments }.jit_few_keywords);
+        let replaced = unsafe { &*arguments }
             .replace_arguments(pyre_object::object_array::prebuilt_empty_object_array())
             .unwrap();
-        assert!(!replaced.keyword_names_w.is_null());
-        assert!(!replaced.jit_few_keywords);
+        assert!(!unsafe { (*replaced).keyword_names_w.is_null() });
+        assert!(!unsafe { (*replaced).jit_few_keywords });
     }
 
     /// argument.py `_combine_starstarargs_wrapped`: `**{}` assigns a
@@ -4287,9 +4283,9 @@ mod tests {
             None,
         )
         .expect("empty dict starstar should succeed");
-        assert!(!arguments.keyword_names_w.is_null());
-        assert_eq!(arguments.keyword_names_slice().len(), 0);
-        assert!(!arguments.jit_few_keywords);
+        assert!(!unsafe { &*arguments }.keyword_names_w.is_null());
+        assert_eq!(unsafe { &*arguments }.keyword_names_slice().len(), 0);
+        assert!(!unsafe { &*arguments }.jit_few_keywords);
     }
 
     /// pypy/interpreter/argument.py `parse_into_scope` happy
@@ -4300,7 +4296,7 @@ mod tests {
         let pos = [pyre_object::w_int_new(1), pyre_object::w_int_new(2)];
         let arguments = Arguments::positional_only(&pos).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
-        let scopelen = arguments
+        let scopelen = unsafe { &*arguments }
             .parse_into_scope(
                 pyre_object::PY_NULL,
                 scope,
@@ -4325,7 +4321,7 @@ mod tests {
         let pos = [pyre_object::w_int_new(1), pyre_object::w_int_new(2)];
         let arguments = Arguments::positional_only(&pos).unwrap();
         let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
-        let err = arguments
+        let err = unsafe { &*arguments }
             .parse_into_scope(
                 pyre_object::PY_NULL,
                 scope,
@@ -4350,7 +4346,7 @@ mod tests {
         let mut fnname = Wtf8Buf::new();
         fnname.push_str("q");
         fnname.push(rustpython_wtf8::CodePoint::from_u32(0xDCFF).unwrap());
-        let err = arguments
+        let err = unsafe { &*arguments }
             .parse_into_scope(
                 pyre_object::PY_NULL,
                 scope,
@@ -4374,16 +4370,16 @@ mod tests {
         let arguments = Arguments::with_kw(&[], &names, &values).unwrap();
 
         let named = crate::gateway::Signature::new(vec!["a"], None, None, 0, 0);
-        let err = arguments
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "f",
-                &named,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect_err("unknown kwarg should TypeError");
+        let err = Arguments::parse_obj(
+            arguments,
+            pyre_object::PY_NULL,
+            "f",
+            &named,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect_err("unknown kwarg should TypeError");
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
         assert_eq!(
             err.message_text(),
@@ -4391,16 +4387,16 @@ mod tests {
         );
 
         let posonly = crate::gateway::Signature::new(vec!["a"], None, None, 0, 1);
-        let err = arguments
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "f",
-                &posonly,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect_err("unknown kwarg should TypeError");
+        let err = Arguments::parse_obj(
+            arguments,
+            pyre_object::PY_NULL,
+            "f",
+            &posonly,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect_err("unknown kwarg should TypeError");
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
         assert_eq!(err.message_text(), "f() takes no keyword arguments");
     }
@@ -4423,16 +4419,16 @@ mod tests {
             &[pyre_object::w_int_new(2)],
         )
         .unwrap();
-        let err = arguments
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "f",
-                &sig,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect_err("duplicate binding should TypeError");
+        let err = Arguments::parse_obj(
+            arguments,
+            pyre_object::PY_NULL,
+            "f",
+            &sig,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect_err("duplicate binding should TypeError");
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
         assert!(
             err.message_text()
@@ -4505,22 +4501,22 @@ mod tests {
         ] {
             let arguments = Arguments::with_kw(pos, &[pyre_object::w_str_new(kw)], &[v]).unwrap();
             let defaults_w = list_from_slice(defaults).expect("defaults");
-            let err = arguments
-                ._parse(
-                    pyre_object::PY_NULL,
-                    &sig,
-                    defaults_w,
-                    pyre_object::PY_NULL,
-                    0,
-                )
-                .expect_err("the call does not bind");
+            let err = Arguments::_parse(
+                arguments,
+                pyre_object::PY_NULL,
+                &sig,
+                defaults_w,
+                pyre_object::PY_NULL,
+                0,
+            )
+            .expect_err("the call does not bind");
             let err = crate::call::rewrite_builtin_binding_error(
                 &sig,
                 "f",
-                arguments.args_slice().len(),
-                arguments.keyword_names_slice().len(),
+                unsafe { &*arguments }.args_slice().len(),
+                unsafe { &*arguments }.keyword_names_slice().len(),
                 unsafe { crate::function::function_list_len(defaults_w) },
-                arguments.keyword_names_slice(),
+                unsafe { &*arguments }.keyword_names_slice(),
                 err,
             );
             assert_arg_err(&err, ArgErrClass::NotArgErr, msg);
@@ -4534,7 +4530,7 @@ mod tests {
         let w_args =
             pyre_object::w_list_new(vec![pyre_object::w_int_new(1), pyre_object::w_int_new(2)]);
         let arguments = Arguments::frompacked(Some(w_args), None).expect("frompacked");
-        assert_eq!(arguments.args_slice().len(), 2);
+        assert_eq!(unsafe { &*arguments }.args_slice().len(), 2);
     }
 
     /// pypy/interpreter/argument.py `topacked` round-trips
@@ -4546,7 +4542,7 @@ mod tests {
         let names = [pyre_object::w_str_new("k")];
         let values = [pyre_object::w_int_new(99)];
         let arguments = Arguments::with_kw(&pos, &names, &values).unwrap();
-        let (w_args, w_kwds) = arguments.topacked().expect("topacked");
+        let (w_args, w_kwds) = unsafe { &*arguments }.topacked().expect("topacked");
         unsafe {
             assert_eq!(pyre_object::w_tuple_len(w_args), 2);
             assert!(pyre_object::is_dict(w_kwds));
@@ -4677,7 +4673,8 @@ mod tests {
         with_refused_type(
             refused_type_id,
             || Arguments::positional_only(&[]).unwrap(),
-            |arguments| match arguments._parse(
+            |arguments| match Arguments::_parse(
+                arguments,
                 pyre_object::PY_NULL,
                 sig,
                 pyre_object::object_array::prebuilt_empty_object_array(),
@@ -4794,8 +4791,8 @@ mod tests {
             |(arguments, dict)| {
                 (
                     collect_keyword_args(
-                        arguments.keyword_names_w,
-                        arguments.keywords_w,
+                        unsafe { &*arguments }.keyword_names_w,
+                        unsafe { &*arguments }.keywords_w,
                         dict,
                         &[-1; KWDS_MAPPING_CAP],
                         0,

@@ -2060,11 +2060,11 @@ fn cfield_new_internal(args: &[PyObjectRef]) -> PyResult {
 
 fn cfield_new_internal_args(
     w_type: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let (type_slot, args) = pyre_interpreter::root_arguments!(w_type, args);
-    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(args)?;
     let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
     let mut flat = Vec::with_capacity(1 + pos.len());
     flat.push(w_type);
@@ -2219,7 +2219,7 @@ pub(super) fn struct_or_union_new(cls: PyObjectRef) -> PyResult {
 /// Keyword path: extras belong to `structure_init_args`.
 fn structure_new_args(
     w_type: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> PyResult {
     let _ = args;
     structure_new(&[w_type])
@@ -2250,11 +2250,11 @@ fn structure_init(args: &[PyObjectRef]) -> PyResult {
 /// Keyword path: field names stay on `Arguments` (`func__args__`).
 fn structure_init_args(
     self_: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = pyre_interpreter::root_arguments!(self_, args);
-    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(args)?;
     structure_init_from(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         &pos,

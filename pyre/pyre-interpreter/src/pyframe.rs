@@ -7077,7 +7077,7 @@ impl PyFrame {
         nargs: usize,
         methodcall: bool,
         w_function: PyObjectRef,
-    ) -> Result<crate::argument::Arguments, crate::PyError> {
+    ) -> Result<*mut crate::argument::Arguments, crate::PyError> {
         let w_function = if w_function.is_null() {
             None
         } else {
@@ -8545,13 +8545,13 @@ x = 7
         let mut frame = super::PyFrame::new(code).expect("frame allocation");
         frame.push(pyre_object::w_int_new(1));
         let method = frame.make_arguments(1, true, pyre_object::PY_NULL).unwrap();
-        assert!(method.methodcall);
-        assert_eq!(method.args_slice().len(), 1);
+        assert!(unsafe { &*method }.methodcall);
+        assert_eq!(unsafe { &*method }.args_slice().len(), 1);
         let plain = frame
             .make_arguments(1, false, pyre_object::PY_NULL)
             .unwrap();
-        assert!(!plain.methodcall);
-        assert_eq!(plain.args_slice().len(), 1);
+        assert!(!unsafe { &*plain }.methodcall);
+        assert_eq!(unsafe { &*plain }.args_slice().len(), 1);
     }
 
     thread_local! {

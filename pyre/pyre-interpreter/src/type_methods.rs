@@ -2705,11 +2705,11 @@ pub fn descr_format(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
 /// Keyword path: names stay on `Arguments` (`func__args__`).
 pub fn descr_format_args(
     self_: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_, args);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
     str_method_format_core(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         &pos,
@@ -8308,7 +8308,7 @@ pub fn dict_init_or_update(
     let arguments = crate::rooted_arguments!(crate::argument::Arguments::positional_only(rest)?);
     dict_init_or_update_args(
         pyre_object::gc_roots::shadow_stack_get(root_base),
-        &arguments,
+        arguments,
         name,
     )
 }
@@ -8340,10 +8340,10 @@ pub(crate) fn dict_init_defaults() -> *mut FixedObjectArray {
 /// then `update1` of the source and of the kwargs dict.
 pub fn dict_init_or_update_args(
     self_: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
     name: &str,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let nargs = args.args_slice().len();
+    let nargs = unsafe { &*args }.args_slice().len();
     if nargs > 1 {
         return Err(dict_init_or_update_arity_error(name, nargs));
     }
@@ -8351,7 +8351,8 @@ pub fn dict_init_or_update_args(
     let (self_slot, args) = crate::root_arguments!(self_, args);
     let signature = dict_init_signature();
     let defaults_w = dict_init_defaults();
-    let scope = args.parse_obj(
+    let scope = crate::argument::Arguments::parse_obj(
+        args,
         pyre_object::PY_NULL,
         name,
         &signature,
@@ -8390,7 +8391,7 @@ pub fn dict_method_update(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
 
 pub fn dict_method_update_args(
     self_: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     require_receiver(&[self_], "update")?;
     dict_init_or_update_args(self_, args, "update")
@@ -8430,7 +8431,7 @@ crate::builtin_wrapper_descriptor!(
 
 pub fn dict_descr_init_args(
     self_: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     dict_init_or_update_args(self_, args, "dict")
 }
@@ -8697,7 +8698,7 @@ mod dict_method_tests {
             let _clear = crate::test_hooks::collect_on_alloc::arm();
             dict_init_or_update_args(
                 pyre_object::gc_roots::shadow_stack_get(dest_slot),
-                &args,
+                args,
                 "dict",
             )
             .expect("dict(a=…) should bind");
@@ -8756,7 +8757,7 @@ mod dict_method_tests {
             let _clear = crate::test_hooks::collect_on_alloc::arm();
             dict_init_or_update_args(
                 pyre_object::gc_roots::shadow_stack_get(dest_slot),
-                &args,
+                args,
                 "update",
             )
             .expect("d.update({…}, b=…) should bind");

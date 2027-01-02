@@ -187,8 +187,8 @@ fn op_call(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 
 /// Keyword path: names stay on `Arguments` (`gateway.py` `func__args__`).
 #[pyre_macros::gc_roots]
-fn op_call_args(args: &crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
-    let Some((first, rest)) = args.args_slice().split_first() else {
+fn op_call_args(args: *mut crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
+    let Some((first, rest)) = unsafe { &*args }.args_slice().split_first() else {
         return Err(crate::PyError::type_error(
             "call expected at least 1 argument, got 0",
         ));
@@ -197,10 +197,10 @@ fn op_call_args(args: &crate::argument::Arguments) -> Result<PyObjectRef, crate:
     // `call_args` roots what it is given.
     let forwarded = crate::argument::Arguments::with_kw(
         rest,
-        args.keyword_names_slice(),
-        args.keywords_slice(),
+        unsafe { &*args }.keyword_names_slice(),
+        unsafe { &*args }.keywords_slice(),
     )?;
-    crate::call::call_args(callable, &forwarded)
+    crate::call::call_args(callable, forwarded)
 }
 
 // Binary arithmetic / comparison thunks share one shape — call

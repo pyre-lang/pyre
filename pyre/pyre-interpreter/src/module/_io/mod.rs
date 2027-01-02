@@ -1386,7 +1386,10 @@ fn iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
 }
 
 /// `generic_new_descr(W_IOBase)`: extras belong to `__init__`.
-pub fn iobase_new_args(w_type: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn iobase_new_args(
+    w_type: PyObjectRef,
+    args: *mut crate::argument::Arguments,
+) -> crate::PyResult {
     let _ = args;
     iobase_new(&[w_type])
 }
@@ -1397,7 +1400,7 @@ fn raw_iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
 
 pub fn raw_iobase_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
     let _ = args;
     raw_iobase_new(&[w_type])
@@ -1409,7 +1412,7 @@ fn buffered_iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
 
 pub fn buffered_iobase_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
     let _ = args;
     buffered_iobase_new(&[w_type])
@@ -1421,7 +1424,7 @@ fn text_iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
 
 pub fn text_iobase_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> crate::PyResult {
     let _ = args;
     text_iobase_new(&[w_type])

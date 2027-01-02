@@ -246,13 +246,13 @@ fn partial_call(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::P
 
 pub fn partial_call_args(
     w_self: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     partial_call_impl(
         w_self,
-        args.args_slice(),
-        args.keyword_names_slice(),
-        args.keywords_slice(),
+        unsafe { &*args }.args_slice(),
+        unsafe { &*args }.keyword_names_slice(),
+        unsafe { &*args }.keywords_slice(),
     )
 }
 
@@ -443,7 +443,7 @@ fn partial_call_impl(
         );
         pyre_interpreter::call::call_args(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
-            &forwarded,
+            forwarded,
         )
     }
 }

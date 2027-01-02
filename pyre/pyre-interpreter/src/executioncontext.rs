@@ -1715,7 +1715,7 @@ impl ExecutionContext {
         &mut self,
         frame: *mut PyFrame,
         w_func: PyObjectRef,
-        args: Option<&crate::argument::Arguments>,
+        args: Option<*mut crate::argument::Arguments>,
     ) -> Result<(), crate::PyError> {
         self._c_call_return_trace(frame, w_func, args, "c_call")
     }
@@ -1725,7 +1725,7 @@ impl ExecutionContext {
         &mut self,
         frame: *mut PyFrame,
         w_func: PyObjectRef,
-        args: Option<&crate::argument::Arguments>,
+        args: Option<*mut crate::argument::Arguments>,
     ) -> Result<(), crate::PyError> {
         self._c_call_return_trace(frame, w_func, args, "c_return")
     }
@@ -1735,7 +1735,7 @@ impl ExecutionContext {
         &mut self,
         frame: *mut PyFrame,
         mut w_func: PyObjectRef,
-        args: Option<&crate::argument::Arguments>,
+        args: Option<*mut crate::argument::Arguments>,
         event: &str,
     ) -> Result<(), crate::PyError> {
         if self.profilefunc.is_none() {
@@ -1762,7 +1762,7 @@ impl ExecutionContext {
         if let Some(args) = args {
             unsafe {
                 if crate::is_function_with_fixed_code(w_func)
-                    && let Some(w_firstarg) = args.firstarg()
+                    && let Some(w_firstarg) = (*args).firstarg()
                     && !w_firstarg.is_null()
                 {
                     let w_type = match crate::typedef::r#type(w_firstarg) {

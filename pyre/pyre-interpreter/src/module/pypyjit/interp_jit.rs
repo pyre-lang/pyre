@@ -16,7 +16,7 @@
 /// integer (`space.int_w`) whose name is in `unroll_parameters`, then one
 /// `name=value` list through the same string parser.
 pub(super) fn set_param_args(
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
     let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(args)?;
     set_param_from(&pos, kwargs)
@@ -173,23 +173,23 @@ pub(super) fn residual_call(
 #[pyre_macros::gc_roots]
 #[majit_macros::dont_look_inside]
 pub(super) fn residual_call_args(
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
-    if let Some((first, pos_rest)) = args.args_slice().split_first() {
+    if let Some((first, pos_rest)) = unsafe { &*args }.args_slice().split_first() {
         let callable = *first;
         // `call_args` roots what it is given.
-        let has_keywords = !args.keyword_names_w.is_null();
+        let has_keywords = !unsafe { &*args }.keyword_names_w.is_null();
         let rest = pyre_interpreter::argument::Arguments::full(
             pos_rest,
-            has_keywords.then(|| args.keyword_names_slice()),
-            has_keywords.then(|| args.keywords_slice()),
+            has_keywords.then(|| unsafe { &*args }.keyword_names_slice()),
+            has_keywords.then(|| unsafe { &*args }.keywords_slice()),
             false,
         )?;
-        return pyre_interpreter::baseobjspace::call_args(callable, &rest);
+        return pyre_interpreter::baseobjspace::call_args(callable, rest);
     }
 
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
+    let names = unsafe { &*args }.keyword_names_slice();
+    let values = unsafe { &*args }.keywords_slice();
     let found = names.iter().position(|&k| {
         !k.is_null()
             && unsafe { pyre_object::is_str(k) }
@@ -216,7 +216,7 @@ pub(super) fn residual_call_args(
         has_keywords.then_some(rem_vals.as_slice()),
         false,
     )?;
-    pyre_interpreter::baseobjspace::call_args(w_callable, &rest)
+    pyre_interpreter::baseobjspace::call_args(w_callable, rest)
 }
 
 fn unwrap_pycode(
@@ -389,7 +389,7 @@ itself, you can directly set sys.settrace(g).
     #[majit_macros::not_in_trace]
     pub(crate) fn _call_not_in_trace_args(
         w_callable: PyObjectRef,
-        args: &pyre_interpreter::argument::Arguments,
+        args: *mut pyre_interpreter::argument::Arguments,
     ) -> Result<(), pyre_interpreter::PyError> {
         let _ = pyre_interpreter::baseobjspace::call_args(w_callable, args)?;
         Ok(())
@@ -422,7 +422,7 @@ itself, you can directly set sys.settrace(g).
 
     pub(crate) fn not_from_assembler_call_args(
         self_obj: PyObjectRef,
-        args: &pyre_interpreter::argument::Arguments,
+        args: *mut pyre_interpreter::argument::Arguments,
     ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
         let Some(this) = W_NotFromAssembler::from_obj(self_obj) else {
             return pyre_interpreter::gateway::receiver_mismatch(
@@ -576,7 +576,7 @@ mod tests {
         let args =
             pyre_interpreter::argument::Arguments::with_kw(&[f, pos_arg], &[kw_name], &[kw_val])
                 .unwrap();
-        let res = residual_call_args(&args).unwrap();
+        let res = residual_call_args(args).unwrap();
         unsafe {
             assert_eq!(pyre_object::w_tuple_len(res), 2);
             let pos_tuple = pyre_object::w_tuple_getitem(res, 0).unwrap();
@@ -591,7 +591,7 @@ mod tests {
 
         let kw_only =
             pyre_interpreter::argument::Arguments::with_kw(&[], &[kw_name], &[f]).unwrap();
-        let res2 = residual_call_args(&kw_only).unwrap();
+        let res2 = residual_call_args(kw_only).unwrap();
         unsafe {
             assert_eq!(pyre_object::w_tuple_len(res2), 2);
             let pos_tuple = pyre_object::w_tuple_getitem(res2, 0).unwrap();
@@ -654,7 +654,7 @@ mod tests {
             &[pyre_object::w_int_new(2)],
         )
         .unwrap();
-        let ret_kw = not_from_assembler::not_from_assembler_call_args(wrapper, &kw_args).unwrap();
+        let ret_kw = not_from_assembler::not_from_assembler_call_args(wrapper, kw_args).unwrap();
         assert_eq!(ret_kw, wrapper);
 
         let raiser = pyre_interpreter::gateway::make_module_builtin_function_passthrough0(

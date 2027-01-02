@@ -195,16 +195,16 @@ mod tests {
             &[w_int_new(2)],
         )
         .unwrap();
-        let bound = args
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "_kwonly_bound_probe",
-                &signature,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect("signature binding");
+        let bound = Arguments::parse_obj(
+            args,
+            pyre_object::PY_NULL,
+            "_kwonly_bound_probe",
+            &signature,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect("signature binding");
         let result =
             _kwonly_bound_probe(unsafe { (*(bound as *const FixedObjectArray)).as_slice() })
                 .expect("bound keyword-only scope");
@@ -227,16 +227,16 @@ mod tests {
             &[w_int_new(2), w_int_new(3)],
         )
         .unwrap();
-        let bound = args
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "probe",
-                &signature,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect("unmatched keywords should pack into **kwargs");
+        let bound = Arguments::parse_obj(
+            args,
+            pyre_object::PY_NULL,
+            "probe",
+            &signature,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect("unmatched keywords should pack into **kwargs");
         let bound_arr = unsafe { &*(bound as *const FixedObjectArray) };
         assert_eq!(bound_arr.len(), 2);
         let w_kwargs = bound_arr.as_slice()[1];
@@ -263,16 +263,16 @@ mod tests {
         // still binds by keyword.
         let args =
             Arguments::with_kw(&[w_int_new(40)], &[w_str_new("offset")], &[w_int_new(2)]).unwrap();
-        let bound = args
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "_posonly_bound_probe",
-                &signature,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect("signature binding");
+        let bound = Arguments::parse_obj(
+            args,
+            pyre_object::PY_NULL,
+            "_posonly_bound_probe",
+            &signature,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect("signature binding");
         let result =
             _posonly_bound_probe(unsafe { (*(bound as *const FixedObjectArray)).as_slice() })
                 .expect("bound positional-only scope");
@@ -280,16 +280,16 @@ mod tests {
 
         // Passing the positional-only `base` as a keyword is a TypeError.
         let args = Arguments::with_kw(&[], &[w_str_new("base")], &[w_int_new(40)]).unwrap();
-        let err = args
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "_posonly_bound_probe",
-                &signature,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect_err("positional-only name as keyword must error");
+        let err = Arguments::parse_obj(
+            args,
+            pyre_object::PY_NULL,
+            "_posonly_bound_probe",
+            &signature,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect_err("positional-only name as keyword must error");
         assert_eq!(err.kind, pyre_interpreter::PyErrorKind::TypeError);
     }
 
@@ -412,16 +412,16 @@ mod tests {
         );
         let args = Arguments::with_kw(&[obj, w_int_new(3)], &[w_str_new("bias")], &[w_int_new(5)])
             .unwrap();
-        let bound = args
-            .parse_obj(
-                pyre_object::PY_NULL,
-                "combine",
-                &signature,
-                pyre_object::object_array::prebuilt_empty_object_array(),
-                pyre_object::PY_NULL,
-                0,
-            )
-            .expect("signature binding");
+        let bound = Arguments::parse_obj(
+            args,
+            pyre_object::PY_NULL,
+            "combine",
+            &signature,
+            pyre_object::object_array::prebuilt_empty_object_array(),
+            pyre_object::PY_NULL,
+            0,
+        )
+        .expect("signature binding");
         // 7 * 3 + 5 through the bound (marker-free, PY_NULL-padded) scope.
         let via_keyword =
             __majit_wrap_combine(unsafe { (*(bound as *const FixedObjectArray)).as_slice() })

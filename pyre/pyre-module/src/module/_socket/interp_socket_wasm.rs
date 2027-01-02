@@ -42,7 +42,7 @@ fn socket_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interprete
 /// Keyword path: extras belong to `__init__`.
 fn socket_descr_new_args(
     w_type: PyObjectRef,
-    args: &pyre_interpreter::argument::Arguments,
+    args: *mut pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _ = args;
     socket_descr_new(&[w_type])

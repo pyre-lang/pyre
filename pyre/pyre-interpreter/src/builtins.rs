@@ -6319,19 +6319,14 @@ crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_abs_target, __majit_wrap
 /// the shadow stack the way `collect_keyword_args` (`argument.py`
 /// `_collect_keyword_args`) publishes every pair before the first store.
 pub fn arguments_as_kwargs_dict(
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<Option<PyObjectRef>, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let arr_base = pyre_object::gc_roots::publish_roots(&[
-        args.arguments_w as PyObjectRef,
-        args.keyword_names_w as PyObjectRef,
-        args.keywords_w as PyObjectRef,
-    ]);
-    pyre_object::gc_roots::normalize_roots(arr_base, 3);
-    let keyword_names_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base + 1) as *mut pyre_object::FixedObjectArray;
-    let keywords_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base + 2) as *mut pyre_object::FixedObjectArray;
+    let obj_slot = pyre_object::gc_roots::publish_roots(&[args as PyObjectRef]);
+    pyre_object::gc_roots::normalize_roots(obj_slot, 1);
+    let args = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut crate::argument::Arguments;
+    let keyword_names_w = unsafe { (*args).keyword_names_w };
+    let keywords_w = unsafe { (*args).keywords_w };
     let names = if keyword_names_w.is_null() {
         &[][..]
     } else {
@@ -6351,21 +6346,21 @@ pub fn arguments_as_kwargs_dict(
 /// lists are traced upstream. Here the three lists are rooted across the
 /// dict, and the positionals are read back from the live list.
 pub fn arguments_pos_and_kwargs(
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<(Vec<PyObjectRef>, Option<PyObjectRef>), crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
+    let names = unsafe { (*args).keyword_names_slice() };
+    let values = unsafe { (*args).keywords_slice() };
     let kwargs = fill_kwargs_dict(names, values)?;
     crate::reload_arguments!(args, base);
-    Ok((args.args_slice().to_vec(), kwargs))
+    Ok((unsafe { (*args).args_slice() }.to_vec(), kwargs))
 }
 
 /// True when `Arguments` carries at least one keyword name
 /// (`keyword_names_w`).
-pub fn arguments_has_keywords(args: &crate::argument::Arguments) -> bool {
-    !args.keyword_names_slice().is_empty()
+pub fn arguments_has_keywords(args: *mut crate::argument::Arguments) -> bool {
+    !unsafe { (*args).keyword_names_slice().is_empty() }
 }
 
 /// `[w_obj] + arguments_w` for a `PassThroughArguments1` constructor that
@@ -6374,9 +6369,9 @@ pub fn arguments_has_keywords(args: &crate::argument::Arguments) -> bool {
 /// [`passthrough1_call!`](crate::passthrough1_call), which roots it.
 pub fn passthrough1_positional_list(
     w_obj: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    Ok(crate::argument::concat_arrays(&[w_obj], args.args_slice())? as PyObjectRef)
+    Ok(crate::argument::concat_arrays(&[w_obj], unsafe { (*args).args_slice() })? as PyObjectRef)
 }
 
 /// Evaluate `$body` with `$flat` bound to the slice of
@@ -6759,7 +6754,7 @@ fn parse_single_required(
         .collect();
     let arguments =
         crate::rooted_arguments!(crate::argument::Arguments::positional_only(&refreshed_pos)?);
-    arguments.parse_into_scope(
+    unsafe { &*arguments }.parse_into_scope(
         PY_NULL,
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new(fn_name),
@@ -6932,18 +6927,18 @@ crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_min_target, __majit_wrap
 
 crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_max_target, __majit_wrap_builtin_max);
 
-fn builtin_min_args(args: &crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
+fn builtin_min_args(args: *mut crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
     min_max_args(args, false, "min")
 }
 
-fn builtin_max_args(args: &crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
+fn builtin_max_args(args: *mut crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
     min_max_args(args, true, "max")
 }
 
 /// The keyword half of `functional.py min_max`: `key` and `default` out of
 /// the call's keywords, then the positional forms.
 fn min_max_args(
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
     want_max: bool,
     fn_name: &str,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -7255,11 +7250,11 @@ pub fn type_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 /// Keyword path: names stay on `Arguments` (`func__args__`).
 pub fn type_descr_new_args(
     w_typetype: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (ty_slot, args) = crate::root_arguments!(w_typetype, args);
-    let (pos, kwargs) = arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = arguments_pos_and_kwargs(args)?;
     type_descr_new_from(
         pyre_object::gc_roots::shadow_stack_get(ty_slot),
         &pos,
@@ -8475,7 +8470,7 @@ macro_rules! exc_init_args_no_keywords {
         if arguments_has_keywords(args) {
             return Err(exc_no_keywords_error(w_self, $name));
         }
-        $body(w_self, args.arguments_w)
+        $body(w_self, unsafe { &*args }.arguments_w)
     }};
 }
 
@@ -8634,35 +8629,35 @@ fn exc_no_keywords_error(w_self: PyObjectRef, fallback: &str) -> crate::PyError 
 
 pub fn exc_base_exception_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(w_self, args, "BaseException", exc_base_exception_descr_init)
 }
 
 pub fn exc_stop_iteration_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(w_self, args, "StopIteration", exc_stop_iteration_descr_init)
 }
 
 pub fn exc_system_exit_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(w_self, args, "SystemExit", exc_system_exit_descr_init)
 }
 
 pub fn exc_syntax_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(w_self, args, "SyntaxError", exc_syntax_error_descr_init)
 }
 
 pub fn exc_unicode_translate_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(
         w_self,
@@ -8674,7 +8669,7 @@ pub fn exc_unicode_translate_error_init_args(
 
 pub fn exc_unicode_decode_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(
         w_self,
@@ -8686,7 +8681,7 @@ pub fn exc_unicode_decode_error_init_args(
 
 pub fn exc_unicode_encode_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(
         w_self,
@@ -8698,7 +8693,7 @@ pub fn exc_unicode_encode_error_init_args(
 
 pub fn exception_group_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_args_no_keywords!(
         w_self,
@@ -9732,7 +9727,7 @@ exc_descr_init_wrapper!(__majit_wrap_exc_os_error_init, exc_os_error_descr_init)
 
 pub fn exc_os_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     if !os_error_use_init(w_self) {
         return Ok(pyre_object::w_none());
@@ -9742,7 +9737,7 @@ pub fn exc_os_error_init_args(
             crate::typedef::r#type(w_self).map(|p| p.as_ptr()),
         ));
     }
-    exc_os_error_descr_init(w_self, args.arguments_w)
+    exc_os_error_descr_init(w_self, unsafe { (*args).arguments_w })
 }
 
 /// `BaseException___reduce___impl` returns `(cls, args, dict)` whenever
@@ -10137,7 +10132,7 @@ exc_descr_init_wrapper!(
 
 pub fn exc_import_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let (w_self, args_w, kwargs) = exc_init_unpack_pos_and_kwargs(w_self, args)?;
     exc_import_error_init_from(w_self, args_w, kwargs)
@@ -10148,7 +10143,7 @@ pub fn exc_import_error_init_args(
 /// built once from the pinned name/value arrays.
 fn exc_init_unpack_pos_and_kwargs(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<
     (
         PyObjectRef,
@@ -10158,31 +10153,22 @@ fn exc_init_unpack_pos_and_kwargs(
     crate::PyError,
 > {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::pin_roots(&[
-        w_self,
-        args.arguments_w as PyObjectRef,
-        args.keyword_names_w as PyObjectRef,
-        args.keywords_w as PyObjectRef,
-    ]);
+    let self_slot = pyre_object::gc_roots::pin_roots(&[w_self, args as PyObjectRef]);
     let args_slot = self_slot + 1;
-    let kwargs = if args.keyword_names_w.is_null() {
+    let args =
+        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut crate::argument::Arguments;
+    let kwargs = if unsafe { (*args).keyword_names_w.is_null() } {
         None
     } else {
-        let names = unsafe {
-            (*(pyre_object::gc_roots::shadow_stack_get(self_slot + 2)
-                as *mut pyre_object::FixedObjectArray))
-                .as_slice()
-        };
-        let values = unsafe {
-            (*(pyre_object::gc_roots::shadow_stack_get(self_slot + 3)
-                as *mut pyre_object::FixedObjectArray))
-                .as_slice()
-        };
-        fill_kwargs_dict(names, values)?
+        fill_kwargs_dict(unsafe { (*args).keyword_names_slice() }, unsafe {
+            (*args).keywords_slice()
+        })?
     };
+    let args =
+        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut crate::argument::Arguments;
     Ok((
         pyre_object::gc_roots::shadow_stack_get(self_slot),
-        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray,
+        unsafe { (*args).arguments_w },
         kwargs,
     ))
 }
@@ -10293,7 +10279,7 @@ exc_descr_init_wrapper!(__majit_wrap_exc_name_error_init, exc_name_error_descr_i
 
 pub fn exc_name_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let (w_self, args_w, kwargs) = exc_init_unpack_pos_and_kwargs(w_self, args)?;
     exc_name_error_init_from(w_self, args_w, kwargs)
@@ -10367,7 +10353,7 @@ exc_descr_init_wrapper!(
 
 pub fn exc_attribute_error_init_args(
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let (w_self, args_w, kwargs) = exc_init_unpack_pos_and_kwargs(w_self, args)?;
     exc_attribute_error_init_from(w_self, args_w, kwargs)
@@ -10525,13 +10511,13 @@ crate::builtin_wrapper_descriptor!(
 
 pub fn __majit_wrap_exc_os_error_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let use_init = !w_type.is_null() && os_error_type_use_init(w_type);
     if !use_init && arguments_has_keywords(args) {
         return Err(os_error_no_keywords_error(Some(w_type)));
     }
-    exc_os_error_descr_new(w_type, args.arguments_w)
+    exc_os_error_descr_new(w_type, unsafe { (*args).arguments_w })
 }
 
 pub use __majit_wrap_exc_os_error_new as exc_os_error_new;
@@ -10556,13 +10542,13 @@ crate::builtin_wrapper_descriptor!(
 
 pub fn __majit_wrap_exc_file_not_found_error_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let use_init = !w_type.is_null() && os_error_type_use_init(w_type);
     if !use_init && arguments_has_keywords(args) {
         return Err(os_error_no_keywords_error(Some(w_type)));
     }
-    exc_file_not_found_error_descr_new(w_type, args.arguments_w)
+    exc_file_not_found_error_descr_new(w_type, unsafe { (*args).arguments_w })
 }
 
 /// Shared `__new__` allocation for Unicode*Error: layout follows `cls`,
@@ -11152,35 +11138,35 @@ unicode_error_descr_new_gateway!(
 
 pub fn __majit_wrap_exc_unicode_encode_error_descr_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
     // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
     // `unpack` answers `self.arguments_w`. The constructor roots the class
     // and the arguments before its first safepoint.
-    exc_unicode_encode_error(Some(w_type), args.args_slice())
+    exc_unicode_encode_error(Some(w_type), unsafe { &*args }.args_slice())
 }
 
 pub fn __majit_wrap_exc_unicode_decode_error_descr_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
     // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
     // `unpack` answers `self.arguments_w`. The constructor roots the class
     // and the arguments before its first safepoint.
-    exc_unicode_decode_error(Some(w_type), args.args_slice())
+    exc_unicode_decode_error(Some(w_type), unsafe { &*args }.args_slice())
 }
 
 pub fn __majit_wrap_exc_unicode_translate_error_descr_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
     // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
     // `unpack` answers `self.arguments_w`. The constructor roots the class
     // and the arguments before its first safepoint.
-    exc_unicode_translate_error(Some(w_type), args.args_slice())
+    exc_unicode_translate_error(Some(w_type), unsafe { &*args }.args_slice())
 }
 
 /// An exact `int` (or `bool`) whose value is in `Py_ssize_t` range: the bound
@@ -11451,14 +11437,14 @@ macro_rules! exc_new_wrapper {
         paste::paste! {
             pub fn [<$wrapper _args>](
                 w_type: PyObjectRef,
-                args: &crate::argument::Arguments,
+                args: *mut crate::argument::Arguments,
             ) -> Result<PyObjectRef, crate::PyError> {
                 // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
                 // (`# ignore kwds`), then `exc.args_w = args_w`. `unpack`
                 // answers `self.arguments_w` itself, so the exception shares
                 // that list. `$ctor` roots the class and the list before its
                 // first safepoint.
-                $ctor(w_type, args.arguments_w)
+                $ctor(w_type, unsafe { &*args }.arguments_w)
             }
         }
     };
@@ -11481,13 +11467,13 @@ macro_rules! exc_unicode_new_wrapper {
         paste::paste! {
             pub fn [<$wrapper _args>](
                 w_type: PyObjectRef,
-                args: &crate::argument::Arguments,
+                args: *mut crate::argument::Arguments,
             ) -> Result<PyObjectRef, crate::PyError> {
                 // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
                 // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
                 // `unpack` answers `self.arguments_w`; `$ctor` roots the class
                 // and the arguments before its first safepoint.
-                $ctor(Some(w_type), args.args_slice())
+                $ctor(Some(w_type), unsafe { &*args }.args_slice())
             }
         }
     };
@@ -12860,7 +12846,7 @@ pub(crate) fn exception_group_fields(
 /// (`descr_new(space, w_subtype, w_message, w_exceptions)`).
 pub fn exception_group_new_args(
     w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     crate::passthrough1_call!(w_type, args, |flat| exception_group_new(flat))
 }
@@ -14119,7 +14105,7 @@ fn builtin_build_class(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
 
 /// Keyword path: names stay on `Arguments` (`func__args__`).
 fn builtin_build_class_args(
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     crate::call::real_build_class_args(args)
 }
@@ -30585,7 +30571,7 @@ fn builtin_breakpoint(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 
 /// Keyword path: `space.call_args(sys.breakpointhook, __args__)`.
 fn builtin_breakpoint_args(
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
@@ -30596,7 +30582,7 @@ fn builtin_breakpoint_args(
         return Err(crate::PyError::runtime_error("lost sys.breakpointhook"));
     };
     crate::reload_arguments!(args, base);
-    crate::call::call_args(hook, &args)
+    crate::call::call_args(hook, args)
 }
 
 /// `__import__` — PyPy: `_frozen_importlib/interp_import.py:interp___import__`.

@@ -385,10 +385,13 @@ changed since the last green signal, local or CI:
   the bug. Widen to the full gate when the change is cross-cutting (translator
   front end, codewriter, GC rooting protocol, backend ABI, a shared runtime
   helper), and once before opening a PR.
-- **The last CI run on this branch was red.** Before the next push, run every
-  failed job's command locally and see it pass. Use `/apple-container` for an
-  ubuntu-only red. A push that only hopes the red is fixed spends another CI
-  run.
+- **The last CI run on this branch was red.** Before the next push, rerun
+  each failed job's command on macOS first and verify it passes. Use
+  `/apple-container` only for a non-performance test that passes on macOS
+  and fails only on Ubuntu. A skipped or unrun test is not a pass.
+  For performance failures, including timing and ratio gates, rerun on
+  macOS only. A container shares host resources and cannot reproduce the
+  CI runner's timing reliably.
 - **Before every push**, which takes seconds: `cargo fmt --all -- --check` and
   codespell. The `pre-commit` job gates every other CI job. Also make sure the
   tip contains `origin/main` (`git merge-base --is-ancestor origin/main HEAD`).

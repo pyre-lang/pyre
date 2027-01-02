@@ -502,7 +502,7 @@ unsafe fn do_invoke(
             }
         };
     let arguments = pyre_interpreter::rooted_arguments!(arguments);
-    let w_res = match pyre_interpreter::baseobjspace::call_args(roots.get(base + 2), &arguments) {
+    let w_res = match pyre_interpreter::baseobjspace::call_args(roots.get(base + 2), arguments) {
         Ok(result) => result,
         Err(error) => {
             return handle_applevel_exception(roots.get(base), error, ll_res, "");

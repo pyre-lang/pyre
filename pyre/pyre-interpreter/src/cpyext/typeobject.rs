@@ -3677,11 +3677,11 @@ fn classmethod_descr_call(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
 
 fn classmethod_descr_call_args(
     carrier: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (carrier_slot, args) = crate::root_arguments!(carrier, args);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
     classmethod_descr_call_body(
         pyre_object::gc_roots::shadow_stack_get(carrier_slot),
         &pos,
@@ -3721,11 +3721,11 @@ fn method_descr_call(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
 
 fn method_descr_call_args(
     carrier: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let (carrier_slot, args) = crate::root_arguments!(carrier, args);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
     method_descr_call_body(
         pyre_object::gc_roots::shadow_stack_get(carrier_slot),
         &pos,
@@ -4213,10 +4213,10 @@ fn split_call(args: &[PyObjectRef]) -> (Vec<PyObjectRef>, Vec<(PyObjectRef, PyOb
 /// (`argument.py` `_collect_keyword_args` / `w_kwargs_from_args`).
 /// Nothing here collects; the callee roots the pairs it is given.
 fn keyword_pairs_from_arguments(
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Vec<(PyObjectRef, PyObjectRef)> {
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
+    let names = unsafe { &*args }.keyword_names_slice();
+    let values = unsafe { &*args }.keywords_slice();
     names.iter().copied().zip(values.iter().copied()).collect()
 }
 
@@ -4252,10 +4252,10 @@ fn slot_init(slot: *const c_void, args: &[PyObjectRef]) -> Result<PyObjectRef, c
 fn slot_init_args(
     slot: *const c_void,
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let keywords = keyword_pairs_from_arguments(args);
-    slot_init_kw(slot, w_self, args.args_slice(), &keywords)
+    slot_init_kw(slot, w_self, unsafe { &*args }.args_slice(), &keywords)
 }
 
 fn slot_init_kw(
@@ -4301,10 +4301,10 @@ fn slot_call(slot: *const c_void, args: &[PyObjectRef]) -> Result<PyObjectRef, c
 fn slot_call_args(
     slot: *const c_void,
     w_self: PyObjectRef,
-    args: &crate::argument::Arguments,
+    args: *mut crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let keywords = keyword_pairs_from_arguments(args);
-    slot_call_kw(slot, w_self, args.args_slice(), &keywords)
+    slot_call_kw(slot, w_self, unsafe { &*args }.args_slice(), &keywords)
 }
 
 fn slot_call_kw(

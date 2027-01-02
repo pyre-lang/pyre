@@ -1216,7 +1216,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let op2 = baseobjspace::call_args(resop_ty, &kw).unwrap();
+        let op2 = baseobjspace::call_args(resop_ty, kw).unwrap();
         let op2_data = wrapped_op::W_WrappedOp::from_obj(op2).unwrap();
         assert_eq!(unsafe { w_str_get_wtf8(op2_data.w_name) }, "int_sub");
         assert_eq!(op2_data.offset, 4);
@@ -1521,7 +1521,7 @@ mod tests {
             &[w_bool_from(false)],
         )
         .unwrap();
-        baseobjspace::call_args(set_compile, &kw).unwrap();
+        baseobjspace::call_args(set_compile, kw).unwrap();
         assert!(!hooks::wants_compile_ops());
 
         // Clear all hooks.
