@@ -2302,13 +2302,27 @@ fn reject_non_exception_channel_value(
 ///
 /// The hooks run only when the recovered red is the open scope or is on
 /// the unforced EC chain; a garbage red is not dereferenced.
+#[cfg(test)]
 fn leave_resumed_blackhole_frame(
     frame: &majit_metainterp::blackhole::BlackholeInterpreter,
     got_exception: bool,
     w_exitvalue: PyObjectRef,
     run_execute_frame_hooks: bool,
 ) -> PyResult {
-    let recovered = frame.virtualizable_ptr as *mut PyFrame;
+    leave_resumed_blackhole_frame_ptr(
+        frame.virtualizable_ptr as *mut PyFrame,
+        got_exception,
+        w_exitvalue,
+        run_execute_frame_hooks,
+    )
+}
+
+fn leave_resumed_blackhole_frame_ptr(
+    recovered: *mut PyFrame,
+    got_exception: bool,
+    w_exitvalue: PyObjectRef,
+    run_execute_frame_hooks: bool,
+) -> PyResult {
     if recovered.is_null() {
         return Ok(w_exitvalue);
     }
@@ -2643,9 +2657,6 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // another interpreter off the same builder.
     let (driver, driver_vinfo) = crate::eval::driver_pair();
     let staticdata = std::sync::Arc::clone(&driver.shared_meta().staticdata);
-    let release_bh_rd = |bh: Box<majit_metainterp::blackhole::BlackholeInterpreter>| {
-        staticdata.blackholeinterpbuilder.lock().release_interp(bh);
-    };
 
     // `resume.py` `blackhole_from_resumedata` indexes `jitcodes[jitcode_pos]`,
     // the list `blackhole.py` `resume_in_blackhole` passes
@@ -2944,105 +2955,72 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // blackhole.py resume_in_blackhole:
     //   current_exc = _prepare_resume_from_failure(guard_opnum, deadframe)
     //   _run_forever(blackholeinterp, current_exc)
-    // `_prepare_resume_from_failure` is `cpu.grab_exc_value(deadframe)`; the
-    // live exception is that grab (`guard_exc` / `GuardExcRoot`), not the
-    // TLS twin. Compiled `GUARD_EXCEPTION` resets only the backend cells,
-    // so the helper zeros `BH_LAST_EXC_VALUE` here.
-    // `_resume_mainloop` prologue (blackhole.py): when the guard
-    // failure carries a pending exception (GUARD_NO_EXCEPTION /
-    // GUARD_EXCEPTION / GUARD_NOT_FORCED → `cpu.grab_exc_value(deadframe)`),
-    // hand it to the resumed frame before running any bytecode so an
-    // exception guard unwinds to its `catch_exception` handler instead of
-    // resuming the no-exception path. `_run_forever` re-offers the exception
-    // to each caller in turn (resume_mainloop returns the unhandled exc, the
-    // loop advances to nextblackholeinterp), so walk the chain here.
-    let current_exc =
-        majit_metainterp::blackhole::BlackholeInterpreter::prepare_resume_from_failure(guard_exc);
-    if current_exc != 0 {
-        loop {
-            // `leave_resumed_blackhole_frame` can collect; the park
-            // holds the exception's forwarded address, `guard_exc` the
-            // pre-move copy.
-            let guard_exc = guard_exc_root.get();
-            if bh.handle_exception_in_frame(guard_exc) {
-                // Handler found in this frame; `position` now points at it.
-                // Fall through to the run loop to execute the handler.
-                break;
-            }
-            // blackhole.py no handler here → propagate to the caller.
-            let next = bh.nextblackholeinterp.take();
-            let jitcode_index = bh.jitcode.try_index().map(|v| v as i32);
-            let last_opcode_position = bh.last_opcode_position;
-            let run_hooks = next.is_some() || terminal_owns_execute_frame_hooks;
-            if let Err(err) =
-                leave_resumed_blackhole_frame(&bh, true, pyre_object::w_none(), run_hooks)
-            {
-                majit_metainterp::blackhole::GUARD_EXC_VALUE
-                    .with(|c| c.set(error_carrier_for_publication(err) as i64));
-            }
-            release_bh_rd(bh);
-            match next {
-                Some(caller) => {
-                    // `blackhole.py _run_forever` records nothing and
-                    // passes `current_exc` to `nextblackholeinterp`.
-                    bh = caller;
-                }
-                None => {
-                    // blackhole.py:1629 bottommost frame, unhandled →
-                    // raise ExitFrameWithExceptionRef(exc).
-                    // `pyopcode.py handle_operation_error` is the single
-                    // traceback attach; leftover of `raise/r` just reraise.
-                    let err = exit_frame_exception_ref(
-                        guard_exc_root.get(),
-                        "guard_exc propagation",
-                        || {
-                            format!(
-                                "jitcode={jitcode_index:?} \
-                                 last_opcode_position={last_opcode_position}"
-                            )
-                        },
-                    );
-                    // `guard_exc` is now owned by the typed
-                    // `ExitFrameWithExceptionRef` result. A can-raise
-                    // residual helper published the same value to both the
-                    // backend exception cell and pyre's blackhole adapter;
-                    // the guard supplied the former as `guard_exc`, so the
-                    // latter must be consumed at this terminal handoff.
-                    // RPython has only the deadframe/exception-result
-                    // transfer here, not a second TLS owner.
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
-                    return BlackholeResult::ExitFrameWithExceptionRef(err);
-                }
-            }
-        }
+    // Root the bottommost frame's virtualizable pointer across the forward run
+    // so terminal exit hooks and the ContinueRunningNormally fallback see the
+    // forwarded address after any minor collection inside `resume_in_blackhole`.
+    let mut bottom = &*bh;
+    while let Some(next) = bottom.nextblackholeinterp.as_deref() {
+        bottom = next;
     }
+    let bottom_frame_ptr = bottom.virtualizable_ptr;
+    let bottom_roots = pyre_object::gc_roots::push_roots();
+    let bottom_frame_slot = bottom_roots.pin_roots(&[bottom_frame_ptr as PyObjectRef]);
 
-    // `BH_LAST_EXC_VALUE` stands in for the blackhole interpreter's
-    // `exception_last_value` (`blackhole.py`). `resume_in_blackhole` starts
-    // the chain with the only exception `_prepare_resume_from_failure`
-    // (`cpu.grab_exc_value(deadframe)`) returns, which a non-exception guard
-    // leaves null (`pyjitpl.py` `_prepare_exception_resumption`). The backend
-    // cell is the CPU's exception state (`_store_exception`) and is not the
-    // blackhole's; it is left as is. A `StopIteration` an inner generator
-    // call published and compiled `FOR_ITER` already matched would otherwise
-    // be re-raised by `bhimpl_abort_permanent` and reported by `generator.py`
-    // `_leak_stopiteration`.
-    if guard_exc == 0 {
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
-    }
+    // Non-bottommost levels own `execute_frame`'s hooks directly; the
+    // bottommost level is handled after `resume_in_blackhole` returns using
+    // the exact `JitException` outcome and `terminal_owns_execute_frame_hooks`.
+    let on_leave_level =
+        |frame_ptr: i64, exit: majit_metainterp::blackhole::LevelExit| -> Option<i64> {
+            if frame_ptr == 0 {
+                return None;
+            }
+            let bottom_ptr = bottom_roots.get(bottom_frame_slot) as i64;
+            if frame_ptr == bottom_ptr {
+                return None;
+            }
+            let (got_exception, w_exitvalue) = match exit {
+                majit_metainterp::blackhole::LevelExit::Return(word) => (
+                    false,
+                    if word != 0 {
+                        word as PyObjectRef
+                    } else {
+                        pyre_object::w_none()
+                    },
+                ),
+                majit_metainterp::blackhole::LevelExit::Exception => (true, pyre_object::w_none()),
+            };
+            match leave_resumed_blackhole_frame_ptr(
+                frame_ptr as *mut PyFrame,
+                got_exception,
+                w_exitvalue,
+                true,
+            ) {
+                Ok(_) => None,
+                Err(err) => Some(error_carrier_for_publication(err) as i64),
+            }
+        };
 
-    // blackhole.py _run_forever parity.
-    loop {
-        // `_resume_mainloop` can hand an unhandled exception to a suspended
-        // caller by setting `got_exception` below. Propagate that state before
-        // dispatching the caller: its current position is the normal post-call
-        // continuation and the call result is deliberately garbage on raise.
-        // Running even one opcode first consumes that garbage as a successful
-        // return and replaces the real exception with a secondary TypeError.
-        let run_outcome = (!bh.got_exception).then(|| bh.run());
-        if let Some(majit_metainterp::blackhole::BhRunOutcome::ContinueRunningNormally(args)) =
-            run_outcome
-        {
+    // Nothing allocates between releasing `guard_exc_root` and
+    // `run_forever_with_portal` storing `bh.pending_exc = current_exc`, which
+    // is rooted in `BH_INTERP_ROOTS`.
+    let deadframe_exc = guard_exc_root.get();
+    drop(guard_exc_root);
+
+    let mut builder =
+        majit_metainterp::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
+    let mut terminal_image: Option<Box<majit_metainterp::blackhole::BlackholeTerminalImage>> = None;
+    let outcome = majit_metainterp::blackhole::resume_in_blackhole(
+        &mut builder,
+        bh,
+        deadframe_exc,
+        None,
+        Some(&on_leave_level),
+        Some(&mut terminal_image),
+    );
+
+    use majit_metainterp::jitexc::JitException;
+    match outcome {
+        JitException::ContinueRunningNormally(args) => {
             // `bhimpl_jit_merge_point` raises ContinueRunningNormally on the
             // outermost frame.  Upstream `blackhole.py cleanup_registers`
             // drops `exception_last_value` with that interpreter, so
@@ -3055,7 +3033,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             // consumed one.  Drop them here (`clear_residual_call_exception`);
             // do not raise or deliver them.
             clear_residual_call_exception();
-            let frame_ptr = bh.virtualizable_ptr as *mut PyFrame;
+            let frame_ptr = bottom_roots.get(bottom_frame_slot) as *mut PyFrame;
 
             let mut red_ref: Vec<PyObjectRef> =
                 args.red_ref.iter().map(|&v| v as PyObjectRef).collect();
@@ -3067,7 +3045,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             if !novable && red_ref.is_empty() {
                 red_ref.push(frame_ptr as PyObjectRef);
             }
-            return BlackholeResult::ContinueRunningNormally {
+            BlackholeResult::ContinueRunningNormally {
                 green_int: args.green_int,
                 green_ref: args.green_ref.iter().map(|&v| v as PyObjectRef).collect(),
                 green_float: args
@@ -3080,20 +3058,33 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                 red_float: args
                     .red_float
                     .iter()
-                    .map(|&v| f64::from_bits(v as u64))
+                    .map(|f| f64::from_bits(*f as u64))
                     .collect(),
-            };
+            }
         }
-        if !bh.got_exception && bh.aborted {
-            if bh.abort_permanent_bail {
-                release_bh_rd(bh);
+        JitException::BailToInterpreter => {
+            if terminal_image
+                .as_ref()
+                .is_some_and(|img| img.abort_permanent_bail)
+            {
                 return BlackholeResult::BailToInterpreter;
             }
-            let position = bh.position;
-            let last_opcode_position = bh.last_opcode_position;
-            let bail_residual = bh.bail_residual.clone();
-            let jitcode_name = bh.jitcode.name().to_string();
-            release_bh_rd(bh);
+            let (position, last_opcode_position, bail_residual, jitcode_name) =
+                if let Some(img) = terminal_image.as_ref() {
+                    let name = i32::try_from(img.jitcode_index)
+                        .ok()
+                        .and_then(pyre_jit_trace::state::pyjitcode_for_jitcode_index)
+                        .map(|pjc| pjc.jitcode.name().to_string())
+                        .unwrap_or_else(|| "<unknown>".to_string());
+                    (
+                        img.position,
+                        img.last_opcode_position,
+                        img.bail_residual.clone(),
+                        name,
+                    )
+                } else {
+                    (0, 0, None, "<unknown>".to_string())
+                };
             panic!(
                 "blackhole_resume_via_rd_numb: canonical blackhole aborted at \
                  position {position} (last opcode {last_opcode_position}) \
@@ -3102,233 +3093,137 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                  remaining body names an fnaddr with no callable address"
             );
         }
-        if bh.got_exception {
-            // `run()` brackets `exception_last_value` with `push_bh_regs` and
-            // pops that bracket on return, so from here the propagating
-            // exception lives only in a Rust local — and this block
-            // allocates: `leave_resumed_blackhole_frame` and the caller's
-            // `handle_exception_in_frame` → `route_to_catch`.  The
-            // exception is a nursery object (`w_exception_new_empty` →
-            // `alloc_exception_nursery`, `malloc_fixedsize` →
-            // `collect_and_reserve`), so that allocation moves it.  An
-            // unrooted local keeps the pre-move address, which is what
-            // hands `exit_frame_exception_ref` a mapped object of the
-            // wrong class.
-            // `blackhole.py _run_forever` keeps every interp in the chain
-            // — and with it `exception_last_value` — transitively traced for
-            // its whole life; root the value across the equivalent window.
-            let _exc_roots = pyre_object::gc_roots::push_roots();
-            let mut exc_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(bh.exception_last_value as PyObjectRef);
-            let exc_value = pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
-            let next = bh.nextblackholeinterp.take();
-            // Same `push_roots` / `pop_roots` window as the exception:
-            // `leave_resumed_blackhole_frame` collects, so the frame lives
-            // in a rooted slot rather than a copied `virtualizable_ptr`.
-            let frame_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(bh.virtualizable_ptr as PyObjectRef);
-            let jitcode_index = bh.jitcode.try_index().map(|v| v as i32);
-            let last_opcode_position = bh.last_opcode_position;
-            let bh_entry_position = bh.entry_position;
-            let bh_opcode_at = bh.jitcode.code.get(last_opcode_position).copied();
-            let bh_jitcode_name = bh.jitcode.name().to_string();
-            // For `BC_RAISE` (`raise/r`) the following byte is the register the
-            // exception was read out of, so record which slot of which bank
-            // produced the value.
-            let bh_raise_reg = bh.jitcode.code.get(last_opcode_position + 1).copied();
-            let bh_regs_r_len = bh.registers_r.len();
-            // A copy, not a probe: a ref register may hold a raw non-object
-            // word (a force token, an erased unboxed buffer), so anything that
-            // dereferences these belongs on the failure path only.
-            //
-            // The copy has to be taken here because `release_bh_rd` below ends
-            // the borrow before the diagnostic closure runs, but it is only
-            // ever read when `exit_frame_exception_ref` rejects the value, so
-            // the same screen decides whether to pay for it. A move between
-            // here and the closure does not change the answer: the class of the
-            // propagating value is what is being screened.
-            let bh_regs_r = if unsafe {
-                pyre_object::interp_exceptions::w_exception_kind_checked(exc_value as PyObjectRef)
+        JitException::ExitFrameWithExceptionRef(exc_ref) => {
+            // `leave_resumed_blackhole_frame_ptr` can collect; root the
+            // propagating exception across the terminal hooks.
+            let exc_roots = pyre_object::gc_roots::push_roots();
+            let mut exc_slot = exc_roots.pin_roots(&[exc_ref.0 as PyObjectRef]);
+            if terminal_owns_execute_frame_hooks {
+                if let Err(err) = leave_resumed_blackhole_frame_ptr(
+                    bottom_roots.get(bottom_frame_slot) as *mut PyFrame,
+                    true,
+                    pyre_object::w_none(),
+                    true,
+                ) {
+                    exc_slot = exc_roots.pin_roots(&[error_carrier_for_publication(err)]);
+                }
             }
-            .is_none()
-            {
-                bh.registers_r.clone()
-            } else {
-                Vec::new()
-            };
-            let bh_code_window: Vec<u8> = bh
-                .jitcode
-                .code
-                .get(last_opcode_position.saturating_sub(10)..=last_opcode_position + 1)
-                .unwrap_or(&[])
-                .to_vec();
-            // `blackhole.py _run_forever` records nothing: leftover of
-            // `raise/r` just reraise, and `handle_operation_error` in the
-            // portal jitcode is the single attach.
-            bh.virtualizable_ptr = pyre_object::gc_roots::shadow_stack_get(frame_slot) as i64;
-            let run_hooks = next.is_some() || terminal_owns_execute_frame_hooks;
-            if let Err(err) =
-                leave_resumed_blackhole_frame(&bh, true, pyre_object::w_none(), run_hooks)
-            {
-                exc_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(error_carrier_for_publication(err));
-            }
-            release_bh_rd(bh);
-            // Re-read through the pin: `leave_resumed_blackhole_frame` is
-            // an allocation point, so the pinned slot — not the stale
-            // local — is the live value from here on.
-            let exc_value = pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
-            let Some(mut caller_bh) = next else {
-                let err =
-                    exit_frame_exception_ref(exc_value, "blackhole exception propagation", || {
+            let exc_value = exc_roots.get(exc_slot) as i64;
+            let err =
+                exit_frame_exception_ref(exc_value, "blackhole exception propagation", || {
+                    if let Some(img) = terminal_image.as_ref() {
+                        let jitcode_index = i32::try_from(img.jitcode_index).ok();
+                        let pjc = jitcode_index
+                            .and_then(pyre_jit_trace::state::pyjitcode_for_jitcode_index);
+                        let bh_jitcode_name = pjc
+                            .as_ref()
+                            .map(|p| p.jitcode.name().to_string())
+                            .unwrap_or_else(|| "<unknown>".to_string());
+                        let (bh_opcode_at, bh_raise_reg) = pjc
+                            .as_ref()
+                            .map(|p| {
+                                (
+                                    p.jitcode.code.get(img.last_opcode_position).copied(),
+                                    p.jitcode.code.get(img.last_opcode_position + 1).copied(),
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        let py_pc = jitcode_index.and_then(|index| {
+                            pyre_jit_trace::py_coord::containing_py_pc_for_jitcode_pc_public(
+                                index,
+                                img.last_opcode_position as i32,
+                            )
+                        });
+                        // Format raw bank words without dereferencing:
+                        // `leave_resumed_blackhole_frame_ptr` may have moved
+                        // nursery objects since the terminal image was taken.
                         format!(
                             "jitcode={jitcode_index:?} name={bh_jitcode_name} \
-                             entry_position={bh_entry_position} \
-                             last_opcode_position={last_opcode_position} opcode={:?} \
-                             operand_reg={bh_raise_reg:?} registers_r.len={bh_regs_r_len} \
-                             regs_holding_exception={:?} \
-                             code[-10..]={bh_code_window:?} \
-                             guard_exc={guard_exc:x} py_pc={:?} entry_py_pc={:?} \
+                             last_opcode_position={} opcode={bh_opcode_at:?} \
+                             operand_reg={bh_raise_reg:?} registers_r.len={} \
+                             guard_exc={guard_exc:x} py_pc={py_pc:?} \
                              deadframe={deadframe_debug} \
-                             registers_r={bh_regs_r:x?}",
-                            bh_opcode_at,
-                            // Which ref registers hold a real
-                            // `W_BaseException`: a hit in a slot other than
-                            // `operand_reg` means the operand index is wrong,
-                            // no hit anywhere means the bank never received
-                            // the exception.
-                            bh_regs_r
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, v)| unsafe {
-                                    pyre_object::interp_exceptions::w_exception_kind_checked(
-                                        **v as PyObjectRef,
-                                    )
-                                    .is_some()
-                                })
-                                .map(|(i, _)| i)
-                                .collect::<Vec<_>>(),
-                            jitcode_index.and_then(|index| {
-                                pyre_jit_trace::py_coord::containing_py_pc_for_jitcode_pc_public(
-                                    index,
-                                    last_opcode_position as i32,
-                                )
-                            }),
-                            jitcode_index.and_then(|index| {
-                                pyre_jit_trace::py_coord::containing_py_pc_for_jitcode_pc_public(
-                                    index,
-                                    bh_entry_position as i32,
-                                )
-                            }),
+                             registers_r={:x?}",
+                            img.last_opcode_position,
+                            img.registers_r.len(),
+                            img.registers_r,
                         )
-                    });
-                // `attach_tb` stays true on the way out. This frame's node
-                // was attached in the portal jitcode; `handle_exception`
-                // clears the flag once a frame is done with it. Clearing
-                // it here hands the suppression one frame further: the
-                // compiled frame never runs `handle_exception` itself, so
-                // the interpreter caller would drop its own node.
-                //
-                // A residual helper can publish a raise to both exception
-                // channels.  Blackhole propagation has consumed its own
-                // channel into `ExitFrameWithExceptionRef`; keep the backend
-                // cell in sync before the outer interpreter receives it.
-                drain_backend_jit_exc();
-                return BlackholeResult::ExitFrameWithExceptionRef(err);
+                    } else {
+                        format!("guard_exc={guard_exc:x} deadframe={deadframe_debug}")
+                    }
+                });
+            // `attach_tb` stays true on the way out. This frame's node
+            // was attached in the portal jitcode; `handle_exception`
+            // clears the flag once a frame is done with it. Clearing
+            // it here hands the suppression one frame further: the
+            // compiled frame never runs `handle_exception` itself, so
+            // the interpreter caller would drop its own node.
+            //
+            // A residual helper can publish a raise to both exception
+            // channels.  Blackhole propagation has consumed its own
+            // channel into `ExitFrameWithExceptionRef`; keep the backend
+            // cell in sync before the outer interpreter receives it.
+            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
+            drain_backend_jit_exc();
+            BlackholeResult::ExitFrameWithExceptionRef(err)
+        }
+        JitException::DoneWithThisFrameVoid
+        | JitException::DoneWithThisFrameInt(_)
+        | JitException::DoneWithThisFrameRef(_)
+        | JitException::DoneWithThisFrameFloat(_) => {
+            let w_exitvalue = match outcome {
+                JitException::DoneWithThisFrameRef(r) => r.0 as PyObjectRef,
+                _ => pyre_object::w_none(),
             };
-            caller_bh.last_opcode_position = caller_bh.position;
-            if caller_bh.handle_exception_in_frame(exc_value) {
-                bh = caller_bh;
-                continue;
-            }
-            // `leave_resumed_blackhole_frame` can collect; take the pinned
-            // value again for the store.
-            caller_bh.exception_last_value =
-                pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
-            caller_bh.got_exception = true;
-            bh = caller_bh;
-            continue;
-        }
-
-        // blackhole.py:1632-1644: pass return value to caller by _return_type.
-        // `execute_frame`'s exit hooks run on the callee before the caller
-        // sees the value (`return_trace` then `leave`).
-        use majit_metainterp::blackhole::BhReturnType;
-        let rt = bh.return_type;
-        let next = bh.nextblackholeinterp.take();
-        let caller = next;
-        let w_exitvalue = if matches!(rt, BhReturnType::Ref) {
-            bh.get_tmpreg_r() as PyObjectRef
-        } else {
-            pyre_object::w_none()
-        };
-        let roots = pyre_object::gc_roots::push_roots();
-        if matches!(rt, BhReturnType::Ref) {
-            let _ = roots.pin_root(w_exitvalue);
-        }
-        // `leave_resumed_blackhole_frame` collects (`return_trace` / `leave`
-        // / caller vref). Root the frame beside `w_exitvalue` and reload
-        // `virtualizable_ptr` so leave's copy is the forwarded address
-        // (`shadowstack.py` `push_roots` / `pop_roots`).
-        let frame_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(bh.virtualizable_ptr as PyObjectRef);
-        let w_exitvalue = if matches!(rt, BhReturnType::Ref) {
-            roots.get(roots.base())
-        } else {
-            w_exitvalue
-        };
-        bh.virtualizable_ptr = roots.get(frame_slot) as i64;
-        let run_hooks = caller.is_some() || terminal_owns_execute_frame_hooks;
-        match leave_resumed_blackhole_frame(&bh, false, w_exitvalue, run_hooks) {
-            Ok(live) => {
-                if caller.is_none() {
-                    // blackhole.py _done_with_this_frame
-                    let result = match rt {
-                        BhReturnType::Void => BlackholeResult::DoneWithThisFrameVoid,
-                        BhReturnType::Int => {
-                            BlackholeResult::DoneWithThisFrameInt(bh.get_tmpreg_i())
+            if terminal_owns_execute_frame_hooks {
+                match leave_resumed_blackhole_frame_ptr(
+                    bottom_roots.get(bottom_frame_slot) as *mut PyFrame,
+                    false,
+                    w_exitvalue,
+                    true,
+                ) {
+                    Ok(live) => match outcome {
+                        JitException::DoneWithThisFrameVoid => {
+                            BlackholeResult::DoneWithThisFrameVoid
                         }
-                        BhReturnType::Ref => BlackholeResult::DoneWithThisFrameRef(live),
-                        BhReturnType::Float => BlackholeResult::DoneWithThisFrameFloat(
-                            f64::from_bits(bh.get_tmpreg_f() as u64),
-                        ),
-                    };
-                    release_bh_rd(bh);
-                    return result;
+                        JitException::DoneWithThisFrameInt(v) => {
+                            BlackholeResult::DoneWithThisFrameInt(v)
+                        }
+                        JitException::DoneWithThisFrameRef(_) => {
+                            BlackholeResult::DoneWithThisFrameRef(live)
+                        }
+                        JitException::DoneWithThisFrameFloat(f) => {
+                            BlackholeResult::DoneWithThisFrameFloat(f)
+                        }
+                        _ => unreachable!(),
+                    },
+                    Err(err) => {
+                        let err_roots = pyre_object::gc_roots::push_roots();
+                        let err_slot = err_roots.pin_roots(&[error_carrier_for_publication(err)]);
+                        drain_backend_jit_exc();
+                        // The interpreter takes this error. `pyopcode.py
+                        // handle_asynchronous_error`: the low-level MemoryError
+                        // becomes a fresh `OperationError(w_MemoryError,
+                        // w_None)`; an ordinary carrier is the same object.
+                        BlackholeResult::ExitFrameWithExceptionRef(
+                            pyre_interpreter::pyerror_from_rpyexc_value(err_roots.get(err_slot)),
+                        )
+                    }
                 }
-                let mut caller_bh = caller.unwrap();
-                match rt {
-                    BhReturnType::Int => caller_bh.setup_return_value_i(bh.get_tmpreg_i()),
-                    BhReturnType::Ref => caller_bh.setup_return_value_r(live as i64),
-                    BhReturnType::Float => caller_bh.setup_return_value_f(bh.get_tmpreg_f()),
-                    BhReturnType::Void => {}
+            } else {
+                match outcome {
+                    JitException::DoneWithThisFrameVoid => BlackholeResult::DoneWithThisFrameVoid,
+                    JitException::DoneWithThisFrameInt(v) => {
+                        BlackholeResult::DoneWithThisFrameInt(v)
+                    }
+                    JitException::DoneWithThisFrameRef(r) => {
+                        BlackholeResult::DoneWithThisFrameRef(r.0 as PyObjectRef)
+                    }
+                    JitException::DoneWithThisFrameFloat(f) => {
+                        BlackholeResult::DoneWithThisFrameFloat(f)
+                    }
+                    _ => unreachable!(),
                 }
-                release_bh_rd(bh);
-                bh = caller_bh;
-            }
-            Err(err) => {
-                let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = roots.pin_root(error_carrier_for_publication(err.clone()));
-                let exc_value = roots.get(exc_slot) as i64;
-                release_bh_rd(bh);
-                let Some(mut caller_bh) = caller else {
-                    drain_backend_jit_exc();
-                    // The interpreter takes this error. `pyopcode.py
-                    // handle_asynchronous_error`: the low-level MemoryError
-                    // becomes a fresh `OperationError(w_MemoryError,
-                    // w_None)`; an ordinary carrier is the same object.
-                    return BlackholeResult::ExitFrameWithExceptionRef(
-                        pyre_interpreter::pyerror_from_rpyexc_value(roots.get(exc_slot)),
-                    );
-                };
-                caller_bh.last_opcode_position = caller_bh.position;
-                if caller_bh.handle_exception_in_frame(exc_value) {
-                    bh = caller_bh;
-                    continue;
-                }
-                caller_bh.exception_last_value = roots.get(exc_slot) as i64;
-                caller_bh.got_exception = true;
-                bh = caller_bh;
             }
         }
     }
