@@ -18747,7 +18747,7 @@ pub(crate) fn exception_fset_context(
         "::",
         stringify!(exception_fset_context)
     ));
-    crate::baseobjspace::exception_attr_set(w_obj, "__context__", w_value)
+    crate::baseobjspace::descr_setcontext(w_obj, w_value)
 }
 
 crate::getset_accessor_descriptor!(

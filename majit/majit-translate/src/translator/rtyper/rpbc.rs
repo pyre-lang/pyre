@@ -10254,6 +10254,43 @@ mod pbc_repr_tests {
         assert!(matches!(c.value, ConstValue::LLPtr(_)));
     }
 
+    #[test]
+    fn nullable_function_pbc_compares_with_option_fn_null_in_its_own_repr() {
+        use crate::translator::rtyper::pairtype::pair_rtype_is_;
+        let (ann, rtyper) = initialized_rtyper();
+        let family = SomeValue::PBC(SomePBC::new(
+            vec![function_entry(&ann.bookkeeper, "f")],
+            true,
+        ));
+        let mut ty = crate::annotator::model::s_str0();
+        ty.set_const_box(Constant::new(ConstValue::byte_str(
+            "Option<fn(i64) -> i64>",
+        )));
+        let null = crate::annotator::builtin::fn_null_constant(
+            &ann.bookkeeper,
+            &[Some(ty)],
+            &Default::default(),
+        )
+        .unwrap();
+        for (left, right) in [(&family, &null), (&null, &family)] {
+            let r1 = rtyper.getrepr(left).unwrap();
+            let r2 = rtyper.getrepr(right).unwrap();
+            let hop = is_hop(
+                &rtyper,
+                typed_value(r1.lowleveltype().clone()),
+                typed_value(r2.lowleveltype().clone()),
+                r1.clone(),
+                r2.clone(),
+            );
+            *hop.args_s.borrow_mut() = vec![left.clone(), right.clone()];
+            pair_rtype_is_(r1.as_ref(), r2.as_ref(), &hop)
+                .unwrap()
+                .unwrap();
+            let ops = hop.llops.borrow();
+            assert_eq!(ops.ops.last().unwrap().opname, "ptr_iszero");
+        }
+    }
+
     /// `pairtype(Repr, Repr).rtype_is_` on two `MultipleFrozenPBCRepr`
     /// values of the same Ptr type emits `ptr_eq`.
     #[test]

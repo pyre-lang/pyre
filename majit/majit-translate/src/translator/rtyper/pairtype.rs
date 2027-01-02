@@ -1343,6 +1343,23 @@ pub fn pair_rtype_ge(r1: &dyn Repr, r2: &dyn Repr, hop: &HighLevelOp) -> RTypeRe
     pair_rtype_op(r1, r2, hop, "ge")
 }
 
+/// MIR spells the absent arm of Option<fn> as a typed null. Once the
+/// annotator has found a function family, its absent member is None
+/// (classdesc.py InstanceSource.s_get_value). Compare it with the family's
+/// own representation via rnone.py rtype_is_None, including a family with
+/// no call table (rpbc.py SomePBC.rtyper_makerepr).
+fn is_function_pbc_none_test(
+    family: &crate::annotator::model::SomeValue,
+    null: &crate::annotator::model::SomeValue,
+) -> bool {
+    use super::lltypesystem::lltype::PtrTarget;
+    use crate::annotator::model::{DescKind, SomeValue};
+    matches!(family, SomeValue::PBC(pbc) if pbc.can_be_none
+        && matches!(pbc.get_kind(), Ok(DescKind::Function | DescKind::Memo)))
+        && matches!(null, SomeValue::Ptr(p) if matches!(p.ll_ptrtype.TO, PtrTarget::Func(_)))
+        && matches!(null.const_(), Some(ConstValue::LLPtr(ptr)) if !ptr.nonzero())
+}
+
 /// RPython `pair(r1, r2).rtype_is_(hop)` (pairtype.py + rnone.py,
 /// 61-64 + rfloat.py `rtype_is_ = rtype_eq`).
 ///
@@ -1350,6 +1367,14 @@ pub fn pair_rtype_ge(r1: &dyn Repr, r2: &dyn Repr, hop: &HighLevelOp) -> RTypeRe
 /// defaults to 0 upstream for the first-arg side and 1 for the
 /// second-arg side; the caller picks based on which pair matched.
 pub fn pair_rtype_is_(r1: &dyn Repr, r2: &dyn Repr, hop: &HighLevelOp) -> RTypeResult {
+    if let [left, right] = hop.args_s.borrow().as_slice() {
+        if is_function_pbc_none_test(left, right) {
+            return super::rnone::pair_any_none_rtype_is_(r1, r2, hop);
+        }
+        if is_function_pbc_none_test(right, left) {
+            return super::rnone::pair_none_any_rtype_is_(r1, r2, hop);
+        }
+    }
     let c1 = r1.repr_class_id();
     let c2 = r2.repr_class_id();
     for (b1, b2) in pair_mro(c1, c2) {
