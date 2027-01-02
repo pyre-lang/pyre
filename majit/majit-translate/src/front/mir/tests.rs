@@ -32466,6 +32466,16 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
             ],
         )
     };
+    let entry_loop = mk_fn(
+        68,
+        "entry_loop_reassigned_borrow",
+        vec![
+            block(vec![], switch.clone()),
+            block(vec![], goto(0)),
+            block(vec![borrow(b.clone()), borrow(a.clone())], consume_r(3)),
+            return_a.clone(),
+        ],
+    );
     let call_predecessor = predecessor(1, "predecessor_borrow", block(vec![], consume_r(3)));
     let args_predecessor = predecessor(
         2,
@@ -33667,7 +33677,8 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 merged_read_then_replace_result,
                 merged_read_then_identity_result,
                 merged_read_then_payload_store,
-                identity_decl
+                identity_decl,
+                entry_loop
             ],
             "trait_decls": [
                 fixture_gctype_trait_decl(),
@@ -33710,13 +33721,21 @@ fn assert_arm_returns_the_copied_out_cell_value(
     cond: bool,
     is_call: fn(&CallTarget) -> bool,
 ) {
-    let ops = graph_ops(graph);
     let arm = graph
         .block(graph.startblock)
         .exits
         .iter()
         .find(|link| link.exitcase == Some(crate::model::ExitCase::Bool(cond)))
         .expect("the switch has the requested arm");
+    assert_path_copies_out(graph, arm, is_call);
+}
+
+fn assert_path_copies_out(
+    graph: &FunctionGraph,
+    arm: &crate::model::Link,
+    is_call: fn(&CallTarget) -> bool,
+) {
+    let ops = graph_ops(graph);
     let (links, returned) = returned_value_on_path(graph, arm);
     let arm_ops: Vec<_> = links[..links.len() - 1]
         .iter()
@@ -33822,6 +33841,30 @@ fn gc_mut_ref_call_merged_borrow_of_two_locals_passes_the_merged_cell() {
         2,
         MergedGcCellUse::Consume,
     );
+}
+
+/// The loop enters bb0 again. On exit only the second assignment reaches consume.
+#[test]
+fn entry_loop_reassigned_borrow_copies_back_to_the_last_referent() {
+    let llbc = gc_mut_ref_borrow_referent_fixture();
+    let name = "entry_loop_reassigned_borrow";
+    let graph = crate::test_support::lower_function(&llbc, name).expect("r borrows a");
+    let start = graph.block(graph.startblock);
+    assert_eq!(start.inputargs.len(), 6);
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.exits)
+            .all(|link| link.target != graph.startblock)
+    );
+    let header = graph.block(start.exits[0].target);
+    let arm = header
+        .exits
+        .iter()
+        .find(|link| link.exitcase == Some(crate::model::ExitCase::Bool(false)))
+        .expect("loop exit");
+    assert_path_copies_out(&graph, arm, is_consume_call);
 }
 
 /// `r = &mut a; if cond { r = &mut b; return b }; consume(r); return a`.

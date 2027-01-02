@@ -4393,9 +4393,8 @@ impl<'a> Lowering<'a> {
     /// (`FlowContext.build_flow` / `pendingblocks`), so there is no orphan
     /// cleanup chain to stub.  bb0 (the startblock) keeps its
     /// `OpKind::Input`-paired parameter inputargs untouched — the
-    /// opcode-dispatch arm extractor depends on that shape — so a
-    /// back-edge into bb0 (which would demand reseeding the parameter
-    /// slots as phis) declines to the monotonic fallback.
+    /// opcode-dispatch arm extractor depends on that shape. The caller
+    /// splits an entry loop off bb0 before constructing the lowering.
     pub(in crate::front::mir) fn lower_framestate(
         &mut self,
         loop_headers: &[bool],
@@ -4439,13 +4438,10 @@ impl<'a> Lowering<'a> {
         if n == 0 {
             return Ok(());
         }
-        // A back-edge into bb0 would force the parameter slots to become
-        // phis, but bb0 must keep its `OpKind::Input`-paired parameter
-        // inputargs (the opcode-dispatch arm extractor depends on that
-        // shape).  Decline such bodies to the monotonic fallback.
+        // Direct callers must also supply a separate start block.
         if loop_headers.first().copied().unwrap_or(false) {
             return Err(LowerError::Unsupported(
-                "framestate: back-edge into startblock bb0 — declines to monotonic".to_string(),
+                "framestate: back-edge into startblock bb0".to_string(),
             ));
         }
         let rpo = self.model_rpo();

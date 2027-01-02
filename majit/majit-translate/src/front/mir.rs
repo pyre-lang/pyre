@@ -15071,7 +15071,8 @@ fn lower_unstructured_body(
         Ok(())
     };
     let constructed = std::cell::Cell::new(false);
-    let mut new_lowering = || -> Result<Lowering<'_>, LowerError> {
+    let split;
+    let new_lowering = |u| -> Result<Lowering<'_>, LowerError> {
         let mut lo = Lowering::new_with_program_oopspec(
             llbc,
             name.clone(),
@@ -15140,43 +15141,40 @@ fn lower_unstructured_body(
     // the monotonic one — unless `MAJIT_MIR_FRAMESTATE_STRICT` is set,
     // which propagates the error for debugging.
     if framestate_enabled() {
-        let loop_headers = mir_cfg_loop_headers(llbc, u);
-        // A back-edge into bb0 declines framestate (`lower_framestate`).
-        // That check is the same DFS over the MIR CFG, so skip constructing
-        // the first `Lowering` when it cannot succeed.
-        if !loop_headers.first().copied().unwrap_or(false) {
-            // Back-edge targets (loop headers); empty for an acyclic body, in
-            // which case `lower_framestate` reduces exactly to the two-pass
-            // RPO walk.  Treat the threaded lowering and its shared
-            // post-lowering stage (`finish`) as one attempt.  `finish` runs
-            // uniformly, same as the linear / RPO paths below — it folds
-            // constant exitswitches, drops `Abort` arms, runs
-            // `simplify_lowered_graph` and installs the exception-link ABI
-            // (raise-through vs Result return); gating it on result-exc
-            // activity would let the framestate path keep dead arms the other
-            // strategies prune.  A post-pass (e.g. the result-exc diamond
-            // rewrite) can reject a body the threading itself accepted, and
-            // the threading can fail on a CFG shape it does not yet model, so
-            // fold both into one fallback: on any error fall through to the
-            // monotonic path below, which is known to lower the body — the
-            // threaded path is never worse than the monotonic one.
-            let attempt = Lowering::lower_framestate_to_fixpoint(&mut new_lowering, &loop_headers)
-                .and_then(|mut lo| finish(&mut lo).map(|()| lo));
-            match attempt {
-                Ok(lo) => return Ok(lo.graph),
-                Err(e) if !constructed.get() => return Err(e),
-                Err(e) => {
-                    if std::env::var_os("MAJIT_MIR_FRAMESTATE_DEBUG").is_some() {
-                        eprintln!("[FRAMESTATE fallback] {:?}: {e:?}", name);
-                    }
-                    if std::env::var_os("MAJIT_MIR_FRAMESTATE_STRICT").is_some() {
-                        return Err(e);
-                    }
+        let mut loop_headers = mir_cfg_loop_headers(llbc, u);
+        split = split_entry_loop(u, &mut loop_headers);
+        let body = split.as_ref().unwrap_or(u);
+        // An acyclic body has no loop headers, in
+        // which case `lower_framestate` reduces exactly to the two-pass
+        // RPO walk.  Treat the threaded lowering and its shared
+        // post-lowering stage (`finish`) as one attempt.  `finish` runs
+        // uniformly, same as the linear / RPO paths below — it folds
+        // constant exitswitches, drops `Abort` arms, runs
+        // `simplify_lowered_graph` and installs the exception-link ABI
+        // (raise-through vs Result return); gating it on result-exc
+        // activity would let the framestate path keep dead arms the other
+        // strategies prune.  A post-pass (e.g. the result-exc diamond
+        // rewrite) can reject a body the threading itself accepted, and
+        // the threading can fail on a CFG shape it does not yet model, so
+        // fold both into one fallback: on any error fall through to the
+        // monotonic path below, which is known to lower the body — the
+        // threaded path is never worse than the monotonic one.
+        let attempt = Lowering::lower_framestate_to_fixpoint(|| new_lowering(body), &loop_headers)
+            .and_then(|mut lo| finish(&mut lo).map(|()| lo));
+        match attempt {
+            Ok(lo) => return Ok(lo.graph),
+            Err(e) if !constructed.get() => return Err(e),
+            Err(e) => {
+                if std::env::var_os("MAJIT_MIR_FRAMESTATE_DEBUG").is_some() {
+                    eprintln!("[FRAMESTATE fallback] {:?}: {e:?}", name);
+                }
+                if std::env::var_os("MAJIT_MIR_FRAMESTATE_STRICT").is_some() {
+                    return Err(e);
                 }
             }
         }
     }
-    let mut lo = new_lowering()?;
+    let mut lo = new_lowering(u)?;
     match lo.lower(BlockOrder::Linear) {
         Ok(()) => {
             finish(&mut lo)?;
@@ -15194,7 +15192,7 @@ fn lower_unstructured_body(
         // inputargs), which is order-independent.  RPO only resolves the
         // acyclic forward-reference case above.
         Err(LowerError::Unsupported(msg)) if is_known_lowering_gap(&msg) => {
-            let mut lo = new_lowering()?;
+            let mut lo = new_lowering(u)?;
             lo.lower(BlockOrder::ReversePostorder)?;
             finish(&mut lo)?;
             Ok(lo.graph)
@@ -15392,6 +15390,31 @@ fn terminator_is_panic_abort(llbc: &Llbc, body: &Unstructured, bb: u64) -> bool 
                 | TermKind::UndefinedBehavior
         )
     )
+}
+
+/// MIR counterpart of rpython/translator/unsimplify.py insert_empty_startblock.
+/// A back edge must enter the loop with its current locals (FlowContext.mergeblock),
+/// without running the parameter bindings again. Split before Lowering::new
+/// computes live-ins and allocates header phis. Moving only bb0 preserves
+/// the other block indices and the DFS order of the original loop.
+fn split_entry_loop(u: &Unstructured, headers: &mut Vec<bool>) -> Option<Unstructured> {
+    if !headers.first().copied()? {
+        return None;
+    }
+    let mut body = u.clone();
+    let blocks = body.body_mut();
+    let header = blocks.len() as u64;
+    for block in blocks.iter_mut() {
+        block.redirect_edges(0, header);
+    }
+    let mut entry = blocks[0].clone();
+    entry.statements.clear();
+    entry.set_terminator_kind(serde_json::json!({"Goto": {"target": header}}));
+    let old_entry = std::mem::replace(&mut blocks[0], entry);
+    blocks.push(old_entry);
+    headers[0] = false;
+    headers.push(true);
+    Some(body)
 }
 
 /// Back-edge targets of the model-reachable CFG from bb0, over
