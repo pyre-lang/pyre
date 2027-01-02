@@ -449,12 +449,14 @@ fn entry_self(
 fn dir_entry_type() -> PyObjectRef {
     static DIR_ENTRY_TYPE: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    DIR_ENTRY_TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type("posix.DirEntry", init_dir_entry_type);
-        crate::typedef::mark_cpython_heap_type(tp, false);
-        unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        tp
-    })
+    DIR_ENTRY_TYPE.get_or_init(new_dir_entry_type)
+}
+
+fn new_dir_entry_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type("posix.DirEntry", init_dir_entry_type);
+    crate::typedef::mark_cpython_heap_type(tp, false);
+    unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    tp
 }
 
 fn init_dir_entry_type(ns: PyObjectRef) {
@@ -557,13 +559,15 @@ fn new_dir_entry(bytes_mode: bool, dir_bytes: &[u8], name: &[u8]) -> PyObjectRef
 fn scandir_iterator_type() -> PyObjectRef {
     static SCANDIR_ITERATOR_TYPE: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    SCANDIR_ITERATOR_TYPE.get_or_init(|| {
-        let tp =
-            crate::typedef::make_builtin_type("posix.ScandirIterator", init_scandir_iterator_type);
-        crate::typedef::mark_cpython_heap_type(tp, false);
-        unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        tp
-    })
+    SCANDIR_ITERATOR_TYPE.get_or_init(new_scandir_iterator_type)
+}
+
+fn new_scandir_iterator_type() -> PyObjectRef {
+    let tp =
+        crate::typedef::make_builtin_type("posix.ScandirIterator", init_scandir_iterator_type);
+    crate::typedef::mark_cpython_heap_type(tp, false);
+    unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    tp
 }
 
 /// The iterator's own position, or `None` once it has been closed.

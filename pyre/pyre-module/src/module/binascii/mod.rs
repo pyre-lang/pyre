@@ -149,6 +149,37 @@ fn transform_error(e: common_binascii::Error) -> pyre_interpreter::PyError {
     binascii_error(msg)
 }
 
+/// `interp_crc32.py` `rzlib.crc32`: the loop is residual.
+#[majit_macros::dont_look_inside]
+#[expect(
+    clippy::ptr_arg,
+    reason = "a residual call passes one word for the buffer"
+)]
+fn crc32_update(data: &Vec<u8>, crc: u32) -> u32 {
+    common_binascii::crc32(data, crc)
+}
+
+/// The `interp_hqx.py` `crc_hqx` loop, residual.
+#[majit_macros::dont_look_inside]
+#[expect(
+    clippy::ptr_arg,
+    reason = "a residual call passes one word for the buffer"
+)]
+fn crc_hqx_update(data: &Vec<u8>, crc: u32) -> u32 {
+    common_binascii::crc_hqx(data, crc)
+}
+
+/// The encoding loop of `interp_uu.py` `b2a_uu`, residual.
+#[majit_macros::dont_look_inside]
+#[expect(
+    clippy::ptr_arg,
+    reason = "a residual call passes one word for the buffer"
+)]
+fn b2a_uu_encode(data: &Vec<u8>, backtick: bool) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+    let out = common_binascii::b2a_uu(data, backtick).map_err(transform_error)?;
+    Ok(w_bytes_from_bytes(&out))
+}
+
 fn local_transform_error(msg: String) -> pyre_interpreter::PyError {
     binascii_error(msg)
 }
@@ -289,7 +320,7 @@ pyre_interpreter::py_module! {
             let data = pyre_object::with_roots!(crc => as_buffer_bytes(data))?;
             let crc = pyre_interpreter::baseobjspace::space_index(crc)?;
             let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
-            Ok(w_int_new(common_binascii::crc32(&data, init) as i64))
+            Ok(w_int_new(crc32_update(&data, init) as i64))
         }
         // interp_hqx.py `crc_hqx(space, data, w_oldcrc)`.
         fn crc_hqx(
@@ -300,7 +331,7 @@ pyre_interpreter::py_module! {
             let data = pyre_object::with_roots!(crc => as_buffer_bytes(data))?;
             let crc = pyre_interpreter::baseobjspace::space_index(crc)?;
             let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
-            Ok(w_int_new(common_binascii::crc_hqx(&data, init) as i64))
+            Ok(w_int_new(crc_hqx_update(&data, init) as i64))
         }
         fn b2a_hex(
             data: PyObjectRef,
@@ -451,8 +482,7 @@ pyre_interpreter::py_module! {
                 as_buffer_bytes(arg_required(data, "b2a_uu", "data", 1)?)
             })?;
             let backtick = clinic_bool(backtick, false)?;
-            let out = common_binascii::b2a_uu(&data, backtick).map_err(transform_error)?;
-            Ok(w_bytes_from_bytes(&out))
+            b2a_uu_encode(&data, backtick)
         }
         fn a2b_ascii85(
             data: PyObjectRef,

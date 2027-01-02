@@ -11,20 +11,23 @@ static STRUCT_PASSWD_TYPE: pyre_object::gc_roots::RootedOnceRef =
 
 #[cfg(unix)]
 fn struct_passwd_type() -> pyre_object::PyObjectRef {
-    STRUCT_PASSWD_TYPE.get_or_init(|| {
-        pyre_interpreter::_structseq::make_struct_seq(
-            "pwd.struct_passwd",
-            &[
-                "pw_name",
-                "pw_passwd",
-                "pw_uid",
-                "pw_gid",
-                "pw_gecos",
-                "pw_dir",
-                "pw_shell",
-            ],
-        )
-    })
+    STRUCT_PASSWD_TYPE.get_or_init(new_struct_passwd_type)
+}
+
+#[cfg(unix)]
+fn new_struct_passwd_type() -> pyre_object::PyObjectRef {
+    pyre_interpreter::_structseq::make_struct_seq(
+        "pwd.struct_passwd",
+        &[
+            "pw_name",
+            "pw_passwd",
+            "pw_uid",
+            "pw_gid",
+            "pw_gecos",
+            "pw_dir",
+            "pw_shell",
+        ],
+    )
 }
 
 /// `interp_pwd.py uid_converter` — narrow a python int to `uid_t`.

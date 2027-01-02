@@ -6448,6 +6448,10 @@ fn join_module_name(parts: &[&Wtf8]) -> Wtf8Buf {
     joined
 }
 
+/// `importing.py absolute_import_with_lock` is `@jit.dont_look_inside`: the
+/// search for a module and the run of its body are not traced. A module that
+/// is in `sys.modules` is answered before, by `dunder_import`.
+#[majit_macros::dont_look_inside]
 fn absolute_import(
     modulename: &Wtf8,
     mut w_fromlist: PyObjectRef,

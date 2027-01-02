@@ -1879,18 +1879,11 @@ pub fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef])
     // indirect Rust function-pointer call updates the outer shadow slots but
     // not the copied native slice, so mirror the gateway's own root frame and
     // reload immediately before invoking the builtin.
-    //
-    // Pinned one at a time rather than published as a run: the batched shape
-    // reorders this graph's pending-callee queue, and `builtin_code_call_positional`
-    // below then reaches `getcalldescr` for the `BuiltinCodeFn` PBC family while
-    // the witness graph it types the indirect call against is still a shell
-    // whose return type reads Void, which panics the codewriter.
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = _roots.base();
-    let _ = _roots.pin_root(callable);
-    for &arg in args {
-        let _ = _roots.pin_root(arg);
-    }
+    // Every operand is written before the first safepoint.
+    let root_base = _roots.publish(&[callable]);
+    let _ = _roots.publish(args);
+    _roots.normalize(root_base, 1 + args.len());
     // RPython's pop-roots reload produces ordinary live variables.  Spell the
     // common fixed-arity cases the same way so source translation sees no Rust
     // array slicing/indexing helpers between the live roots and the gateway
@@ -2650,20 +2643,16 @@ pub fn call_kw(
     kwarg_names: PyObjectRef,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let callable_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(callable);
-    let args = arguments_from_call_kw(
-        self_or_null,
-        positional,
-        kwarg_names,
-        pyre_object::gc_roots::shadow_stack_get(callable_slot),
-    )?;
+    // Every operand is written before the first safepoint.
+    let callable_slot = pyre_object::gc_roots::publish_roots(&[callable]);
+    let args = arguments_from_call_kw(self_or_null, positional, kwarg_names, callable)?;
     let gc_base = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::publish_roots(&[
         args.arguments_w as PyObjectRef,
         args.keyword_names_w as PyObjectRef,
         args.keywords_w as PyObjectRef,
     ]);
+    pyre_object::gc_roots::normalize_roots(callable_slot, 1);
     pyre_object::gc_roots::normalize_roots(gc_base, 3);
     let callable = pyre_object::gc_roots::shadow_stack_get(callable_slot);
     // `pyopcode.py CALL_FUNCTION_KW`: `function.is_builtin_code(w_function)`
@@ -2700,20 +2689,16 @@ pub fn call_kw_in_ctx(
 ) -> PyResult {
     let _ = execution_context;
     let _roots = pyre_object::gc_roots::push_roots();
-    let callable_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(callable);
-    let args = arguments_from_call_kw(
-        self_or_null,
-        positional,
-        kwarg_names,
-        pyre_object::gc_roots::shadow_stack_get(callable_slot),
-    )?;
+    // Every operand is written before the first safepoint.
+    let callable_slot = pyre_object::gc_roots::publish_roots(&[callable]);
+    let args = arguments_from_call_kw(self_or_null, positional, kwarg_names, callable)?;
     let gc_base = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::publish_roots(&[
         args.arguments_w as PyObjectRef,
         args.keyword_names_w as PyObjectRef,
         args.keywords_w as PyObjectRef,
     ]);
+    pyre_object::gc_roots::normalize_roots(callable_slot, 1);
     pyre_object::gc_roots::normalize_roots(gc_base, 3);
     crate::baseobjspace::call_args(
         pyre_object::gc_roots::shadow_stack_get(callable_slot),

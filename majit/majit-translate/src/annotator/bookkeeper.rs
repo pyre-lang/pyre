@@ -11244,7 +11244,71 @@ pub(crate) fn gcarray_wrapper_items_field(
     root: &str,
     registry: Option<&crate::front::StructFieldRegistry>,
 ) -> Option<(String, String)> {
+    let resolved = gcarray_wrapper_resolved_root(root, registry)?;
+    gcarray_wrapper_items_field_at(&resolved, registry?)
+}
+
+/// Registry key of this GcArray wrapper.
+/// The registry can hold one declaration both with and without the crate
+/// prefix; the shorter key is its identity. Two different declarations
+/// with the same leaf give `None`.
+pub(crate) fn gcarray_wrapper_resolved_root(
+    root: &str,
+    registry: Option<&crate::front::StructFieldRegistry>,
+) -> Option<String> {
     let reg = registry?;
+    let interned = intern_class_key_from_registry(reg, root, true);
+    let resolved = if interned != root && !interned.is_empty() {
+        interned
+    } else {
+        reg.resolved_owner_key(root)
+            .unwrap_or_else(|| root.to_string())
+    };
+    if gcarray_wrapper_items_field_at(&resolved, reg).is_some() {
+        return Some(resolved);
+    }
+    let leaf = resolved.rsplit("::").next().unwrap_or(resolved.as_str());
+    let keys: Vec<String> = reg.with_keys_by_last_segment(leaf, |keys| {
+        keys.iter().map(|key| key.to_string()).collect()
+    });
+    // Intern spelling that is already qualified still resolves to the
+    // unique longer wrapper (`lltype.py` `GcArray`). An empty Opaque
+    // identity row (`intern_opaque_payload_spelling`) is an exact intern
+    // hit with no `{integer, [T; 0]}`; the defining TypeDecl's rows live
+    // under a crate-prefixed key. The bare leaf is a suffix of that intern
+    // and cannot disambiguate two qualified declarations.
+    if resolved.contains("::") {
+        let qualified = keys.into_iter().filter(|key| {
+            key == &resolved || crate::front::semantic::is_path_suffix(key, &resolved)
+        });
+        return unique_gcarray_wrapper_key(qualified, reg);
+    }
+    unique_gcarray_wrapper_key(keys, reg)
+}
+
+fn unique_gcarray_wrapper_key(
+    keys: impl IntoIterator<Item = String>,
+    reg: &crate::front::StructFieldRegistry,
+) -> Option<String> {
+    let kept: Vec<String> = keys
+        .into_iter()
+        .filter(|key| gcarray_wrapper_items_field_at(key, reg).is_some())
+        .collect();
+    let shortest = kept.iter().min_by_key(|key| key.len())?;
+    if kept
+        .iter()
+        .all(|other| other == shortest || crate::front::semantic::is_path_suffix(other, shortest))
+    {
+        Some(shortest.clone())
+    } else {
+        None
+    }
+}
+
+fn gcarray_wrapper_items_field_at(
+    root: &str,
+    reg: &crate::front::StructFieldRegistry,
+) -> Option<(String, String)> {
     if !crate::front::mir::spelling_is_declared_gc(&reg.gc_struct_ids, root) {
         return None;
     }
@@ -18048,6 +18112,34 @@ pub(crate) mod tests {
         assert!(
             struct_root_refuses_classdef_intern(identity, Some(fields.as_ref())),
             "empty identity key must still refuse ClassDef intern"
+        );
+    }
+
+    #[test]
+    fn gcarray_wrapper_resolved_root_unique_longer_of_empty_identity() {
+        use crate::front::StructFieldRegistry;
+
+        let mut reg = StructFieldRegistry::default();
+        let identity = "object_array::FixedObjectArray";
+        let full = "pyre_object::object_array::FixedObjectArray";
+        let rows = vec![
+            ("len".to_string(), "usize".to_string()),
+            (
+                "_items".to_string(),
+                "[pyre_object::PyObjectRef; 0]".to_string(),
+            ),
+        ];
+        reg.fields
+            .insert(identity.to_string(), Vec::<(String, String)>::new());
+        reg.fields.insert(full.to_string(), rows);
+        note_declared_gc(&mut reg, &[full]);
+        let resolved = gcarray_wrapper_resolved_root(identity, Some(&reg))
+            .expect("qualified empty identity resolves to the unique longer wrapper");
+        assert_eq!(resolved, full);
+        assert!(gcarray_wrapper_items_field(identity, Some(&reg)).is_some());
+        assert_eq!(
+            gcarray_wrapper_resolved_root("FixedObjectArray", Some(&reg)).as_deref(),
+            Some(full)
         );
     }
 

@@ -32,27 +32,34 @@ fn capsule_type() -> PyObjectRef {
 fn capsule_type() -> PyObjectRef {
     static CAPSULE_TYPE: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    CAPSULE_TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type("PyCapsule", |ns| unsafe {
-            let _root_scope = pyre_object::gc_roots::push_roots();
-            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(ns);
-            crate::__pyre_put_new!(
-                ns_slot,
-                "__new__",
-                crate::typedef::make_new_descr(|_| {
-                    Err(crate::PyError::type_error(
-                        "cannot create 'PyCapsule' instances",
-                    ))
-                })
-            );
-        });
-        unsafe {
-            pyre_object::w_type_set_disallow_instantiation(tp);
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-        }
-        tp
-    })
+    CAPSULE_TYPE.get_or_init(new_capsule_type)
+}
+
+#[cfg(not(all(
+    feature = "cpyext",
+    not(feature = "sandbox"),
+    any(target_os = "macos", target_os = "linux")
+)))]
+fn new_capsule_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type("PyCapsule", |ns| unsafe {
+        let _root_scope = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(ns);
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__new__",
+            crate::typedef::make_new_descr(|_| {
+                Err(crate::PyError::type_error(
+                    "cannot create 'PyCapsule' instances",
+                ))
+            })
+        );
+    });
+    unsafe {
+        pyre_object::w_type_set_disallow_instantiation(tp);
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+    }
+    tp
 }
 
 pub fn init(ns: PyObjectRef) -> Result<(), crate::PyError> {

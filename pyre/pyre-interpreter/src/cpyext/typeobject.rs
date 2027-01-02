@@ -2815,25 +2815,22 @@ pub(super) fn new_method_descriptor(
     }
 }
 
-fn descriptor_type(
-    cell: &pyre_object::gc_roots::RootedOnceRef,
+fn new_descriptor_type(
     name: &'static str,
     layout: *const pyre_object::PyType,
     init: fn(PyObjectRef),
 ) -> PyObjectRef {
-    cell.get_or_init(|| {
-        let tp = crate::typedef::builtin_type_or_alloc_failed(
-            crate::typedef::make_builtin_type_with_layout(
-                name,
-                init,
-                crate::typedef::w_object(),
-                layout,
-            ),
-        );
-        pyre_object::pyobject::set_instantiate(unsafe { &*layout }, tp);
-        unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
-        tp
-    })
+    let tp = crate::typedef::builtin_type_or_alloc_failed(
+        crate::typedef::make_builtin_type_with_layout(
+            name,
+            init,
+            crate::typedef::w_object(),
+            layout,
+        ),
+    );
+    pyre_object::pyobject::set_instantiate(unsafe { &*layout }, tp);
+    unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
+    tp
 }
 
 static METHOD_DESCRIPTOR_TYPE: pyre_object::gc_roots::RootedOnceRef =
@@ -3001,8 +2998,11 @@ fn install_descriptor_getsets(
 /// Unlike the module-level carrier it is a descriptor: the receiver is the
 /// instance the attribute was read through, which `__get__` binds.
 pub(super) fn method_descriptor_type() -> PyObjectRef {
-    descriptor_type(
-        &METHOD_DESCRIPTOR_TYPE,
+    METHOD_DESCRIPTOR_TYPE.get_or_init(new_method_descriptor_type)
+}
+
+fn new_method_descriptor_type() -> PyObjectRef {
+    new_descriptor_type(
         "method_descriptor",
         <super::methodobject::W_PyCMethodObject as PyreClassPyTypeOf>::PYTYPE,
         fill_method_descriptor_ns,
@@ -3015,8 +3015,11 @@ pub(super) fn method_descriptor_type() -> PyObjectRef {
 /// What it binds is the whole of the difference from
 /// [`method_descriptor_type`], so the two share the row they were built from.
 pub(super) fn classmethod_descriptor_type() -> PyObjectRef {
-    descriptor_type(
-        &CLASSMETHOD_DESCRIPTOR_TYPE,
+    CLASSMETHOD_DESCRIPTOR_TYPE.get_or_init(new_classmethod_descriptor_type)
+}
+
+fn new_classmethod_descriptor_type() -> PyObjectRef {
+    new_descriptor_type(
         "classmethod_descriptor",
         <super::methodobject::W_PyCClassMethodObject as PyreClassPyTypeOf>::PYTYPE,
         fill_classmethod_descriptor_ns,
@@ -3024,8 +3027,11 @@ pub(super) fn classmethod_descriptor_type() -> PyObjectRef {
 }
 
 fn member_descriptor_type() -> PyObjectRef {
-    descriptor_type(
-        &MEMBER_DESCRIPTOR_TYPE,
+    MEMBER_DESCRIPTOR_TYPE.get_or_init(new_member_descriptor_type)
+}
+
+fn new_member_descriptor_type() -> PyObjectRef {
+    new_descriptor_type(
         "member_descriptor",
         <W_MemberDescr as PyreClassPyTypeOf>::PYTYPE,
         fill_member_descriptor_ns,
@@ -3033,8 +3039,11 @@ fn member_descriptor_type() -> PyObjectRef {
 }
 
 fn getset_descriptor_type() -> PyObjectRef {
-    descriptor_type(
-        &GETSET_DESCRIPTOR_TYPE,
+    GETSET_DESCRIPTOR_TYPE.get_or_init(new_getset_descriptor_type)
+}
+
+fn new_getset_descriptor_type() -> PyObjectRef {
+    new_descriptor_type(
         "getset_descriptor",
         <W_GetSetPropertyEx as PyreClassPyTypeOf>::PYTYPE,
         fill_getset_descriptor_ns,

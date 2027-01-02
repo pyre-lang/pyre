@@ -171,7 +171,11 @@ fn ffi_arg(w_ffi: PyObjectRef) -> Result<&'static mut W_FFIObject, PyError> {
 fn get_file_struct() -> PyObjectRef {
     static FILE_STRUCT: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    FILE_STRUCT.get_or_init(|| newtype::new_struct_type("FILE"))
+    FILE_STRUCT.get_or_init(new_get_file_struct)
+}
+
+fn new_get_file_struct() -> PyObjectRef {
+    newtype::new_struct_type("FILE")
 }
 
 /// `get_primitive_type`.
@@ -272,23 +276,25 @@ static RAW_FUNC_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 fn raw_func_type() -> PyObjectRef {
-    RAW_FUNC_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_cffi_backend.__RawFuncType",
-            |_| {},
-            pyre_interpreter::typedef::w_object(),
-            <W_RawFuncType as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_RawFuncType as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        unsafe {
-            pyre_object::w_type_set_disallow_instantiation(tp);
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-        }
-        tp
-    })
+    RAW_FUNC_TYPE_OBJ.get_or_init(new_raw_func_type)
+}
+
+fn new_raw_func_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_cffi_backend.__RawFuncType",
+        |_| {},
+        pyre_interpreter::typedef::w_object(),
+        <W_RawFuncType as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_RawFuncType as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    unsafe {
+        pyre_object::w_type_set_disallow_instantiation(tp);
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+    }
+    tp
 }
 
 fn new_raw_func(opcodes: *mut parse_c_type::OpcodeT, base_index: isize) -> PyObjectRef {

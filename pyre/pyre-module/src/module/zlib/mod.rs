@@ -141,6 +141,49 @@ fn oneshot_init_error(
     }
 }
 
+/// `rzlib.py` `compress`, residual.
+#[majit_macros::dont_look_inside]
+#[expect(
+    clippy::ptr_arg,
+    reason = "a residual call passes one word for the buffer"
+)]
+fn compress_bytes(
+    data: &Vec<u8>,
+    level: i32,
+    wbits: i32,
+) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+    let out = backend::compress(data, level, wbits).map_err(|e| {
+        oneshot_init_error(
+            e,
+            "Bad compression level",
+            "Out of memory while compressing data",
+        )
+    })?;
+    Ok(bytesobject::w_bytes_from_bytes(&out))
+}
+
+/// `rzlib.py` `decompress`, residual.
+#[majit_macros::dont_look_inside]
+#[expect(
+    clippy::ptr_arg,
+    reason = "a residual call passes one word for the buffer"
+)]
+fn decompress_bytes(
+    data: &Vec<u8>,
+    wbits: i32,
+    bufsize: usize,
+) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+    // `backend::decompress` reports `Memory` only for its output buffer.
+    let out = backend::decompress(data, wbits, bufsize).map_err(|e| {
+        oneshot_init_error(
+            e,
+            "Bad window buffer size",
+            "Unable to allocate output buffer.",
+        )
+    })?;
+    Ok(bytesobject::w_bytes_from_bytes(&out))
+}
+
 fn eof_error(msg: &str) -> pyre_interpreter::PyError {
     pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::EOFError, msg)
 }
@@ -345,24 +388,26 @@ fn publish_cpython_module(ns: PyObjectRef) {
 }
 
 fn compress_type() -> PyObjectRef {
-    COMPRESS_RUNTIME_TYPE.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::builtin_type_or_alloc_failed(
-            pyre_interpreter::typedef::make_builtin_type_with_layout(
-                "Compress",
-                init_compress_type,
-                pyre_interpreter::typedef::w_object(),
-                <W_Compress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-            ),
-        );
-        // CPython 3.14 Modules/zlibmodule.c:zlib_exec creates Comptype from a
-        // mutable heap spec.
-        pyre_interpreter::typedef::mark_cpython_heap_type(tp, false);
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_Compress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        tp
-    })
+    COMPRESS_RUNTIME_TYPE.get_or_init(new_compress_type)
+}
+
+fn new_compress_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::builtin_type_or_alloc_failed(
+        pyre_interpreter::typedef::make_builtin_type_with_layout(
+            "Compress",
+            init_compress_type,
+            pyre_interpreter::typedef::w_object(),
+            <W_Compress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+        ),
+    );
+    // CPython 3.14 Modules/zlibmodule.c:zlib_exec creates Comptype from a
+    // mutable heap spec.
+    pyre_interpreter::typedef::mark_cpython_heap_type(tp, false);
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_Compress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    tp
 }
 
 fn init_compress_type(ns: PyObjectRef) {
@@ -594,23 +639,25 @@ fn allocate_compress(
 // ── Decompress (decompressobj) ──────────────────────────────────────────
 
 fn decompress_type() -> PyObjectRef {
-    DECOMPRESS_RUNTIME_TYPE.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::builtin_type_or_alloc_failed(
-            pyre_interpreter::typedef::make_builtin_type_with_layout(
-                "Decompress",
-                init_decompress_type,
-                pyre_interpreter::typedef::w_object(),
-                <W_Decompress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-            ),
-        );
-        // `zlib_exec` creates Decomptype from a mutable heap spec.
-        pyre_interpreter::typedef::mark_cpython_heap_type(tp, false);
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_Decompress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        tp
-    })
+    DECOMPRESS_RUNTIME_TYPE.get_or_init(new_decompress_type)
+}
+
+fn new_decompress_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::builtin_type_or_alloc_failed(
+        pyre_interpreter::typedef::make_builtin_type_with_layout(
+            "Decompress",
+            init_decompress_type,
+            pyre_interpreter::typedef::w_object(),
+            <W_Decompress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+        ),
+    );
+    // `zlib_exec` creates Decomptype from a mutable heap spec.
+    pyre_interpreter::typedef::mark_cpython_heap_type(tp, false);
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_Decompress as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    tp
 }
 
 fn decompress_getset(
@@ -912,29 +959,31 @@ fn allocate_decompress(
 // ── _ZlibDecompressor (buffered; used by gzip reading) ──────────────────
 
 fn zdecompress_type() -> PyObjectRef {
-    ZDECOMPRESS_RUNTIME_TYPE.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::builtin_type_or_alloc_failed(
-            pyre_interpreter::typedef::make_builtin_type_with_layout(
-                "_ZlibDecompressor",
-                init_zdecompress_type,
-                pyre_interpreter::typedef::w_object(),
-                <W_ZlibDecompressor as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-            ),
-        );
-        // `zlib_exec` creates ZlibDecompressorType from an immutable heap
-        // spec, unlike Compress and Decompress.
-        pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
-        // [3.14-spec] CPython's `ZlibDecompressorType` omits BASETYPE.  PyPy
-        // has no separate `_ZlibDecompressor` owner; keep this existing
-        // compatibility payload isolated and suppress its public base
-        // capability without changing object's TypeDef.
-        unsafe { pyre_object::w_type_suppress_cpython_basetype(tp) };
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_ZlibDecompressor as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        tp
-    })
+    ZDECOMPRESS_RUNTIME_TYPE.get_or_init(new_zdecompress_type)
+}
+
+fn new_zdecompress_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::builtin_type_or_alloc_failed(
+        pyre_interpreter::typedef::make_builtin_type_with_layout(
+            "_ZlibDecompressor",
+            init_zdecompress_type,
+            pyre_interpreter::typedef::w_object(),
+            <W_ZlibDecompressor as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+        ),
+    );
+    // `zlib_exec` creates ZlibDecompressorType from an immutable heap
+    // spec, unlike Compress and Decompress.
+    pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
+    // [3.14-spec] CPython's `ZlibDecompressorType` omits BASETYPE.  PyPy
+    // has no separate `_ZlibDecompressor` owner; keep this existing
+    // compatibility payload isolated and suppress its public base
+    // capability without changing object's TypeDef.
+    unsafe { pyre_object::w_type_suppress_cpython_basetype(tp) };
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_ZlibDecompressor as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    tp
 }
 
 fn zdecompress_getset(
@@ -1162,14 +1211,7 @@ pyre_interpreter::py_module! {
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             let level = pyre_object::with_roots!(wbits => int_or_default(level, -1))? as i32;
             let wbits = to_wbits(int_or_default(wbits, backend::MAX_WBITS as i64)?);
-            let out = backend::compress(&data, level, wbits).map_err(|e| {
-                oneshot_init_error(
-                    e,
-                    "Bad compression level",
-                    "Out of memory while compressing data",
-                )
-            })?;
-            Ok(bytesobject::w_bytes_from_bytes(&out))
+            compress_bytes(&data, level, wbits)
         }
         // interp_zlib.py `decompress(string, __posonly__=None, wbits, bufsize)`.
         fn decompress(
@@ -1194,15 +1236,7 @@ pyre_interpreter::py_module! {
             }
             // `zlib_decompress_impl`: `if (bufsize == 0) bufsize = 1;`.
             let bufsize = bufsize.max(1);
-            // `backend::decompress` reports `Memory` only for its output buffer.
-            let out = backend::decompress(&data, wbits, bufsize as usize).map_err(|e| {
-                oneshot_init_error(
-                    e,
-                    "Bad window buffer size",
-                    "Unable to allocate output buffer.",
-                )
-            })?;
-            Ok(bytesobject::w_bytes_from_bytes(&out))
+            decompress_bytes(&data, wbits, bufsize as usize)
         }
         // interp_zlib.py `Compress___new__(level, method, wbits, memLevel,
         // strategy, w_zdict)` — all six positional-or-keyword and all native

@@ -11,12 +11,15 @@ static STRUCT_GROUP_TYPE: pyre_object::gc_roots::RootedOnceRef =
 
 #[cfg(unix)]
 fn struct_group_type() -> pyre_object::PyObjectRef {
-    STRUCT_GROUP_TYPE.get_or_init(|| {
-        pyre_interpreter::_structseq::make_struct_seq(
-            "grp.struct_group",
-            &["gr_name", "gr_passwd", "gr_gid", "gr_mem"],
-        )
-    })
+    STRUCT_GROUP_TYPE.get_or_init(new_struct_group_type)
+}
+
+#[cfg(unix)]
+fn new_struct_group_type() -> pyre_object::PyObjectRef {
+    pyre_interpreter::_structseq::make_struct_seq(
+        "grp.struct_group",
+        &["gr_name", "gr_passwd", "gr_gid", "gr_mem"],
+    )
 }
 
 /// `_pwdgrp_build.py` includes and `lib_pypy/grp.py` libc calls:

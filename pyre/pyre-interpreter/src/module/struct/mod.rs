@@ -65,7 +65,7 @@ fn format_to_string(obj: PyObjectRef) -> Result<String, crate::PyError> {
                 ));
             }
             // `text_or_bytes_w`: the bytes are the format as they are.
-            // SAFETY: ASCII is valid UTF-8.
+            // SAFETY: The is_ascii check above guarantees valid UTF-8.
             Ok(std::str::from_utf8_unchecked(data).to_owned())
         } else {
             Err(crate::PyError::type_error(format!(

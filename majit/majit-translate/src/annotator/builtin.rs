@@ -9418,6 +9418,164 @@ mod tests {
     }
 
     #[test]
+    fn cast_instance_intrinsic_fixed_object_array_ptr_null_leaf_unions_somelist() {
+        // `object_items_list_ptr_null_cast` recasts `null_mut` of
+        // `*mut FixedObjectArray` onto the TypeDecl class root. A crate-root
+        // Use dest strips to the leaf; harvest intern's the wrapper under
+        // `object_array::FixedObjectArray`. `unionof(SomeList, s_None)` is
+        // the list (`annmodel.SomeList.noneify`).
+        use crate::annotator::bookkeeper::PositionKey;
+        use crate::front::StructFieldRegistry;
+        let identity = "object_array::FixedObjectArray";
+        let full = "pyre_object::object_array::FixedObjectArray";
+        let rows = vec![
+            ("len".to_string(), "usize".to_string()),
+            (
+                "_items".to_string(),
+                "[pyre_object::PyObjectRef; 0]".to_string(),
+            ),
+        ];
+        for _ in 0..32 {
+            let bk = bk();
+            let mut reg = StructFieldRegistry::default();
+            for key in [full, identity] {
+                reg.fields.insert(key.to_string(), rows.clone());
+            }
+            reg.fields.insert(
+                "pyobject::PyObject".to_string(),
+                vec![("type_ptr".to_string(), "usize".to_string())],
+            );
+            reg.note_declared_gc_name(identity);
+            reg.note_declared_gc_name(full);
+            bk.set_struct_fields(Rc::new(reg));
+            let intern = bk.project_struct_field_type(&format!("*mut {identity}"));
+            let SomeValue::List(intern_list) = &intern else {
+                panic!("*mut FixedObjectArray intern must be SomeList, got {intern:?}");
+            };
+            let _guard = bk.at_position(Some(PositionKey::new(4, 5, 6)));
+            let s_null = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+            let s_root = bk
+                .immutablevalue(&ConstValue::byte_str("FixedObjectArray"))
+                .expect("recast leaf root constant");
+            let null = call_builtin(
+                &bk,
+                crate::runtime_names::shims::CAST_INSTANCE,
+                &[Some(s_null), Some(s_root)],
+                &no_kwds(),
+            )
+            .expect("NULL dest of recast FixedObjectArray leaf");
+            let SomeValue::List(null_list) = &null else {
+                panic!("recast leaf must annotate SomeList, got {null:?}");
+            };
+            assert!(
+                !intern_list.listdef.same_as(&null_list.listdef),
+                "a field and a cast must own separate ListDefs"
+            );
+            assert_eq!(
+                null,
+                bk.stable_projected_root("FixedObjectArray"),
+                "reflow must reuse the list at the cast position"
+            );
+            assert!(
+                !null_list.listdef.same_as(&bk.getlistdef(None)),
+                "CAST dest must not rebind FixedObjectArray onto getlistdef"
+            );
+            let noneified = null
+                .noneify()
+                .expect("SomeList.noneify is the list (unionof(SomeList, s_None))");
+            assert!(
+                matches!(noneified, SomeValue::List(_)),
+                "noneify of the recast list is the list, got {noneified:?}"
+            );
+            let merged = crate::annotator::model::union(&null, &intern)
+                .expect("NULL FixedObjectArray unions with the live intern list");
+            assert!(matches!(merged, SomeValue::List(_)), "got {merged:?}");
+            let with_objects = crate::annotator::model::union(&null, &some_list_of_object(&bk))
+                .expect("NULL FixedObjectArray unions with a SomeList of objects");
+            assert!(
+                matches!(with_objects, SomeValue::List(_)),
+                "got {with_objects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gcarray_wrapper_items_field_two_fixed_object_array_declarations_are_none() {
+        use crate::front::StructFieldRegistry;
+        let mut reg = StructFieldRegistry::default();
+        let rows = vec![
+            ("len".to_string(), "usize".to_string()),
+            (
+                "_items".to_string(),
+                "[pyre_object::PyObjectRef; 0]".to_string(),
+            ),
+        ];
+        for key in ["a::FixedObjectArray", "b::FixedObjectArray"] {
+            reg.fields.insert(key.to_string(), rows.clone());
+            reg.note_declared_gc_name(key);
+        }
+        assert!(
+            crate::annotator::bookkeeper::gcarray_wrapper_items_field(
+                "FixedObjectArray",
+                Some(&reg),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn project_cast_root_fixed_object_array_harvested_registry_is_noneable_list() {
+        use crate::annotator::bookkeeper::PositionKey;
+        use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
+
+        let object = crate::test_support::load_ullbc(OBJECT_ULLBC);
+        let interp = crate::test_support::load_ullbc(INTERPRETER_ULLBC);
+        let merged = crate::test_support::merged_struct_field_registry(&[object, interp]);
+        let bk = bk();
+        bk.set_struct_fields(Rc::new(merged));
+        let intern = bk.project_struct_field_type("*mut object_array::FixedObjectArray");
+        let SomeValue::List(intern_list) = &intern else {
+            panic!("*mut FixedObjectArray intern must be SomeList, got {intern:?}");
+        };
+        let _guard = bk.at_position(Some(PositionKey::new(4, 5, 6)));
+        let s_null = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+        for dest in [
+            "FixedObjectArray",
+            "object_array::FixedObjectArray",
+            "pyre_object::object_array::FixedObjectArray",
+            "*mut object_array::FixedObjectArray",
+        ] {
+            let s_root = bk
+                .immutablevalue(&ConstValue::byte_str(dest))
+                .expect("recast root constant");
+            let null = call_builtin(
+                &bk,
+                crate::runtime_names::shims::CAST_INSTANCE,
+                &[Some(s_null.clone()), Some(s_root)],
+                &no_kwds(),
+            )
+            .unwrap_or_else(|err| panic!("CAST dest {dest}: {err}"));
+            let SomeValue::List(null_list) = &null else {
+                panic!("CAST dest {dest} must annotate SomeList, got {null:?}");
+            };
+            assert!(
+                !intern_list.listdef.same_as(&null_list.listdef),
+                "CAST dest {dest} must have its own list before the union"
+            );
+            let noneified = null
+                .noneify()
+                .expect("SomeList.noneify is the list (unionof(SomeList, s_None))");
+            assert!(
+                matches!(noneified, SomeValue::List(_)),
+                "noneify of {dest} is the list, got {noneified:?}"
+            );
+            let merged = crate::annotator::model::union(&null, &intern)
+                .expect("NULL FixedObjectArray unions with the live intern list");
+            assert!(matches!(merged, SomeValue::List(_)), "got {merged:?}");
+        }
+    }
+
+    #[test]
     fn cast_instance_intrinsic_object_list_to_str_list_is_rerased_leave_tunnel() {
         // List[Instance(PyObject)] unerase onto `[str]` is `leave_tunnel` of
         // the `[str]` pair, not identity of the operand ListDef.

@@ -47,19 +47,20 @@ fn make_ctypes_metatype(name: &str, init: impl FnOnce(PyObjectRef)) -> PyObjectR
 // ── cached type objects ────────────────────────────────────────────────
 
 macro_rules! cached_type {
-    ($cell:ident, $f:ident, $build:expr) => {
+    ($cell:ident, $f:ident, $new:ident, $build:block) => {
         static $cell: pyre_object::gc_roots::RootedOnceRef =
             pyre_object::gc_roots::RootedOnceRef::new();
         pub(super) fn $f() -> PyObjectRef {
-            $cell.get_or_init($build)
+            $cell.get_or_init($new)
         }
+        fn $new() -> PyObjectRef $build
     };
 }
 
 // CPython 3.14 `_ctypes.CType_Type` and PyPy `_CDataMeta` are the common
 // metaclass owner for every concrete ctypes metaclass.  Keeping the shared
 // methods here avoids the former pyre-only duplication on every child.
-cached_type!(CTYPE_TYPE, ctype_type, || {
+cached_type!(CTYPE_TYPE, ctype_type, new_ctype_type, {
     let base = pyre_interpreter::typedef::w_type();
     let layout = unsafe { pyre_object::w_type_get_layout_ptr(base) };
     let tp = pyre_interpreter::typedef::make_builtin_type_with_overridetypedef(
@@ -71,7 +72,7 @@ cached_type!(CTYPE_TYPE, ctype_type, || {
     super::finish_cpython_type(tp, "_ctypes", true)
 });
 
-cached_type!(PYCSIMPLETYPE, pycsimpletype_type, || {
+cached_type!(PYCSIMPLETYPE, pycsimpletype_type, new_pycsimpletype_type, {
     make_ctypes_metatype("PyCSimpleType", |ns| {
         let _root_scope = pyre_object::gc_roots::push_roots();
         let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -87,7 +88,7 @@ cached_type!(PYCSIMPLETYPE, pycsimpletype_type, || {
     })
 });
 
-cached_type!(PYCSTRUCTTYPE, pycstructtype_type, || {
+cached_type!(PYCSTRUCTTYPE, pycstructtype_type, new_pycstructtype_type, {
     make_ctypes_metatype("PyCStructType", |ns| {
         let _root_scope = pyre_object::gc_roots::push_roots();
         let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -104,7 +105,7 @@ cached_type!(PYCSTRUCTTYPE, pycstructtype_type, || {
     })
 });
 
-cached_type!(PYCUNIONTYPE, pycuniontype_type, || {
+cached_type!(PYCUNIONTYPE, pycuniontype_type, new_pycuniontype_type, {
     // The union metaclass's Python-visible name is `UnionType` (matching
     // `_ctypes.UnionType`), though its Rust identifier is PyCUnionType.
     make_ctypes_metatype("UnionType", |ns| {
@@ -123,19 +124,24 @@ cached_type!(PYCUNIONTYPE, pycuniontype_type, || {
     })
 });
 
-cached_type!(PYCFUNCPTRTYPE, pycfuncptrtype_type, || {
-    make_ctypes_metatype("PyCFuncPtrType", |ns| {
-        let _root_scope = pyre_object::gc_roots::push_roots();
-        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(ns);
-        install_init(
-            pyre_object::gc_roots::shadow_stack_get(ns_slot),
-            cfuncptrtype_init,
-        );
-    })
-});
+cached_type!(
+    PYCFUNCPTRTYPE,
+    pycfuncptrtype_type,
+    new_pycfuncptrtype_type,
+    {
+        make_ctypes_metatype("PyCFuncPtrType", |ns| {
+            let _root_scope = pyre_object::gc_roots::push_roots();
+            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(ns);
+            install_init(
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                cfuncptrtype_init,
+            );
+        })
+    }
+);
 
-cached_type!(STRUCTURE, structure_type, || {
+cached_type!(STRUCTURE, structure_type, new_structure_type, {
     let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
         "Structure",
         init_aggregate_base,
@@ -145,7 +151,7 @@ cached_type!(STRUCTURE, structure_type, || {
     super::finish_cpython_type(tp, "_ctypes", true)
 });
 
-cached_type!(UNION, union_type, || {
+cached_type!(UNION, union_type, new_union_type, {
     let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
         "Union",
         init_aggregate_base,
@@ -155,7 +161,7 @@ cached_type!(UNION, union_type, || {
     super::finish_cpython_type(tp, "_ctypes", true)
 });
 
-cached_type!(CFIELD, cfield_type, || {
+cached_type!(CFIELD, cfield_type, new_cfield_type, {
     let tp = pyre_interpreter::typedef::make_builtin_type("CField", |ns| {
         let _root_scope = pyre_object::gc_roots::push_roots();
         let mut ns = pyre_object::gc_roots::pin_root(ns);
@@ -212,7 +218,7 @@ cached_type!(CFIELD, cfield_type, || {
     tp
 });
 
-cached_type!(PYCARRAYTYPE, pycarraytype_type, || {
+cached_type!(PYCARRAYTYPE, pycarraytype_type, new_pycarraytype_type, {
     make_ctypes_metatype("PyCArrayType", |ns| {
         let _root_scope = pyre_object::gc_roots::push_roots();
         let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -228,23 +234,28 @@ cached_type!(PYCARRAYTYPE, pycarraytype_type, || {
     })
 });
 
-cached_type!(PYCPOINTERTYPE, pycpointertype_type, || {
-    make_ctypes_metatype("PyCPointerType", |ns| {
-        let _root_scope = pyre_object::gc_roots::push_roots();
-        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(ns);
-        install_new(
-            pyre_object::gc_roots::shadow_stack_get(ns_slot),
-            cpointertype_new,
-        );
-        install_init(
-            pyre_object::gc_roots::shadow_stack_get(ns_slot),
-            cpointertype_init,
-        );
-    })
-});
+cached_type!(
+    PYCPOINTERTYPE,
+    pycpointertype_type,
+    new_pycpointertype_type,
+    {
+        make_ctypes_metatype("PyCPointerType", |ns| {
+            let _root_scope = pyre_object::gc_roots::push_roots();
+            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(ns);
+            install_new(
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                cpointertype_new,
+            );
+            install_init(
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                cpointertype_init,
+            );
+        })
+    }
+);
 
-cached_type!(ARRAY, array_type, || {
+cached_type!(ARRAY, array_type, new_array_type, {
     let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
         "Array",
         init_array_base,
@@ -254,7 +265,7 @@ cached_type!(ARRAY, array_type, || {
     super::finish_cpython_type(tp, "_ctypes", true)
 });
 
-cached_type!(POINTER_BASE, pointer_base_type, || {
+cached_type!(POINTER_BASE, pointer_base_type, new_pointer_base_type, {
     let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
         "_Pointer",
         init_pointer_base,

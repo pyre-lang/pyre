@@ -39,11 +39,13 @@ static STGINFO_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 /// The private `StgInfo` carrier type (`hasdict=true`, never registered).
 fn stginfo_type() -> PyObjectRef {
-    STGINFO_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type("StgInfo", |_| {});
-        unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        tp
-    })
+    STGINFO_TYPE_OBJ.get_or_init(new_stginfo_type)
+}
+
+fn new_stginfo_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type("StgInfo", |_| {});
+    unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    tp
 }
 
 /// `StgInfo.paramfunc` — the storage shape a ctypes type has.

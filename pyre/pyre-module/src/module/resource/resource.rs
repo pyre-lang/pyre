@@ -9,29 +9,31 @@ static STRUCT_RUSAGE_TYPE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 fn struct_rusage_type() -> pyre_object::PyObjectRef {
-    STRUCT_RUSAGE_TYPE.get_or_init(|| {
-        pyre_interpreter::_structseq::make_struct_seq(
-            "resource.struct_rusage",
-            &[
-                "ru_utime",
-                "ru_stime",
-                "ru_maxrss",
-                "ru_ixrss",
-                "ru_idrss",
-                "ru_isrss",
-                "ru_minflt",
-                "ru_majflt",
-                "ru_nswap",
-                "ru_inblock",
-                "ru_oublock",
-                "ru_msgsnd",
-                "ru_msgrcv",
-                "ru_nsignals",
-                "ru_nvcsw",
-                "ru_nivcsw",
-            ],
-        )
-    })
+    STRUCT_RUSAGE_TYPE.get_or_init(new_struct_rusage_type)
+}
+
+fn new_struct_rusage_type() -> pyre_object::PyObjectRef {
+    pyre_interpreter::_structseq::make_struct_seq(
+        "resource.struct_rusage",
+        &[
+            "ru_utime",
+            "ru_stime",
+            "ru_maxrss",
+            "ru_ixrss",
+            "ru_idrss",
+            "ru_isrss",
+            "ru_minflt",
+            "ru_majflt",
+            "ru_nswap",
+            "ru_inblock",
+            "ru_oublock",
+            "ru_msgsnd",
+            "ru_msgrcv",
+            "ru_nsignals",
+            "ru_nvcsw",
+            "ru_nivcsw",
+        ],
+    )
 }
 
 /// `sys/resource.h` `getrusage` / `getrlimit` / `setrlimit`. C names

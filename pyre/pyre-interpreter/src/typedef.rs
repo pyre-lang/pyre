@@ -15730,39 +15730,41 @@ static GETSET_DESCRIPTOR_TYPE_ONCE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 fn getset_descriptor_type() -> pyre_object::PyObjectRef {
-    GETSET_DESCRIPTOR_TYPE_ONCE.get_or_init(|| {
-        // `typedef.py GetSetProperty.typedef = TypeDef(
-        // "getset_descriptor", ...)`.  Pyre owns the static
-        // `GETSET_DESCRIPTOR_TYPE` PyType so GetSetProperty
-        // instances carry it as `ob_type` (not the catch-all
-        // `INSTANCE_TYPE`).  `make_builtin_type_with_layout`
-        // wires the layout so `setup_builtin_type` records the
-        // explicit typedef per `typeobject.py:1273-1280`.
-        let tp = builtin_type_or_alloc_failed(make_builtin_type_with_layout(
-            "getset_descriptor",
-            init_getset_descriptor_type,
-            w_object(),
-            &GETSET_DESCRIPTOR_TYPE as *const PyType,
-        ));
-        // typedef.py assert not GetSetProperty.typedef.acceptable_as_base_class
-        // No `__new__` in the typedef either, so `tp_new` is NULL.
-        unsafe {
-            pyre_object::w_type_set_disallow_instantiation(tp);
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-        }
-        // `init_typeobjects` would normally hand the W_TypeObject
-        // to `set_instantiate(pytype, w_typeobject)` so allocators
-        // can stamp `ob_header.w_class` at construction time
-        // (see typedef.rs around `for (pytype, w_type) in reg`).
-        // `getset_descriptor_type()` is called from inside the
-        // init loop *as* a builder for descriptors that other
-        // typedefs install, so the post-loop `set_instantiate`
-        // pass can race the first GetSetProperty alloc.
-        // Setting it eagerly here keeps `w_class` non-null for
-        // every descriptor regardless of allocation order.
-        pyre_object::pyobject::set_instantiate(&GETSET_DESCRIPTOR_TYPE, tp);
-        tp
-    })
+    GETSET_DESCRIPTOR_TYPE_ONCE.get_or_init(new_getset_descriptor_type)
+}
+
+fn new_getset_descriptor_type() -> PyObjectRef {
+    // `typedef.py GetSetProperty.typedef = TypeDef(
+    // "getset_descriptor", ...)`.  Pyre owns the static
+    // `GETSET_DESCRIPTOR_TYPE` PyType so GetSetProperty
+    // instances carry it as `ob_type` (not the catch-all
+    // `INSTANCE_TYPE`).  `make_builtin_type_with_layout`
+    // wires the layout so `setup_builtin_type` (typeobject.py)
+    // records the explicit typedef.
+    let tp = builtin_type_or_alloc_failed(make_builtin_type_with_layout(
+        "getset_descriptor",
+        init_getset_descriptor_type,
+        w_object(),
+        &GETSET_DESCRIPTOR_TYPE as *const PyType,
+    ));
+    // typedef.py assert not GetSetProperty.typedef.acceptable_as_base_class
+    // No `__new__` in the typedef either, so `tp_new` is NULL.
+    unsafe {
+        pyre_object::w_type_set_disallow_instantiation(tp);
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+    }
+    // `init_typeobjects` would normally hand the W_TypeObject
+    // to `set_instantiate(pytype, w_typeobject)` so allocators
+    // can stamp `ob_header.w_class` at construction time
+    // (see typedef.rs around `for (pytype, w_type) in reg`).
+    // `getset_descriptor_type()` is called from inside the
+    // init loop *as* a builder for descriptors that other
+    // typedefs install, so the post-loop `set_instantiate`
+    // pass can race the first GetSetProperty alloc.
+    // Setting it eagerly here keeps `w_class` non-null for
+    // every descriptor regardless of allocation order.
+    pyre_object::pyobject::set_instantiate(&GETSET_DESCRIPTOR_TYPE, tp);
+    tp
 }
 
 /// typedef.py readonly_attribute

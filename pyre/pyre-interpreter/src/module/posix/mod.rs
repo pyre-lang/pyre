@@ -79,71 +79,73 @@ const SYSEXITS: [(&str, i64); 16] = [
 pub(crate) fn stat_result_seq_type() -> PyObjectRef {
     static STAT_RESULT_SEQ_TYPE: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    STAT_RESULT_SEQ_TYPE.get_or_init(|| {
-        crate::_structseq::make_struct_seq_with_extra(
-            // Dotted name → `__name__` "stat_result", repr "os.stat_result(...)".
-            "os.stat_result",
-            // `app_posix.py` `stat_result` — slots 7..10 are the hidden
-            // integer timestamps; the float `st_atime`/`st_mtime`/`st_ctime`
-            // are named-only extras, never indexable.
-            &[
-                "st_mode",
-                "st_ino",
-                "st_dev",
-                "st_nlink",
-                "st_uid",
-                "st_gid",
-                "st_size",
-                "_integer_atime",
-                "_integer_mtime",
-                "_integer_ctime",
-            ],
-            // `app_posix.py` `stat_result` — named-only extras ordered by
-            // their `structseqfield` index (11..13, 20..23, 40..42, 50..52).
-            // `structseq_descr_new` fills surplus sequence items into
-            // this list in order, so the list order must match PyPy's
-            // index sort, not the build-time population order.
-            &[
-                // float times, indices 11..13.
-                "st_atime",
-                "st_mtime",
-                "st_ctime",
-                // `app_posix.py` `stat_result` — present where the
-                // platform's `struct stat` carries them (every Unix
-                // target), indices 20..23.
-                #[cfg(unix)]
-                "st_blksize",
-                #[cfg(unix)]
-                "st_blocks",
-                #[cfg(unix)]
-                "st_rdev",
-                // `rposix_stat.py` exposes `st_flags` where the C
-                // `struct stat` carries it (BSD family / macOS).
-                #[cfg(target_os = "macos")]
-                "st_flags",
-                // `build_stat_result` (interp_posix.py) +
-                // `rposix_stat.py STAT_FIELDS += ALL_STAT_FIELDS[-3:]`
-                // — the sub-second nanosecond remainders, indices 40..42.
-                "nsec_atime",
-                "nsec_mtime",
-                "nsec_ctime",
-                // full nanosecond timestamps, indices 50..52.
-                "st_atime_ns",
-                "st_mtime_ns",
-                "st_ctime_ns",
-                // The Windows members of `stat_result_fields`, which sit
-                // after every time and platform extra there too.
-                #[cfg(windows)]
-                "st_birthtime",
-                #[cfg(windows)]
-                "st_birthtime_ns",
-                #[cfg(windows)]
-                "st_file_attributes",
-                #[cfg(windows)]
-                "st_reparse_tag",
-            ],
-        )
-    })
+    STAT_RESULT_SEQ_TYPE.get_or_init(new_stat_result_seq_type)
+}
+
+fn new_stat_result_seq_type() -> PyObjectRef {
+    crate::_structseq::make_struct_seq_with_extra(
+        // Dotted name → `__name__` "stat_result", repr "os.stat_result(...)".
+        "os.stat_result",
+        // `app_posix.py` `stat_result` — slots 7..10 are the hidden
+        // integer timestamps; the float `st_atime`/`st_mtime`/`st_ctime`
+        // are named-only extras, never indexable.
+        &[
+            "st_mode",
+            "st_ino",
+            "st_dev",
+            "st_nlink",
+            "st_uid",
+            "st_gid",
+            "st_size",
+            "_integer_atime",
+            "_integer_mtime",
+            "_integer_ctime",
+        ],
+        // `app_posix.py` `stat_result` — named-only extras ordered by
+        // their `structseqfield` index (11..13, 20..23, 40..42, 50..52).
+        // `structseq_descr_new` fills surplus sequence items into
+        // this list in order, so the list order must match PyPy's
+        // index sort, not the build-time population order.
+        &[
+            // float times, indices 11..13.
+            "st_atime",
+            "st_mtime",
+            "st_ctime",
+            // `app_posix.py` `stat_result` — present where the
+            // platform's `struct stat` carries them (every Unix
+            // target), indices 20..23.
+            #[cfg(unix)]
+            "st_blksize",
+            #[cfg(unix)]
+            "st_blocks",
+            #[cfg(unix)]
+            "st_rdev",
+            // `rposix_stat.py` exposes `st_flags` where the C
+            // `struct stat` carries it (BSD family / macOS).
+            #[cfg(target_os = "macos")]
+            "st_flags",
+            // `build_stat_result` (interp_posix.py) +
+            // `rposix_stat.py STAT_FIELDS += ALL_STAT_FIELDS[-3:]`
+            // — the sub-second nanosecond remainders, indices 40..42.
+            "nsec_atime",
+            "nsec_mtime",
+            "nsec_ctime",
+            // full nanosecond timestamps, indices 50..52.
+            "st_atime_ns",
+            "st_mtime_ns",
+            "st_ctime_ns",
+            // The Windows members of `stat_result_fields`, which sit
+            // after every time and platform extra there too.
+            #[cfg(windows)]
+            "st_birthtime",
+            #[cfg(windows)]
+            "st_birthtime_ns",
+            #[cfg(windows)]
+            "st_file_attributes",
+            #[cfg(windows)]
+            "st_reparse_tag",
+        ],
+    )
 }
 
 /// A filesystem name reported back to the caller: `bytes` when the path
@@ -242,7 +244,11 @@ pub(crate) fn fspath(
 /// `os.terminal_size` structseq — `(columns, lines)`.
 pub(crate) fn terminal_size_seq_type() -> PyObjectRef {
     static T: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    T.get_or_init(|| crate::_structseq::make_struct_seq("os.terminal_size", &["columns", "lines"]))
+    T.get_or_init(new_terminal_size_seq_type)
+}
+
+fn new_terminal_size_seq_type() -> PyObjectRef {
+    crate::_structseq::make_struct_seq("os.terminal_size", &["columns", "lines"])
 }
 
 /// `uname_result` structseq — `(sysname, nodename, release, version,
@@ -252,40 +258,44 @@ pub(crate) fn terminal_size_seq_type() -> PyObjectRef {
 /// has no `uname` to build one with.
 pub(crate) fn uname_result_seq_type() -> PyObjectRef {
     static T: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    T.get_or_init(|| {
-        crate::_structseq::make_struct_seq(
-            if cfg!(windows) {
-                "nt.uname_result"
-            } else {
-                "posix.uname_result"
-            },
-            &["sysname", "nodename", "release", "version", "machine"],
-        )
-    })
+    T.get_or_init(new_uname_result_seq_type)
+}
+
+fn new_uname_result_seq_type() -> PyObjectRef {
+    crate::_structseq::make_struct_seq(
+        if cfg!(windows) {
+            "nt.uname_result"
+        } else {
+            "posix.uname_result"
+        },
+        &["sysname", "nodename", "release", "version", "machine"],
+    )
 }
 
 /// `os.statvfs_result` structseq — 10 sequence slots with `f_fsid` as an
 /// extra named field (`n_sequence_fields=10`, `n_fields=11`).
 pub(crate) fn statvfs_result_seq_type() -> PyObjectRef {
     static T: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    T.get_or_init(|| {
-        crate::_structseq::make_struct_seq_with_extra(
-            "os.statvfs_result",
-            &[
-                "f_bsize",
-                "f_frsize",
-                "f_blocks",
-                "f_bfree",
-                "f_bavail",
-                "f_files",
-                "f_ffree",
-                "f_favail",
-                "f_flag",
-                "f_namemax",
-            ],
-            &["f_fsid"],
-        )
-    })
+    T.get_or_init(new_statvfs_result_seq_type)
+}
+
+fn new_statvfs_result_seq_type() -> PyObjectRef {
+    crate::_structseq::make_struct_seq_with_extra(
+        "os.statvfs_result",
+        &[
+            "f_bsize",
+            "f_frsize",
+            "f_blocks",
+            "f_bfree",
+            "f_bavail",
+            "f_files",
+            "f_ffree",
+            "f_favail",
+            "f_flag",
+            "f_namemax",
+        ],
+        &["f_fsid"],
+    )
 }
 
 /// `os.times_result` structseq — `(user, system, children_user,
@@ -300,20 +310,22 @@ pub(crate) fn statvfs_result_seq_type() -> PyObjectRef {
 /// evidence is the C source at v3.14.6.
 pub(crate) fn times_result_seq_type() -> PyObjectRef {
     static T: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    T.get_or_init(|| {
-        crate::_structseq::make_struct_seq(
-            if cfg!(windows) {
-                "nt.times_result"
-            } else {
-                "posix.times_result"
-            },
-            &[
-                "user",
-                "system",
-                "children_user",
-                "children_system",
-                "elapsed",
-            ],
-        )
-    })
+    T.get_or_init(new_times_result_seq_type)
+}
+
+fn new_times_result_seq_type() -> PyObjectRef {
+    crate::_structseq::make_struct_seq(
+        if cfg!(windows) {
+            "nt.times_result"
+        } else {
+            "posix.times_result"
+        },
+        &[
+            "user",
+            "system",
+            "children_user",
+            "children_system",
+            "elapsed",
+        ],
+    )
 }

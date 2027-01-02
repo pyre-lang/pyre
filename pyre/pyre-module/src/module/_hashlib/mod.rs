@@ -337,31 +337,33 @@ mod hash_state_class {
 #[majit_macros::dont_look_inside]
 fn hash_xof_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_hashlib.HASHXOF",
-            |ns| {
-                let _root_scope = pyre_object::gc_roots::push_roots();
-                let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(ns);
-                pyre_interpreter::__pyre_put_new!(
-                    ns_slot,
-                    "__new__",
-                    pyre_interpreter::typedef::make_new_descr(|_| {
-                        Err(pyre_interpreter::PyError::type_error(
-                            "cannot create '_hashlib.HASHXOF' instances",
-                        ))
-                    })
-                )
-            },
-            hash_state_class::type_object(),
-            <W_HashState as pyre_interpreter::PyreClassPyTypeOf>::PYTYPE,
-        );
-        // CPython 3.14 Modules/_hashopenssl.c creates HASHXOF from the same
-        // immutable module heap family as HASH.
-        pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
-        tp
-    })
+    TYPE.get_or_init(new_hash_xof_type)
+}
+
+fn new_hash_xof_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_hashlib.HASHXOF",
+        |ns| {
+            let _root_scope = pyre_object::gc_roots::push_roots();
+            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(ns);
+            pyre_interpreter::__pyre_put_new!(
+                ns_slot,
+                "__new__",
+                pyre_interpreter::typedef::make_new_descr(|_| {
+                    Err(pyre_interpreter::PyError::type_error(
+                        "cannot create '_hashlib.HASHXOF' instances",
+                    ))
+                })
+            )
+        },
+        hash_state_class::type_object(),
+        <W_HashState as pyre_interpreter::PyreClassPyTypeOf>::PYTYPE,
+    );
+    // CPython 3.14 Modules/_hashopenssl.c creates HASHXOF from the same
+    // immutable module heap family as HASH.
+    pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
+    tp
 }
 
 /// The `name: str` clinic conversion: `name` must be a str (or subclass, per

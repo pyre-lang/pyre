@@ -1872,17 +1872,19 @@ static STRUCT_TIME_TYPE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 pub(crate) fn struct_time_type() -> PyObjectRef {
+    STRUCT_TIME_TYPE.get_or_init(new_struct_time_type)
+}
+
+fn new_struct_time_type() -> PyObjectRef {
     const SEQ: &[&str] = &[
         "tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min", "tm_sec", "tm_wday", "tm_yday",
         "tm_isdst",
     ];
-    STRUCT_TIME_TYPE.get_or_init(|| {
-        crate::_structseq::make_struct_seq_with_extra(
-            "time.struct_time",
-            SEQ,
-            &["tm_zone", "tm_gmtoff"],
-        )
-    })
+    crate::_structseq::make_struct_seq_with_extra(
+        "time.struct_time",
+        SEQ,
+        &["tm_zone", "tm_gmtoff"],
+    )
 }
 
 /// Build a `time.struct_time` from our portable `c_tm`.

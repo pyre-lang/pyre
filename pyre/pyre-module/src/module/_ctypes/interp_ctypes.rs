@@ -1114,27 +1114,30 @@ static CARG_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 /// carrier (the CArgObject P-tag path) is a later slice.
 #[cfg(all(any(unix, windows), feature = "host_env"))]
 pub(super) fn carg_type() -> pyre_object::PyObjectRef {
-    CARG_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type("CArgObject", |ns| {
-            let _root_scope = pyre_object::gc_roots::push_roots();
-            let mut ns = pyre_object::gc_roots::pin_root(ns);
-            pyre_interpreter::__pyre_store!(
-                ns,
-                "__repr__",
-                pyre_interpreter::make_builtin_function("__repr__", |args| {
-                    let d = pyre_interpreter::baseobjspace::getdict_native(args[0]);
-                    let value = unsafe { pyre_object::w_dict_getitem_str(d, "_obj") }
-                        .unwrap_or_else(pyre_object::w_none);
-                    let rendered = unsafe { pyre_interpreter::display::py_repr_wtf8(value) }?;
-                    Ok(pyre_object::w_str_from_wtf8_managed(
-                        pyre_interpreter::display::wtf8_format!("<cparam ", rendered, ">"),
-                    ))
-                })
-            );
-        });
-        unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        super::finish_cpython_type(tp, "_ctypes", true)
-    })
+    CARG_TYPE_OBJ.get_or_init(new_carg_type)
+}
+
+#[cfg(all(any(unix, windows), feature = "host_env"))]
+fn new_carg_type() -> pyre_object::PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type("CArgObject", |ns| {
+        let _root_scope = pyre_object::gc_roots::push_roots();
+        let mut ns = pyre_object::gc_roots::pin_root(ns);
+        pyre_interpreter::__pyre_store!(
+            ns,
+            "__repr__",
+            pyre_interpreter::make_builtin_function("__repr__", |args| {
+                let d = pyre_interpreter::baseobjspace::getdict_native(args[0]);
+                let value = unsafe { pyre_object::w_dict_getitem_str(d, "_obj") }
+                    .unwrap_or_else(pyre_object::w_none);
+                let rendered = unsafe { pyre_interpreter::display::py_repr_wtf8(value) }?;
+                Ok(pyre_object::w_str_from_wtf8_managed(
+                    pyre_interpreter::display::wtf8_format!("<cparam ", rendered, ">"),
+                ))
+            })
+        );
+    });
+    unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    super::finish_cpython_type(tp, "_ctypes", true)
 }
 
 #[cfg(all(any(unix, windows), feature = "host_env"))]

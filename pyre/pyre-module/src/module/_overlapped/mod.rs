@@ -980,21 +980,23 @@ static OVERLAPPED_RUNTIME_TYPE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 pub fn overlapped_type() -> PyObjectRef {
-    OVERLAPPED_RUNTIME_TYPE.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_overlapped.Overlapped",
-            init_overlapped_type,
-            pyre_interpreter::typedef::w_object(),
-            <W_Overlapped as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_Overlapped as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
-        tp
-    })
+    OVERLAPPED_RUNTIME_TYPE.get_or_init(new_overlapped_type)
+}
+
+fn new_overlapped_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_overlapped.Overlapped",
+        init_overlapped_type,
+        pyre_interpreter::typedef::w_object(),
+        <W_Overlapped as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_Overlapped as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
+    tp
 }
 
 /// PyPy `Overlapped.__del__`: wait/cancel before native buffers are released,

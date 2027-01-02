@@ -33,19 +33,18 @@ fn packed_list_sentinel(kind: PackedListKind) -> PyObjectRef {
         pyre_object::gc_roots::RootedOnceRef::new();
     static BYTES: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    let cell = match kind {
-        PackedListKind::Ascii => &ASCII,
-        PackedListKind::Bytes => &BYTES,
-    };
-    cell.get_or_init(|| {
-        pyre_interpreter::make_builtin_function(
-            match kind {
-                PackedListKind::Ascii => "_ascii_list_unpickle",
-                PackedListKind::Bytes => "_bytes_list_unpickle",
-            },
-            packed_list_sentinel_called,
-        )
-    })
+    match kind {
+        PackedListKind::Ascii => ASCII.get_or_init(new_ascii_list_sentinel),
+        PackedListKind::Bytes => BYTES.get_or_init(new_bytes_list_sentinel),
+    }
+}
+
+fn new_ascii_list_sentinel() -> PyObjectRef {
+    pyre_interpreter::make_builtin_function("_ascii_list_unpickle", packed_list_sentinel_called)
+}
+
+fn new_bytes_list_sentinel() -> PyObjectRef {
+    pyre_interpreter::make_builtin_function("_bytes_list_unpickle", packed_list_sentinel_called)
 }
 
 /// Clear `running` through the live shadow-stack owner after a moving

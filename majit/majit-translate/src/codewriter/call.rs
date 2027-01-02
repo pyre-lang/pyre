@@ -21150,6 +21150,14 @@ impl CallControl {
                     OpKind::Call { target, .. } if is_lltype_malloc_target(target) => {
                         ReadWriteEffects::bottom_result()
                     }
+                    // A 0-arg `__fn_const` is a function item
+                    // (`rewrite_op_direct_call` → `ConstFnAddr`), not an
+                    // invocation. `analyze_can_collect` skips it the same way.
+                    OpKind::Call { target, args, .. }
+                        if crate::model::fn_const_segments(target).is_some() && args.is_empty() =>
+                    {
+                        ReadWriteEffects::bottom_result()
+                    }
                     OpKind::Call { target, .. } => match self.readwrite_callee_path(target) {
                         Some(callee) => self.analyze_readwrite(&callee, seen, analyzed),
                         None => ReadWriteEffects::bottom_result(),
@@ -42737,6 +42745,47 @@ mod tests {
             ),
             "a 0-arg __fn_const define is ConstFnAddr, not an invocation"
         );
+    }
+
+    /// Naming a function is not calling it: a 0-arg `__fn_const` adds none
+    /// of the function's read/write effects. The same target with an operand
+    /// is a residual call and keeps them.
+    #[test]
+    fn fn_const_define_has_no_readwrite_effects() {
+        let mut cc = CallControl::new();
+        let mut writer = FunctionGraph::new("writer");
+        let start = writer.startblock;
+        writer.blocks[start.0]
+            .operations
+            .push(indirect_call_op(None));
+        writer.set_return(start, None);
+        cc.register_function_graph(CallPath::from_segments(["writer"]), writer);
+
+        let mut is_top = |name: &str, args: Vec<LinkArg>| {
+            let mut graph = FunctionGraph::new(name);
+            let start = graph.startblock;
+            graph.blocks[start.0].operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::function_path([crate::model::FN_CONST_HEAD, "writer"]),
+                    args,
+                    result_ty: ValueType::Int,
+                },
+            });
+            graph.set_return(start, None);
+            let path = CallPath::from_segments([name]);
+            cc.register_function_graph(path.clone(), graph);
+            ReadWriteEffects::is_top_result(&cc.analyze_readwrite(
+                &path,
+                &mut ReadWriteTracker::new(),
+                &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
+            ))
+        };
+        assert!(!is_top("definer", Vec::new()));
+        assert!(is_top(
+            "caller",
+            vec![LinkArg::Value(crate::flowspace::model::Variable::new())]
+        ));
     }
 
     /// `collectanalyze.py analyze_simple_operation` answers True for an

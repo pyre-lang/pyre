@@ -155,11 +155,13 @@ static SIMPLECDATA_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 /// value family.  It is discovered as `Structure.__base__` rather than
 /// exported from the module namespace.
 pub(super) fn cdata_type() -> PyObjectRef {
-    CDATA_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type("_CData", init_cdata_type);
-        unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        super::finish_cpython_type(tp, "_ctypes", true)
-    })
+    CDATA_TYPE_OBJ.get_or_init(new_cdata_type)
+}
+
+fn new_cdata_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type("_CData", init_cdata_type);
+    unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    super::finish_cpython_type(tp, "_ctypes", true)
 }
 
 fn init_cdata_type(ns: PyObjectRef) {
@@ -364,9 +366,11 @@ static UNPICKLE_FUNCTION: pyre_object::gc_roots::RootedOnceRef =
 
 /// `_ctypes._unpickle`, the callable [`cdata_reduce`] names.
 pub(super) fn unpickle_function() -> PyObjectRef {
-    UNPICKLE_FUNCTION.get_or_init(|| {
-        pyre_interpreter::make_builtin_function_with_arity("_unpickle", unpickle, 2)
-    })
+    UNPICKLE_FUNCTION.get_or_init(new_unpickle_function)
+}
+
+fn new_unpickle_function() -> PyObjectRef {
+    pyre_interpreter::make_builtin_function_with_arity("_unpickle", unpickle, 2)
 }
 
 /// `_ctypes._unpickle` -- `_ctypes__unpickle_impl`.
@@ -633,20 +637,22 @@ fn cdata_from_buffer(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpret
 
 /// The native `_SimpleCData` type object (cached, `hasdict=true`).
 pub(super) fn simplecdata_type() -> PyObjectRef {
-    SIMPLECDATA_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
-            "_SimpleCData",
-            init_simplecdata_type,
-            cdata_type(),
-        );
-        unsafe {
-            pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true);
-            // PyPy `primitive.py:SimpleType(_CDataMeta)` / CPython 3.14
-            // `CREATE_TYPE(... PyCSimpleType_Type ...)`.
-            pyre_object::typeobject::w_type_set_w_class(tp, super::metaclass::pycsimpletype_type());
-        }
-        super::finish_cpython_type(tp, "_ctypes", true)
-    })
+    SIMPLECDATA_TYPE_OBJ.get_or_init(new_simplecdata_type)
+}
+
+fn new_simplecdata_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
+        "_SimpleCData",
+        init_simplecdata_type,
+        cdata_type(),
+    );
+    unsafe {
+        pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true);
+        // PyPy `primitive.py:SimpleType(_CDataMeta)` / CPython 3.14
+        // `CREATE_TYPE(... PyCSimpleType_Type ...)`.
+        pyre_object::typeobject::w_type_set_w_class(tp, super::metaclass::pycsimpletype_type());
+    }
+    super::finish_cpython_type(tp, "_ctypes", true)
 }
 
 fn init_simplecdata_type(ns: PyObjectRef) {
@@ -2009,8 +2015,11 @@ impl TypeCode {
     /// The one character a simple-type code is, or `None` for `"void"`, the
     /// two-character C-complex codes, and the empty code.
     pub(super) fn as_char(&self) -> Option<char> {
-        let mut chars = self.as_str().chars();
-        chars.next().filter(|_| chars.next().is_none())
+        if self.len == 1 {
+            Some(self.bytes[0] as char)
+        } else {
+            None
+        }
     }
 }
 

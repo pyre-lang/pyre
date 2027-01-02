@@ -220,9 +220,14 @@ pub fn isclose(
     if ar.is_infinite() || ai.is_infinite() || br.is_infinite() || bi.is_infinite() {
         return Ok(w_bool_from(false));
     }
-    let diff = (ar - br).hypot(ai - bi);
-    let mag_a = ar.hypot(ai);
-    let mag_b = br.hypot(bi);
-    let close = diff <= (rel_tol * mag_a.max(mag_b)).max(abs_tol);
-    Ok(w_bool_from(close))
+    let diff = c_abs(br - ar, bi - ai);
+    Ok(w_bool_from(
+        diff <= rel_tol * c_abs(br, bi) || diff <= rel_tol * c_abs(ar, ai) || diff <= abs_tol,
+    ))
+}
+
+/// `c_abs` (rcomplex.py) of two finite parts.
+#[majit_macros::dont_look_inside]
+fn c_abs(x: f64, y: f64) -> f64 {
+    x.hypot(y)
 }

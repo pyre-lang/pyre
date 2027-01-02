@@ -456,12 +456,15 @@ fn register_at_fork(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
 #[cfg(all(unix, not(feature = "sandbox")))]
 fn waitid_result_seq_type() -> PyObjectRef {
     static T: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    T.get_or_init(|| {
-        crate::_structseq::make_struct_seq(
-            "posix.waitid_result",
-            &["si_pid", "si_uid", "si_signo", "si_status", "si_code"],
-        )
-    })
+    T.get_or_init(new_waitid_result_seq_type)
+}
+
+#[cfg(all(unix, not(feature = "sandbox")))]
+fn new_waitid_result_seq_type() -> PyObjectRef {
+    crate::_structseq::make_struct_seq(
+        "posix.waitid_result",
+        &["si_pid", "si_uid", "si_signo", "si_status", "si_code"],
+    )
 }
 
 /// `posix.sched_param` structseq — the single field `app_posix.py`
@@ -477,44 +480,50 @@ fn waitid_result_seq_type() -> PyObjectRef {
 ))]
 fn sched_param_seq_type() -> PyObjectRef {
     static T: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    T.get_or_init(|| {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let ty = crate::_structseq::make_struct_seq("posix.sched_param", &["sched_priority"]);
-        let _ = pyre_object::gc_roots::pin_root(ty);
-        let ty_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    T.get_or_init(new_sched_param_seq_type)
+}
 
-        let new_descr = crate::typedef::make_new_descr_with_signature(
-            crate::_structseq::structseq_descr_new,
-            crate::gateway::Signature::new(vec!["cls", "sched_priority"], None, None, 0, 1),
+#[cfg(any(
+    rposix_have_sched_getparam,
+    all(target_os = "linux", not(target_env = "musl"))
+))]
+fn new_sched_param_seq_type() -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let ty = crate::_structseq::make_struct_seq("posix.sched_param", &["sched_priority"]);
+    let _ = pyre_object::gc_roots::pin_root(ty);
+    let ty_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+
+    let new_descr = crate::typedef::make_new_descr_with_signature(
+        crate::_structseq::structseq_descr_new,
+        crate::gateway::Signature::new(vec!["cls", "sched_priority"], None, None, 0, 1),
+    );
+    let _ = pyre_object::gc_roots::pin_root(new_descr);
+    let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let reduce = crate::make_builtin_function_with_arity("__reduce__", sched_param_reduce, 1);
+    let _ = pyre_object::gc_roots::pin_root(reduce);
+    let reduce_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+
+    unsafe {
+        // A store can resize the namespace and collect, which moves the
+        // type and the function objects, so every one of them is read back
+        // out of its slot and `ns` is re-derived per store.
+        let ns = || {
+            pyre_object::w_type_get_dict_ptr(pyre_object::gc_roots::shadow_stack_get(ty_slot))
+                as PyObjectRef
+        };
+        pyre_object::w_dict_setitem_str_no_proxy(
+            ns(),
+            "__new__",
+            pyre_object::gc_roots::shadow_stack_get(new_slot),
         );
-        let _ = pyre_object::gc_roots::pin_root(new_descr);
-        let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let reduce = crate::make_builtin_function_with_arity("__reduce__", sched_param_reduce, 1);
-        let _ = pyre_object::gc_roots::pin_root(reduce);
-        let reduce_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-
-        unsafe {
-            // A store can resize the namespace and collect, which moves the
-            // type and the function objects, so every one of them is read back
-            // out of its slot and `ns` is re-derived per store.
-            let ns = || {
-                pyre_object::w_type_get_dict_ptr(pyre_object::gc_roots::shadow_stack_get(ty_slot))
-                    as PyObjectRef
-            };
-            pyre_object::w_dict_setitem_str_no_proxy(
-                ns(),
-                "__new__",
-                pyre_object::gc_roots::shadow_stack_get(new_slot),
-            );
-            pyre_object::w_dict_setitem_str_no_proxy(
-                ns(),
-                "__reduce__",
-                pyre_object::gc_roots::shadow_stack_get(reduce_slot),
-            );
-            crate::baseobjspace::mutated_absent(pyre_object::gc_roots::shadow_stack_get(ty_slot));
-            pyre_object::gc_roots::shadow_stack_get(ty_slot)
-        }
-    })
+        pyre_object::w_dict_setitem_str_no_proxy(
+            ns(),
+            "__reduce__",
+            pyre_object::gc_roots::shadow_stack_get(reduce_slot),
+        );
+        crate::baseobjspace::mutated_absent(pyre_object::gc_roots::shadow_stack_get(ty_slot));
+        pyre_object::gc_roots::shadow_stack_get(ty_slot)
+    }
 }
 
 /// `os_sched_param_reduce` — `(type(self), (self[0],))`, the one shape this
@@ -1322,15 +1331,17 @@ mod win_nt {
     fn dll_cookie_type() -> PyObjectRef {
         static CELL: pyre_object::gc_roots::RootedOnceRef =
             pyre_object::gc_roots::RootedOnceRef::new();
-        CELL.get_or_init(|| {
-            let tp = crate::typedef::make_builtin_type("nt.DLLDirectoryCookie", |_ns| {});
-            unsafe {
-                crate::objspace::std::mapdict::set_type_hasdict(tp, true);
-                pyre_object::typeobject::w_type_set_disallow_instantiation(tp);
-                pyre_object::typeobject::w_type_set_acceptable_as_base_class(tp, false);
-            }
-            tp
-        })
+        CELL.get_or_init(new_dll_cookie_type)
+    }
+
+    fn new_dll_cookie_type() -> PyObjectRef {
+        let tp = crate::typedef::make_builtin_type("nt.DLLDirectoryCookie", |_ns| {});
+        unsafe {
+            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
+            pyre_object::typeobject::w_type_set_disallow_instantiation(tp);
+            pyre_object::typeobject::w_type_set_acceptable_as_base_class(tp, false);
+        }
+        tp
     }
 
     /// Box `cookie`.  The carrier is pinned before the value is built, and both
@@ -6714,128 +6725,130 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     fn dir_entry_type() -> PyObjectRef {
         static CELL: pyre_object::gc_roots::RootedOnceRef =
             pyre_object::gc_roots::RootedOnceRef::new();
-        CELL.get_or_init(|| {
-            // [`DIR_ENTRY_NAME`] is the qualified typedef name.
-            // `typedef.rs`'s `new_typeobject_with_base_and_layout` turns the
-            // leading component of a qualified
-            // builtin name into a `__module__` entry, so `type(e).__module__`
-            // reports the os module and every type-name-bearing error message is
-            // spelled the way the typedef spells it.
-            // The native `W_DirEntry` layout backs the type; `name`/`path` are
-            // read-only getset descriptors over the inline fields, so instances
-            // carry no `__dict__` (matching a `W_DirEntry` typedef with no
-            // `makedict`).
-            let tp = crate::typedef::make_builtin_type_with_layout(
-                DIR_ENTRY_NAME,
-                |ns| {
-                    let _root_scope = pyre_object::gc_roots::push_roots();
-                    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(ns);
-                    for (name, getter) in [
-                        ("name", dir_entry_get_name as crate::gateway::BuiltinCodeFn),
-                        ("path", dir_entry_get_path),
-                    ] {
-                        let getter =
-                            crate::gateway::make_builtin_function_with_arity(name, getter, 2);
-                        let getter_slot = pyre_object::gc_roots::shadow_stack_len();
-                        let _ = pyre_object::gc_roots::pin_root(getter);
-                        crate::__pyre_put_new!(
-                            ns_slot,
-                            name,
-                            crate::typedef::make_getset_descriptor_named(
-                                pyre_object::gc_roots::shadow_stack_get(getter_slot),
-                                name,
-                            )
-                        );
-                    }
-                    for (name, f) in [
-                        ("is_dir", dir_entry_is_dir as crate::gateway::BuiltinCodeFn),
-                        ("is_file", dir_entry_is_file),
-                        ("stat", dir_entry_stat),
-                    ] {
-                        crate::__pyre_put_new!(
-                            ns_slot,
-                            name,
-                            with_posix_kwonly_defaults(
-                                crate::make_builtin_function_with_signature(
-                                    name,
-                                    f,
-                                    posix_posonly_sig(&["self"], &["follow_symlinks"]),
-                                ),
-                                &["follow_symlinks"],
-                            )
-                        );
-                    }
-                    for (name, f) in [
-                        (
-                            "is_symlink",
-                            dir_entry_is_symlink as crate::gateway::BuiltinCodeFn,
-                        ),
-                        ("is_junction", dir_entry_is_junction),
-                        ("inode", dir_entry_inode),
-                        ("__fspath__", dir_entry_fspath),
-                        ("__repr__", dir_entry_repr),
-                    ] {
-                        crate::__pyre_put_new!(
-                            ns_slot,
-                            name,
-                            crate::make_builtin_function_with_arity(name, f, 1)
-                        );
-                    }
-                    // `interp_scandir.py descr_reduce_ex(self, space, w_protocol)`:
-                    // pickle always supplies the protocol.
+        CELL.get_or_init(new_dir_entry_type)
+    }
+
+    fn new_dir_entry_type() -> PyObjectRef {
+        // [`DIR_ENTRY_NAME`] is the qualified typedef name.
+        // `typedef.rs`'s `new_typeobject_with_base_and_layout` turns the
+        // leading component of a qualified
+        // builtin name into a `__module__` entry, so `type(e).__module__`
+        // reports the os module and every type-name-bearing error message is
+        // spelled the way the typedef spells it.
+        // The native `W_DirEntry` layout backs the type; `name`/`path` are
+        // read-only getset descriptors over the inline fields, so instances
+        // carry no `__dict__` (matching a `W_DirEntry` typedef with no
+        // `makedict`).
+        let tp = crate::typedef::make_builtin_type_with_layout(
+            DIR_ENTRY_NAME,
+            |ns| {
+                let _root_scope = pyre_object::gc_roots::push_roots();
+                let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(ns);
+                for (name, getter) in [
+                    ("name", dir_entry_get_name as crate::gateway::BuiltinCodeFn),
+                    ("path", dir_entry_get_path),
+                ] {
+                    let getter =
+                        crate::gateway::make_builtin_function_with_arity(name, getter, 2);
+                    let getter_slot = pyre_object::gc_roots::shadow_stack_len();
+                    let _ = pyre_object::gc_roots::pin_root(getter);
                     crate::__pyre_put_new!(
                         ns_slot,
-                        "__reduce_ex__",
-                        crate::make_builtin_function_with_arity(
-                            "__reduce_ex__",
-                            dir_entry_reduce_ex,
-                            2,
+                        name,
+                        crate::typedef::make_getset_descriptor_named(
+                            pyre_object::gc_roots::shadow_stack_get(getter_slot),
+                            name,
                         )
                     );
-                    // CPython 3.14 Modules/posixmodule.c DirEntry_methods —
-                    // Py_GenericAlias with METH_CLASS.
-                    {
-                        let func = crate::make_builtin_function(
-                            "__class_getitem__",
-                            crate::_pypy_generic_alias::generic_alias_class_getitem,
-                        );
-                        let func_slot = pyre_object::gc_roots::shadow_stack_len();
-                        let _ = pyre_object::gc_roots::pin_root(func);
-                        crate::__pyre_put_new!(
-                            ns_slot,
-                            "__class_getitem__",
-                            pyre_object::function::w_classmethod_new(
-                                pyre_object::gc_roots::shadow_stack_get(func_slot)
-                            )
-                        );
-                    }
-                },
-                crate::typedef::w_object(),
-                <W_DirEntry as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-            );
-            // CPython 3.14 Modules/posixmodule.c creates DirEntryType from an
-            // immutable module type spec.
-            crate::typedef::mark_cpython_heap_type(tp, true);
-            pyre_object::pyobject::set_instantiate(
-                unsafe { &*<W_DirEntry as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-                tp,
-            );
-            // `interp_scandir.py:468-487` declares no `__new__` on the typedef
-            // and `:487` sets `acceptable_as_base_class = False`; `typedef.py:55
-            // acceptable_as_base_class = '__new__' in rawdict` is the rule, and
-            // `typedef.py:754 assert not PyFrame.typedef.acceptable_as_base_class
-            // # no __new__` is the same shape `typedef.rs`'s `init_typeobjects`
-            // already ports for the `frame` and `traceback` types.
-            // `scandir_fn` below allocates entries with `W_DirEntry::
-            // allocate_stable`, which never enters `type.__call__`, so the
-            // producer is untouched by the instantiation gate.
-            unsafe {
-                pyre_object::typeobject::w_type_set_disallow_instantiation(tp);
-                pyre_object::typeobject::w_type_set_acceptable_as_base_class(tp, false);
-            }
-            tp
-        })
+                }
+                for (name, f) in [
+                    ("is_dir", dir_entry_is_dir as crate::gateway::BuiltinCodeFn),
+                    ("is_file", dir_entry_is_file),
+                    ("stat", dir_entry_stat),
+                ] {
+                    crate::__pyre_put_new!(
+                        ns_slot,
+                        name,
+                        with_posix_kwonly_defaults(
+                            crate::make_builtin_function_with_signature(
+                                name,
+                                f,
+                                posix_posonly_sig(&["self"], &["follow_symlinks"]),
+                            ),
+                            &["follow_symlinks"],
+                        )
+                    );
+                }
+                for (name, f) in [
+                    (
+                        "is_symlink",
+                        dir_entry_is_symlink as crate::gateway::BuiltinCodeFn,
+                    ),
+                    ("is_junction", dir_entry_is_junction),
+                    ("inode", dir_entry_inode),
+                    ("__fspath__", dir_entry_fspath),
+                    ("__repr__", dir_entry_repr),
+                ] {
+                    crate::__pyre_put_new!(
+                        ns_slot,
+                        name,
+                        crate::make_builtin_function_with_arity(name, f, 1)
+                    );
+                }
+                // `interp_scandir.py descr_reduce_ex(self, space, w_protocol)`:
+                // pickle always supplies the protocol.
+                crate::__pyre_put_new!(
+                    ns_slot,
+                    "__reduce_ex__",
+                    crate::make_builtin_function_with_arity(
+                        "__reduce_ex__",
+                        dir_entry_reduce_ex,
+                        2,
+                    )
+                );
+                // CPython 3.14 Modules/posixmodule.c DirEntry_methods —
+                // Py_GenericAlias with METH_CLASS.
+                {
+                    let func = crate::make_builtin_function(
+                        "__class_getitem__",
+                        crate::_pypy_generic_alias::generic_alias_class_getitem,
+                    );
+                    let func_slot = pyre_object::gc_roots::shadow_stack_len();
+                    let _ = pyre_object::gc_roots::pin_root(func);
+                    crate::__pyre_put_new!(
+                        ns_slot,
+                        "__class_getitem__",
+                        pyre_object::function::w_classmethod_new(
+                            pyre_object::gc_roots::shadow_stack_get(func_slot)
+                        )
+                    );
+                }
+            },
+            crate::typedef::w_object(),
+            <W_DirEntry as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+        );
+        // CPython 3.14 Modules/posixmodule.c creates DirEntryType from an
+        // immutable module type spec.
+        crate::typedef::mark_cpython_heap_type(tp, true);
+        pyre_object::pyobject::set_instantiate(
+            unsafe { &*<W_DirEntry as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+            tp,
+        );
+        // `W_DirEntry.typedef` (interp_scandir.py) declares no `__new__` and
+        // sets `acceptable_as_base_class = False`; `TypeDef.__init__`'s
+        // `acceptable_as_base_class = '__new__' in rawdict` is the rule, and
+        // `assert not PyFrame.typedef.acceptable_as_base_class  # no __new__`
+        // (typedef.py) is the same shape `typedef.rs`'s `init_typeobjects`
+        // already ports for the `frame` and `traceback` types.
+        // `scandir_fn` below allocates entries with `W_DirEntry::
+        // allocate_stable`, which never enters `type.__call__`, so the
+        // producer is untouched by the instantiation gate.
+        unsafe {
+            pyre_object::typeobject::w_type_set_disallow_instantiation(tp);
+            pyre_object::typeobject::w_type_set_acceptable_as_base_class(tp, false);
+        }
+        tp
     }
 
     fn scandir_iter_self(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -6999,67 +7012,69 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     fn scandir_iter_type() -> PyObjectRef {
         static CELL: pyre_object::gc_roots::RootedOnceRef =
             pyre_object::gc_roots::RootedOnceRef::new();
-        CELL.get_or_init(|| {
-            let tp = crate::typedef::make_builtin_type_with_layout(
-                SCANDIR_ITERATOR_NAME,
-                |ns| {
-                    let _roots = pyre_object::gc_roots::push_roots();
-                    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(ns);
-                    for (name, f) in [
-                        (
-                            "__iter__",
-                            scandir_iter_self as crate::gateway::BuiltinCodeFn,
-                        ),
-                        ("__next__", scandir_iter_next),
-                        ("__enter__", scandir_iter_self),
-                        ("__exit__", scandir_iter_close),
-                        ("close", scandir_iter_close),
-                        // [3.14-spec] `interp_scandir.py
-                        // W_ScandirIterator._finalize_` keeps finalization
-                        // RPython-internal and publishes no `__del__`.
-                        // `posixmodule.c ScandirIteratorType_slots` sets
-                        // `Py_tp_finalize`, which `typeobject.c slotdefs`
-                        // (`TPSLOT(__del__, tp_finalize, ...)`) exposes as a
-                        // `__del__` entry in the type dict; evidence is the C
-                        // source at v3.14.6. The arity-1 binding below makes
-                        // it callable as an ordinary method.
-                        ("__del__", scandir_iter_del),
-                    ] {
-                        let function = if name == "__del__" {
-                            crate::make_builtin_function_with_arity(name, f, 1)
-                        } else {
-                            crate::make_builtin_function(name, f)
-                        };
-                        unsafe {
-                            pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                                pyre_object::gc_roots::shadow_stack_get(ns_slot),
-                                name,
-                                function,
-                            )
-                        };
-                    }
-                },
-                crate::typedef::w_object(),
-                <W_ScandirIterator as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-            );
-            // CPython 3.14 Modules/posixmodule.c creates ScandirIteratorType
-            // from an immutable module type spec.
-            crate::typedef::mark_cpython_heap_type(tp, true);
-            pyre_object::pyobject::set_instantiate(
-                unsafe { &*<W_ScandirIterator as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-                tp,
-            );
-            unsafe { pyre_object::w_type_set_hasuserdel(tp, true) };
-            // PyPy's `W_ScandirIterator.typedef` has no `__new__` and disallows
-            // subclassing; `scandir_fn` creates instances with
-            // `W_ScandirIterator::allocate_stable`.
-            unsafe {
-                pyre_object::typeobject::w_type_set_disallow_instantiation(tp);
-                pyre_object::typeobject::w_type_set_acceptable_as_base_class(tp, false);
-            }
-            tp
-        })
+        CELL.get_or_init(new_scandir_iter_type)
+    }
+
+    fn new_scandir_iter_type() -> PyObjectRef {
+        let tp = crate::typedef::make_builtin_type_with_layout(
+            SCANDIR_ITERATOR_NAME,
+            |ns| {
+                let _roots = pyre_object::gc_roots::push_roots();
+                let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(ns);
+                for (name, f) in [
+                    (
+                        "__iter__",
+                        scandir_iter_self as crate::gateway::BuiltinCodeFn,
+                    ),
+                    ("__next__", scandir_iter_next),
+                    ("__enter__", scandir_iter_self),
+                    ("__exit__", scandir_iter_close),
+                    ("close", scandir_iter_close),
+                    // [3.14-spec] `interp_scandir.py
+                    // W_ScandirIterator._finalize_` keeps finalization
+                    // RPython-internal and publishes no `__del__`.
+                    // `posixmodule.c ScandirIteratorType_slots` sets
+                    // `Py_tp_finalize`, which `typeobject.c slotdefs`
+                    // (`TPSLOT(__del__, tp_finalize, ...)`) exposes as a
+                    // `__del__` entry in the type dict; evidence is the C
+                    // source at v3.14.6. The arity-1 binding below makes
+                    // it callable as an ordinary method.
+                    ("__del__", scandir_iter_del),
+                ] {
+                    let function = if name == "__del__" {
+                        crate::make_builtin_function_with_arity(name, f, 1)
+                    } else {
+                        crate::make_builtin_function(name, f)
+                    };
+                    unsafe {
+                        pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
+                            pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                            name,
+                            function,
+                        )
+                    };
+                }
+            },
+            crate::typedef::w_object(),
+            <W_ScandirIterator as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+        );
+        // CPython 3.14 Modules/posixmodule.c creates ScandirIteratorType
+        // from an immutable module type spec.
+        crate::typedef::mark_cpython_heap_type(tp, true);
+        pyre_object::pyobject::set_instantiate(
+            unsafe { &*<W_ScandirIterator as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+            tp,
+        );
+        unsafe { pyre_object::w_type_set_hasuserdel(tp, true) };
+        // PyPy's `W_ScandirIterator.typedef` has no `__new__` and disallows
+        // subclassing; `scandir_fn` creates instances with
+        // `W_ScandirIterator::allocate_stable`.
+        unsafe {
+            pyre_object::typeobject::w_type_set_disallow_instantiation(tp);
+            pyre_object::typeobject::w_type_set_acceptable_as_base_class(tp, false);
+        }
+        tp
     }
 
     /// Allocate one `W_DirEntry` and append it to `list` (pinned at `list_slot`

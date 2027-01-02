@@ -228,23 +228,25 @@ fn init_weakref_type(ns: PyObjectRef) {
 }
 
 pub fn weakref_type() -> PyObjectRef {
-    WEAKREF_TYPE.get_or_init(|| {
-        // CPython exposes `_weakref.ref` as `weakref.ReferenceType`.
-        // The dotted builtin name supplies the public module while the type
-        // metadata getters expose the final component as the bare name.
-        let tp = crate::typedef::make_builtin_type_with_layout(
-            "weakref.ReferenceType",
-            init_weakref_type,
-            crate::typedef::w_object(),
-            &pyre_object::weakref::WEAKREF_LAYOUT_TYPE as *const PyType,
-        );
-        // This mixed-module type is created lazily after the eager
-        // `init_typeobjects` registry pass. Bind its translated static layout
-        // now, exactly as `py_class_typed!` and `getset_descriptor_type` do,
-        // so W_Weakref::allocate_stable stamps the live ReferenceType class.
-        pyre_object::set_instantiate(&pyre_object::weakref::WEAKREF_LAYOUT_TYPE, tp);
-        tp
-    })
+    WEAKREF_TYPE.get_or_init(new_weakref_type)
+}
+
+fn new_weakref_type() -> PyObjectRef {
+    // CPython exposes `_weakref.ref` as `weakref.ReferenceType`.
+    // The dotted builtin name supplies the public module while the type
+    // metadata getters expose the final component as the bare name.
+    let tp = crate::typedef::make_builtin_type_with_layout(
+        "weakref.ReferenceType",
+        init_weakref_type,
+        crate::typedef::w_object(),
+        &pyre_object::weakref::WEAKREF_LAYOUT_TYPE as *const PyType,
+    );
+    // This mixed-module type is created lazily after the eager
+    // `init_typeobjects` registry pass. Bind its translated static layout
+    // now, exactly as `py_class_typed!` and `getset_descriptor_type` do,
+    // so W_Weakref::allocate_stable stamps the live ReferenceType class.
+    pyre_object::set_instantiate(&pyre_object::weakref::WEAKREF_LAYOUT_TYPE, tp);
+    tp
 }
 
 /// pypy/module/_weakref/interp__weakref.py W_Proxy.typedef
@@ -292,21 +294,23 @@ fn init_proxy_type(ns: PyObjectRef) {
 /// built type object (same shape as [`crate::typedef::w_type`]).
 #[majit_macros::dont_look_inside]
 pub fn proxy_type() -> PyObjectRef {
-    PROXY_TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type_with_layout(
-            "weakref.ProxyType",
-            init_proxy_type,
-            crate::typedef::w_object(),
-            &pyre_object::weakref::PROXY_LAYOUT_TYPE as *const PyType,
-        );
-        pyre_object::set_instantiate(&pyre_object::weakref::PROXY_LAYOUT_TYPE, tp);
-        unsafe {
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-            // `proxy_typedef_dict` `__getattribute__` (`proxy_getattribute`).
-            pyre_object::w_type_set_dispatch_own_getattribute(tp);
-        }
-        tp
-    })
+    PROXY_TYPE.get_or_init(new_proxy_type)
+}
+
+fn new_proxy_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type_with_layout(
+        "weakref.ProxyType",
+        init_proxy_type,
+        crate::typedef::w_object(),
+        &pyre_object::weakref::PROXY_LAYOUT_TYPE as *const PyType,
+    );
+    pyre_object::set_instantiate(&pyre_object::weakref::PROXY_LAYOUT_TYPE, tp);
+    unsafe {
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+        // `proxy_typedef_dict` `__getattribute__` (`proxy_getattribute`).
+        pyre_object::w_type_set_dispatch_own_getattribute(tp);
+    }
+    tp
 }
 
 /// pypy/module/_weakref/interp__weakref.py W_CallableProxy.typedef
@@ -366,21 +370,23 @@ fn init_callable_proxy_type(ns: PyObjectRef) {
 /// `dont_look_inside` for the same reason as [`proxy_type`].
 #[majit_macros::dont_look_inside]
 pub fn callable_proxy_type() -> PyObjectRef {
-    CALLABLE_PROXY_TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type_with_layout(
-            "weakref.CallableProxyType",
-            init_callable_proxy_type,
-            crate::typedef::w_object(),
-            &pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE as *const PyType,
-        );
-        pyre_object::set_instantiate(&pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE, tp);
-        unsafe {
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-            // `callable_proxy_typedef_dict` shares `proxy_getattribute`.
-            pyre_object::w_type_set_dispatch_own_getattribute(tp);
-        }
-        tp
-    })
+    CALLABLE_PROXY_TYPE.get_or_init(new_callable_proxy_type)
+}
+
+fn new_callable_proxy_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type_with_layout(
+        "weakref.CallableProxyType",
+        init_callable_proxy_type,
+        crate::typedef::w_object(),
+        &pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE as *const PyType,
+    );
+    pyre_object::set_instantiate(&pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE, tp);
+    unsafe {
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+        // `callable_proxy_typedef_dict` shares `proxy_getattribute`.
+        pyre_object::w_type_set_dispatch_own_getattribute(tp);
+    }
+    tp
 }
 
 // ── WeakrefLifeline ───────────────────────────────────────────────────

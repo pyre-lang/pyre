@@ -23,37 +23,39 @@ static CAPSULE_TYPE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 pub(crate) fn capsule_type() -> PyObjectRef {
-    CAPSULE_TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type("PyCapsule", |ns| unsafe {
-            let _root_scope = pyre_object::gc_roots::push_roots();
-            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(ns);
-            crate::__pyre_put_new!(
-                ns_slot,
-                "__repr__",
-                crate::make_builtin_function_with_arity("__repr__", capsule_repr, 1)
-            );
-            // `PyCapsule_Type` carries no `tp_new`: every capsule comes from
-            // `PyCapsule_New`, which allocates the carrier directly.
-            crate::__pyre_put_new!(
-                ns_slot,
-                "__new__",
-                crate::typedef::make_new_descr(|_| {
-                    Err(crate::PyError::type_error(
-                        "cannot create 'PyCapsule' instances",
-                    ))
-                })
-            );
-        });
-        unsafe {
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
-            pyre_object::w_type_set_disallow_instantiation(tp);
-            // No `Py_TPFLAGS_BASETYPE` either -- a subclass would carry the name
-            // without the payload `is_capsule` reads.
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-        }
-        tp
-    })
+    CAPSULE_TYPE.get_or_init(new_capsule_type)
+}
+
+fn new_capsule_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type("PyCapsule", |ns| unsafe {
+        let _root_scope = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(ns);
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__repr__",
+            crate::make_builtin_function_with_arity("__repr__", capsule_repr, 1)
+        );
+        // `PyCapsule_Type` carries no `tp_new`: every capsule comes from
+        // `PyCapsule_New`, which allocates the carrier directly.
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__new__",
+            crate::typedef::make_new_descr(|_| {
+                Err(crate::PyError::type_error(
+                    "cannot create 'PyCapsule' instances",
+                ))
+            })
+        );
+    });
+    unsafe {
+        crate::objspace::std::mapdict::set_type_hasdict(tp, true);
+        pyre_object::w_type_set_disallow_instantiation(tp);
+        // No `Py_TPFLAGS_BASETYPE` either -- a subclass would carry the name
+        // without the payload `is_capsule` reads.
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+    }
+    tp
 }
 
 fn slot_get(carrier: PyObjectRef, key: &str) -> usize {

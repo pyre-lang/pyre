@@ -89,6 +89,7 @@
 
 use crate::flowspace::model::Variable;
 use crate::model::{CallTarget, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType};
+use crate::translator::rtyper::rrustvec::rust_vec_item_lltype;
 
 /// A recognized `RangeFrom { start }` aggregate feeding a residual
 /// `core::slice::index::<Impl>::index(slice, range)` call, captured during
@@ -274,15 +275,18 @@ fn rewire_one_slice_index_site(
         .ok_or_else(|| format!("{name}: no slice::index call consumes the RangeFrom value"))?;
 
     // `rlist.py ll_listslice_*` takes a GC list (`Ref`). An Int-banked
-    // receiver is a Vec header or a scalar fat pointer, not that list;
-    // minting the helper would `arraylen_gc` the header. Keep the ordinary
-    // residual (`slice_index` module header: a graph that never meets the
-    // rtyper retains the original FunDecl).
-    if receiver_is_int_banked(graph, &slice) {
-        return Err(format!(
-            "{name}: slice receiver is int-banked — declining getslice rewrite"
-        ));
-    }
+    // receiver is a Vec header or a scalar fat pointer. A rust-vec
+    // header, or the `ll_vec_items_*` address of one, is that list
+    // (`RustVecRepr.rtype_getslice`). A scalar integer is not; keep the
+    // ordinary residual so a graph that never meets the rtyper retains
+    // the original FunDecl.
+    let slice = if receiver_is_int_banked(graph, &slice) {
+        rust_vec_list_for_int_banked_slice(graph, &slice).ok_or_else(|| {
+            format!("{name}: slice receiver is int-banked — declining getslice rewrite")
+        })?
+    } else {
+        slice
+    };
 
     // 2. Consumer gate: the `RangeFrom` value must feed EXACTLY its own
     //    construction (`FieldWrite`) and this one index call. A range read by
@@ -1092,6 +1096,48 @@ fn slice_is_str(graph: &FunctionGraph, slice: &Variable) -> bool {
         }
     }
     false
+}
+
+/// The list `RustVecRepr.rtype_getslice` walks when `slice` is int-banked.
+///
+/// `Vec::deref` binds the dest as `ll_vec_items_*` (an Unsigned address).
+/// `AbstractBaseListRepr.rtype_getslice` takes the list, which is the
+/// header that call read. A header already stamped `rust_vec_lltype` is
+/// that list.
+fn rust_vec_list_for_int_banked_slice(graph: &FunctionGraph, slice: &Variable) -> Option<Variable> {
+    if slice
+        .concretetype
+        .borrow()
+        .as_ref()
+        .is_some_and(|ty| rust_vec_item_lltype(ty).is_some())
+    {
+        return Some(slice.clone());
+    }
+    let classes = crate::codewriter::getslice::LinkClasses::of(graph);
+    let same = |v: &Variable| classes.same(v, slice);
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        let Some(result) = op.result.as_ref() else {
+            continue;
+        };
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if !segments
+            .last()
+            .is_some_and(|leaf| leaf.starts_with("ll_vec_items_"))
+        {
+            continue;
+        }
+        if same(result) {
+            return args.first().cloned().map(LinkArg::into_variable);
+        }
+    }
+    None
 }
 
 /// `true` when `slice` lives in the integer register bank — a Vec header
@@ -3113,6 +3159,91 @@ mod tests {
             "<impl core::ops::index::Index<std::path::PathBuf,v0>>".into(),
             "index".into(),
         ]));
+    }
+
+    /// `ll_vec_items_*` is the item address of a rust-vec header.
+    /// RangeTo of that view is `getslice` of the header
+    /// (`RustVecRepr.rtype_getslice`).
+    #[test]
+    fn rust_vec_items_rangeto_rewrites_the_header() {
+        let mut g = FunctionGraph::new("test_rust_vec_items_rangeto");
+        let a = g.startblock;
+        let header = g
+            .push_op_var(a, OpKind::input("vec", ValueType::Int), true)
+            .unwrap();
+        g.push_inputarg_var(a, header.clone());
+        let items = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "majit_rlib",
+                        "lltypesystem",
+                        "rvec",
+                        "ll_vec_items_r",
+                    ]),
+                    args: crate::model::call_args(vec![header.clone()]),
+                    result_ty: ValueType::Unsigned,
+                },
+                true,
+            )
+            .unwrap();
+        let end = g
+            .push_op_var(a, OpKind::input("end", ValueType::Unsigned), true)
+            .unwrap();
+        g.push_inputarg_var(a, end.clone());
+        let range = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: rangeto_ctor_target(),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("core::ops::range::RangeTo".into())),
+                },
+                true,
+            )
+            .unwrap();
+        g.block_mut(a).operations.push(SpaceOperation {
+            result: None,
+            kind: end_field_write(&range, &end),
+        });
+        let sub = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: slice_index_call_target(),
+                    args: crate::model::call_args(vec![items, range.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(a, Some(sub));
+        let site = SliceIndexRangeToSite {
+            range_result: range,
+            end: end.clone(),
+        };
+        assert_eq!(rewire_slice_index_rangeto_sites(&mut g, &[site]), 1);
+        assert!(!has_residual_slice_index(&g));
+        let rewritten = g
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.first().map(String::as_str) == Some("__getslice_rangeto")
+                )
+            })
+            .unwrap_or_else(|| panic!("missing getslice marker; graph={}", g.dump()));
+        let OpKind::Call { args, .. } = &rewritten.kind else {
+            panic!("getslice is a Call");
+        };
+        assert_eq!(args[0].as_variable(), Some(&header));
+        assert_eq!(args[1].as_variable(), Some(&end));
     }
 
     /// An Int-banked `Vec` header is not a GC list. `vec_inherent_index_segments`

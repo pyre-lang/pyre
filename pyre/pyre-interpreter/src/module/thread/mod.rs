@@ -2777,34 +2777,36 @@ fn interrupt_main(
 /// line-by-line port of PyPy `lib_pypy/_structseq.py`.
 fn except_hook_args_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let ty = crate::_structseq::make_struct_seq(
-            "_thread._ExceptHookArgs",
-            &["exc_type", "exc_value", "exc_traceback", "thread"],
+    TYPE.get_or_init(new_except_hook_args_type)
+}
+
+fn new_except_hook_args_type() -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let ty = crate::_structseq::make_struct_seq(
+        "_thread._ExceptHookArgs",
+        &["exc_type", "exc_value", "exc_traceback", "thread"],
+    );
+    let ty_slot = pin_root_slot(ty);
+    unsafe {
+        // `make_struct_seq` already applies the per-type CPython BASETYPE
+        // suppression.  Its Layout deliberately retains tuple's TypeDef,
+        // so mutating that shared TypeDef here would make tuple itself
+        // unacceptable as a base.
+        let doc =
+            w_str_new("ExceptHookArgs\n\nType used to pass arguments to threading.excepthook.");
+        let doc_slot = pin_root_slot(doc);
+        let ty = pyre_object::gc_roots::shadow_stack_get(ty_slot);
+        let ns = pyre_object::w_type_get_dict_ptr(ty) as PyObjectRef;
+        let _root_scope = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(ns);
+        ::pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
+            ::pyre_object::gc_roots::shadow_stack_get(ns_slot),
+            "__doc__",
+            pyre_object::gc_roots::shadow_stack_get(doc_slot),
         );
-        let ty_slot = pin_root_slot(ty);
-        unsafe {
-            // `make_struct_seq` already applies the per-type CPython BASETYPE
-            // suppression.  Its Layout deliberately retains tuple's TypeDef,
-            // so mutating that shared TypeDef here would make tuple itself
-            // unacceptable as a base.
-            let doc =
-                w_str_new("ExceptHookArgs\n\nType used to pass arguments to threading.excepthook.");
-            let doc_slot = pin_root_slot(doc);
-            let ty = pyre_object::gc_roots::shadow_stack_get(ty_slot);
-            let ns = pyre_object::w_type_get_dict_ptr(ty) as PyObjectRef;
-            let _root_scope = pyre_object::gc_roots::push_roots();
-            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(ns);
-            ::pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                ::pyre_object::gc_roots::shadow_stack_get(ns_slot),
-                "__doc__",
-                pyre_object::gc_roots::shadow_stack_get(doc_slot),
-            );
-        }
-        pyre_object::gc_roots::shadow_stack_get(ty_slot)
-    })
+    }
+    pyre_object::gc_roots::shadow_stack_get(ty_slot)
 }
 
 #[inline]

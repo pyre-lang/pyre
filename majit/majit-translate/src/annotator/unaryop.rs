@@ -4541,6 +4541,8 @@ pub(crate) fn container_getanyitem(
         // constructor's `__pos_N` cells; `record_getattr` is the reader set
         // `ClassDef.generalize_attr` reflows (`Attribute.read_locations`).
         SomeValue::Instance(inst) => shaped_array_getanyitem(inst),
+        // `enumerate` and `reversed` wrap any value, so a container without
+        // `getanyitem` is first seen here.
         other => std::panic::panic_any(AnnotatorError::new(format!(
             "getanyitem: unsupported container {other:?}\n  in {}",
             position

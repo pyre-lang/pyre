@@ -606,28 +606,30 @@ fn fill_pycfunction_ns(ns: PyObjectRef) {
 /// back from `PyCFunction_GetFunction` but an error, which a caller spelling
 /// the two as one expression does not look for.
 pub fn pycfunction_type() -> PyObjectRef {
-    PYCFUNCTION_TYPE_OBJ.get_or_init(|| {
-        // [3.15-spec] The typedefs of `W_PyCFunctionObject` and
-        // `BuiltinFunction` are unrelated, and `inspect.py` asks
-        // `is_cpyext_builtin_function` beside `types.BuiltinFunctionType`.
-        // `PyCFunction_Type` is the type of both kinds, so `isinstance` with
-        // `types.BuiltinFunctionType` has to hold. The `isbuiltin` cases of
-        // `cpyext/test_type_dict.py`, measured on 3.15t, require that. No JIT
-        // hint reads the base.
-        let tp = crate::typedef::builtin_type_or_alloc_failed(
-            crate::typedef::make_builtin_type_with_layout(
-                "builtin_function_or_method",
-                fill_pycfunction_ns,
-                crate::typedef::gettypeobject(&crate::function::BUILTIN_FUNCTION_TYPE),
-                <W_PyCFunctionObject as PyreClassPyTypeOf>::PYTYPE,
-            ),
-        );
-        pyre_object::pyobject::set_instantiate(&PYCFUNCTIONOBJECT_TYPE, tp);
-        unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
-        // The payload has no lifeline.
-        unsafe { pyre_object::typeobject::w_type_set_weakrefable(tp, false) };
-        tp
-    })
+    PYCFUNCTION_TYPE_OBJ.get_or_init(new_pycfunction_type)
+}
+
+fn new_pycfunction_type() -> PyObjectRef {
+    // [3.15-spec] The typedefs of `W_PyCFunctionObject` and
+    // `BuiltinFunction` are unrelated, and `inspect.py` asks
+    // `is_cpyext_builtin_function` beside `types.BuiltinFunctionType`.
+    // `PyCFunction_Type` is the type of both kinds, so `isinstance` with
+    // `types.BuiltinFunctionType` has to hold. The `isbuiltin` cases of
+    // `cpyext/test_type_dict.py`, measured on 3.15t, require that. No JIT
+    // hint reads the base.
+    let tp = crate::typedef::builtin_type_or_alloc_failed(
+        crate::typedef::make_builtin_type_with_layout(
+            "builtin_function_or_method",
+            fill_pycfunction_ns,
+            crate::typedef::gettypeobject(&crate::function::BUILTIN_FUNCTION_TYPE),
+            <W_PyCFunctionObject as PyreClassPyTypeOf>::PYTYPE,
+        ),
+    );
+    pyre_object::pyobject::set_instantiate(&PYCFUNCTIONOBJECT_TYPE, tp);
+    unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
+    // The payload has no lifeline.
+    unsafe { pyre_object::typeobject::w_type_set_weakrefable(tp, false) };
+    tp
 }
 
 /// The carrier a `METH_METHOD` row gets, which is everything `pycfunction_type`
@@ -636,20 +638,22 @@ pub fn pycfunction_type() -> PyObjectRef {
 /// This is what `PyCMethod_Type` names, and it derives from
 /// `PyCFunction_Type`, so `PyCFunction_Check` answers yes for one.
 pub fn pycmethod_type() -> PyObjectRef {
-    PYCMETHOD_TYPE_OBJ.get_or_init(|| {
-        let tp = crate::typedef::builtin_type_or_alloc_failed(
-            crate::typedef::make_builtin_type_with_layout(
-                "builtin_method",
-                |_ns| {},
-                pycfunction_type(),
-                <W_PyCBuiltinMethodObject as PyreClassPyTypeOf>::PYTYPE,
-            ),
-        );
-        pyre_object::pyobject::set_instantiate(&PYCBUILTINMETHODOBJECT_TYPE, tp);
-        unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
-        unsafe { pyre_object::typeobject::w_type_set_weakrefable(tp, false) };
-        tp
-    })
+    PYCMETHOD_TYPE_OBJ.get_or_init(new_pycmethod_type)
+}
+
+fn new_pycmethod_type() -> PyObjectRef {
+    let tp = crate::typedef::builtin_type_or_alloc_failed(
+        crate::typedef::make_builtin_type_with_layout(
+            "builtin_method",
+            |_ns| {},
+            pycfunction_type(),
+            <W_PyCBuiltinMethodObject as PyreClassPyTypeOf>::PYTYPE,
+        ),
+    );
+    pyre_object::pyobject::set_instantiate(&PYCBUILTINMETHODOBJECT_TYPE, tp);
+    unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
+    unsafe { pyre_object::typeobject::w_type_set_weakrefable(tp, false) };
+    tp
 }
 
 /// Whether `carrier` is one of this module's own typed payloads.

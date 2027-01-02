@@ -1763,27 +1763,29 @@ fn new_io_base_type() -> PyObjectRef {
 #[majit_macros::dont_look_inside]
 pub(crate) fn raw_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let base = io_base_type();
-        let layout = unsafe { pyre_object::w_type_get_layout_ptr(base) };
-        // `W_RawIOBase.typedef.applevel_subclasses_base = W_IOBase`;
-        // `TypeCache.build` therefore supplies W_IOBase's TypeDef as the
-        // override instead of minting a sibling Layout.
-        let tp = crate::typedef::make_builtin_type_with_overridetypedef(
-            "_io._RawIOBase",
-            init_rawiobase_type,
-            base,
-            unsafe { (*layout).typedef },
-        );
-        // `_iomodule.c:ADD_TYPE` creates rawiobase_spec as immutable heap.
-        crate::typedef::mark_cpython_heap_type(tp, true);
-        unsafe {
-            pyre_object::w_type_set_acceptable_as_base_class(tp, true);
-            pyre_object::w_type_set_weakrefable(tp, true);
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
-        }
-        tp
-    })
+    TYPE.get_or_init(new_raw_iobase_type)
+}
+
+fn new_raw_iobase_type() -> PyObjectRef {
+    let base = io_base_type();
+    let layout = unsafe { pyre_object::w_type_get_layout_ptr(base) };
+    // `W_RawIOBase.typedef.applevel_subclasses_base = W_IOBase`;
+    // `TypeCache.build` therefore supplies W_IOBase's TypeDef as the
+    // override instead of minting a sibling Layout.
+    let tp = crate::typedef::make_builtin_type_with_overridetypedef(
+        "_io._RawIOBase",
+        init_rawiobase_type,
+        base,
+        unsafe { (*layout).typedef },
+    );
+    // `_iomodule.c:ADD_TYPE` creates rawiobase_spec as immutable heap.
+    crate::typedef::mark_cpython_heap_type(tp, true);
+    unsafe {
+        pyre_object::w_type_set_acceptable_as_base_class(tp, true);
+        pyre_object::w_type_set_weakrefable(tp, true);
+        crate::objspace::std::mapdict::set_type_hasdict(tp, true);
+    }
+    tp
 }
 
 /// PyPy `space.gettypefor(W_FileIO)`: one process-global concrete raw type.
@@ -1793,39 +1795,41 @@ pub(crate) fn raw_iobase_type() -> PyObjectRef {
 #[majit_macros::dont_look_inside]
 pub(crate) fn fileio_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let tp = interp_fileio::type_object();
-        let type_ns = unsafe { pyre_object::w_type_get_dict_ptr(tp) } as PyObjectRef;
-        let _roots = pyre_object::gc_roots::push_roots();
-        // Both words already exist. Sequential `pin_root(type_ns)` would be a
-        // safepoint while `tp` is still unpublished (`RootScope::pin_roots`).
-        let tp_base = pyre_object::gc_roots::pin_roots(&[tp, type_ns]);
-        let ns_slot = tp_base + 1;
-        crate::builtins::init_file_wrapper_type(pyre_object::gc_roots::shadow_stack_get(ns_slot));
-        crate::builtins::init_fileio_type(pyre_object::gc_roots::shadow_stack_get(ns_slot));
-        let init_fn = crate::gateway::function_set_null_positional_defaults(
-            crate::make_builtin_function_with_signature(
-                "__init__",
-                crate::builtins::fileio_init,
-                crate::gateway::Signature::new(
-                    vec!["self", "file", "mode", "closefd", "opener"],
-                    None,
-                    None,
-                    0,
-                    1,
-                ),
-            ),
-            3,
-        );
-        let init_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(init_fn);
-        type_method(
-            pyre_object::gc_roots::shadow_stack_get(ns_slot),
+    TYPE.get_or_init(new_fileio_type)
+}
+
+fn new_fileio_type() -> PyObjectRef {
+    let tp = interp_fileio::type_object();
+    let type_ns = unsafe { pyre_object::w_type_get_dict_ptr(tp) } as PyObjectRef;
+    let _roots = pyre_object::gc_roots::push_roots();
+    // Both words already exist. Sequential `pin_root(type_ns)` would be a
+    // safepoint while `tp` is still unpublished (`RootScope::pin_roots`).
+    let tp_base = pyre_object::gc_roots::pin_roots(&[tp, type_ns]);
+    let ns_slot = tp_base + 1;
+    crate::builtins::init_file_wrapper_type(pyre_object::gc_roots::shadow_stack_get(ns_slot));
+    crate::builtins::init_fileio_type(pyre_object::gc_roots::shadow_stack_get(ns_slot));
+    let init_fn = crate::gateway::function_set_null_positional_defaults(
+        crate::make_builtin_function_with_signature(
             "__init__",
-            pyre_object::gc_roots::shadow_stack_get(init_slot),
-        );
-        pyre_object::gc_roots::shadow_stack_get(tp_base)
-    })
+            crate::builtins::fileio_init,
+            crate::gateway::Signature::new(
+                vec!["self", "file", "mode", "closefd", "opener"],
+                None,
+                None,
+                0,
+                1,
+            ),
+        ),
+        3,
+    );
+    let init_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(init_fn);
+    type_method(
+        pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        "__init__",
+        pyre_object::gc_roots::shadow_stack_get(init_slot),
+    );
+    pyre_object::gc_roots::shadow_stack_get(tp_base)
 }
 
 #[cfg(all(windows, feature = "host_env", not(feature = "sandbox")))]
@@ -1848,41 +1852,45 @@ pub(crate) fn buffered_random_type() -> PyObjectRef {
 #[majit_macros::dont_look_inside]
 pub(crate) fn buffered_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type_with_base(
-            "_io._BufferedIOBase",
-            init_buffered_iobase_type,
-            io_base_type(),
-        );
-        // `_iomodule.c:ADD_TYPE` creates bufferediobase_spec as immutable heap.
-        crate::typedef::mark_cpython_heap_type(tp, true);
-        unsafe {
-            pyre_object::w_type_set_acceptable_as_base_class(tp, true);
-            pyre_object::w_type_set_weakrefable(tp, true);
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
-        }
-        tp
-    })
+    TYPE.get_or_init(new_buffered_iobase_type)
+}
+
+fn new_buffered_iobase_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type_with_base(
+        "_io._BufferedIOBase",
+        init_buffered_iobase_type,
+        io_base_type(),
+    );
+    // `_iomodule.c:ADD_TYPE` creates bufferediobase_spec as immutable heap.
+    crate::typedef::mark_cpython_heap_type(tp, true);
+    unsafe {
+        pyre_object::w_type_set_acceptable_as_base_class(tp, true);
+        pyre_object::w_type_set_weakrefable(tp, true);
+        crate::objspace::std::mapdict::set_type_hasdict(tp, true);
+    }
+    tp
 }
 
 #[majit_macros::dont_look_inside]
 pub(crate) fn text_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type_with_base(
-            "_io._TextIOBase",
-            init_text_iobase_type,
-            io_base_type(),
-        );
-        // `_iomodule.c:ADD_TYPE` creates textiobase_spec as immutable heap.
-        crate::typedef::mark_cpython_heap_type(tp, true);
-        unsafe {
-            pyre_object::w_type_set_acceptable_as_base_class(tp, true);
-            pyre_object::w_type_set_weakrefable(tp, true);
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
-        }
-        tp
-    })
+    TYPE.get_or_init(new_text_iobase_type)
+}
+
+fn new_text_iobase_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type_with_base(
+        "_io._TextIOBase",
+        init_text_iobase_type,
+        io_base_type(),
+    );
+    // `_iomodule.c:ADD_TYPE` creates textiobase_spec as immutable heap.
+    crate::typedef::mark_cpython_heap_type(tp, true);
+    unsafe {
+        pyre_object::w_type_set_acceptable_as_base_class(tp, true);
+        pyre_object::w_type_set_weakrefable(tp, true);
+        crate::objspace::std::mapdict::set_type_hasdict(tp, true);
+    }
+    tp
 }
 
 pub(crate) fn call_method_result(

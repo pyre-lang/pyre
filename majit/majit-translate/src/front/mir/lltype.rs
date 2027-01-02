@@ -9647,6 +9647,9 @@ pub(in crate::front::mir) fn dont_look_inside_return_container_root(
     if tyref_returns_address_pair(ty, llbc) {
         return None;
     }
+    if spelling_projects_as_gcarray_list(&spelling, struct_fields) {
+        return Some(spelling);
+    }
     slice_or_vec_container_root_spelling(&spelling)
         .map(str::to_string)
         .or_else(|| tuple_with_gcarray_ptr_item_spelling(ty, llbc, struct_fields))
@@ -9673,6 +9676,24 @@ fn tuple_with_gcarray_ptr_item_spelling(
                 .is_some()
         })
         .then(|| format!("({items})"))
+}
+
+/// Pointer / wrapper spelling whose field projection is the GcArray list
+/// (`lltype.py` `GcArray`, `rlist.py` `FixedSizeListRepr`).
+fn spelling_projects_as_gcarray_list(
+    spelling: &str,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> bool {
+    if type_spelling_is_fixed_object_array(spelling)
+        || majit_ir::descr::is_object_gcarray_items_block(spelling)
+    {
+        return true;
+    }
+    let mut root = spelling.trim();
+    if let Some(pointee) = crate::front::typestr::peel_pointer_prefix(root) {
+        root = pointee.trim().trim_start_matches("mut ");
+    }
+    crate::annotator::bookkeeper::gcarray_wrapper_items_field(root, struct_fields).is_some()
 }
 
 /// Spellings whose residual stub must be `SomeList`, not a classdef-less

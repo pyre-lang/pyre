@@ -15850,8 +15850,6 @@ pub(in crate::front::mir) fn place_base_local(place: &Place) -> Option<usize> {
     }
 }
 
-/// Item kind of the `Vec` of one-word items whose `deref` / `deref_mut`
-/// call defines MIR `local`.
 /// Item kind of the one-word `Vec` whose `Deref` / `DerefMut` / `as_mut_slice`
 /// call defines MIR `local` (possibly through Charon forwarding copies /
 /// reborrows matching [`rust_vec_deref_reverse_only_watched`]).
@@ -15860,35 +15858,20 @@ pub(in crate::front::mir) fn local_is_rust_vec_deref(
     llbc: &Llbc,
     local: usize,
 ) -> Option<majit_ir::rvec::VecItemKind> {
+    rust_vec_view_receiver(body, llbc, local, |reg| is_deref_call(reg, llbc)).map(|(kind, _)| kind)
+}
+
+/// Item kind and receiver local of the `is_view` call on a one-word `Vec`
+/// that defines MIR `local`. The receiver is `None` when the operand is not
+/// a local.
+fn rust_vec_view_receiver(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+    is_view: impl Fn(&RegularCall) -> bool,
+) -> Option<(majit_ir::rvec::VecItemKind, Option<usize>)> {
     let forward_blocks = forward_reachable_mask(llbc, body);
-    let mut origin = local;
-    let mut visited = bit_set::BitSet::new();
-    while visited.insert(origin) {
-        let mut next = None;
-        for (bb_idx, bb) in body.body().iter().enumerate() {
-            if !forward_blocks[bb_idx] {
-                continue;
-            }
-            for stmt in &bb.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                if matches!(place.kind, PlaceKind::Local(i) if i as usize == origin)
-                    && let Some(src) = slice_forward_source(rvalue)
-                {
-                    next = Some(src);
-                    break;
-                }
-            }
-            if next.is_some() {
-                break;
-            }
-        }
-        match next {
-            Some(src) => origin = src,
-            None => break,
-        }
-    }
+    let origin = slice_forward_origin(body, &forward_blocks, local);
     body.body().iter().enumerate().find_map(|(bb_idx, bb)| {
         if !forward_blocks[bb_idx] {
             return None;
@@ -15902,11 +15885,126 @@ pub(in crate::front::mir) fn local_is_rust_vec_deref(
         let CallFunc::Regular(reg) = &call.func else {
             return None;
         };
-        if !is_deref_call(reg, llbc) {
+        if !is_view(reg) {
             return None;
         }
-        tyref_rust_vec_item_kind(operand_tyref(call.args.first()?)?, llbc)
+        let kind = tyref_rust_vec_item_kind(operand_tyref(call.args.first()?)?, llbc)?;
+        Some((kind, operand_local(call.args.first())))
     })
+}
+
+/// The local `local` is a copy, move or reborrow of, through any number of
+/// [`slice_forward_source`] assignments.
+fn slice_forward_origin(body: &Unstructured, forward_blocks: &[bool], local: usize) -> usize {
+    let mut origin = local;
+    let mut visited = bit_set::BitSet::new();
+    while visited.insert(origin) {
+        match slice_forward_step(body, forward_blocks, origin) {
+            Some(src) => origin = src,
+            None => break,
+        }
+    }
+    origin
+}
+
+/// One [`slice_forward_source`] assignment of `local`.
+fn slice_forward_step(body: &Unstructured, forward_blocks: &[bool], local: usize) -> Option<usize> {
+    body.body()
+        .iter()
+        .enumerate()
+        .filter(|(bb_idx, _)| forward_blocks[*bb_idx])
+        .flat_map(|(_, bb)| &bb.statements)
+        .find_map(|stmt| match stmt.stmt_kind_ref() {
+            Ok(StmtKind::Assign(place, rvalue))
+                if matches!(place.kind, PlaceKind::Local(i) if i as usize == local) =>
+            {
+                slice_forward_source(rvalue)
+            }
+            _ => None,
+        })
+}
+
+/// Whether `local` is written once: by its parameter, one statement or one
+/// call. The definition a backward walk finds is then the value every use
+/// reads.
+fn local_has_one_definition(body: &Unstructured, llbc: &Llbc, local: usize) -> bool {
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    let is_local = |place: &Place| matches!(place.kind, PlaceKind::Local(i) if i as usize == local);
+    let mut definitions = usize::from((1..=body.locals.arg_count as usize).contains(&local));
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward_blocks[bb_idx] {
+            continue;
+        }
+        definitions += bb
+            .statements
+            .iter()
+            .filter(|stmt| {
+                matches!(stmt.stmt_kind_ref(), Ok(StmtKind::Assign(place, _)) if is_local(place))
+            })
+            .count();
+        if matches!(bb.term_ref(llbc), Ok(TermKind::Call { call, .. }) if is_local(&call.dest)) {
+            definitions += 1;
+        }
+    }
+    definitions == 1
+}
+
+impl Lowering<'_> {
+    /// The `Vec` whose whole-slice view MIR `local` is, when that header is a
+    /// value of block `bb_id`. `iter` of the view is `iter` of the list
+    /// (`rlist.py` `AbstractBaseListRepr.rtype_iter`): the view's own words
+    /// are an address and a length, which no iterator Repr takes. A view of
+    /// a part of the `Vec` is not followed.
+    pub(in crate::front::mir) fn vec_header_of_whole_slice_view(
+        &self,
+        bb_id: BlockId,
+        local: usize,
+    ) -> Option<Variable> {
+        let forward_blocks = forward_reachable_mask(self.llbc, self.body);
+        // `local`, then each local it is a copy or reborrow of. A local with
+        // another definition ends the walk.
+        let forwarded = |local: usize| {
+            let mut chain = vec![local];
+            while let Some(&last) = chain.last()
+                && local_has_one_definition(self.body, self.llbc, last)
+                && let Some(src) = slice_forward_step(self.body, &forward_blocks, last)
+                && !chain.contains(&src)
+            {
+                chain.push(src);
+            }
+            chain
+        };
+        let view = *forwarded(local).last()?;
+        if !local_has_one_definition(self.body, self.llbc, view) {
+            return None;
+        }
+        let (_, receiver) = rust_vec_view_receiver(self.body, self.llbc, view, |reg| {
+            is_deref_call(reg, self.llbc) || is_rust_vec_slice_view_call(reg, self.llbc)
+        })?;
+        let block = self.graph.block(bb_id);
+        forwarded(receiver?)
+            .into_iter()
+            .rev()
+            .find_map(|candidate| {
+                // A reference local with another definition can name another
+                // `Vec` by now. A `Vec` local cannot: it is borrowed.
+                let ty = &self.body.locals.locals.get(candidate)?.ty;
+                if tyref_node(ty, self.llbc)
+                    .and_then(|node| strip_ty_indirections(node, self.llbc))
+                    .is_none_or(|node| node.get("Ref").is_some() || node.get("RawPtr").is_some())
+                    && !local_has_one_definition(self.body, self.llbc, candidate)
+                {
+                    return None;
+                }
+                let header = self.local_var.get(candidate)?.as_ref()?.one().ok()?;
+                let defined = block.inputargs.contains(&header)
+                    || block
+                        .operations
+                        .iter()
+                        .any(|op| op.result.as_ref() == Some(&header));
+                defined.then_some(header)
+            })
+    }
 }
 
 pub(in crate::front::mir) fn is_rust_vec_slice_view_call(reg: &RegularCall, llbc: &Llbc) -> bool {

@@ -218,18 +218,20 @@ fn wchar_is_signed() -> bool {
 
 /// `newtype.py new_void_type`.
 pub fn new_void_type() -> PyObjectRef {
-    VOID_TYPE.get_or_init(|| {
-        ctypeobj::new_ctype(
-            ctypeobj::KIND_VOID,
-            -1,
-            "void",
-            "void".len() as i64,
-            -1,
-            pyre_object::PY_NULL,
-            -1,
-            0,
-        )
-    })
+    VOID_TYPE.get_or_init(build_void_type)
+}
+
+fn build_void_type() -> PyObjectRef {
+    ctypeobj::new_ctype(
+        ctypeobj::KIND_VOID,
+        -1,
+        "void",
+        "void".len() as i64,
+        -1,
+        pyre_object::PY_NULL,
+        -1,
+        0,
+    )
 }
 
 /// `newtype.py _new_voidp_type`.
@@ -238,7 +240,8 @@ pub fn new_voidp_type() -> Result<PyObjectRef, PyError> {
         return Ok(cached);
     }
     let obj = new_pointer_type(new_void_type())?;
-    Ok(VOID_POINTER_TYPE.get_or_init(|| obj))
+    VOID_POINTER_TYPE.set(obj);
+    Ok(VOID_POINTER_TYPE.get().unwrap_or(obj))
 }
 
 /// `newtype.py _new_chara_type`.
@@ -249,7 +252,8 @@ pub fn new_chara_type() -> Result<PyObjectRef, PyError> {
     let w_char = new_primitive_type("char")?;
     let w_charp = new_pointer_type(w_char)?;
     let obj = new_array_type(w_charp, -1)?;
-    Ok(CHAR_ARRAY_TYPE.get_or_init(|| obj))
+    CHAR_ARRAY_TYPE.set(obj);
+    Ok(CHAR_ARRAY_TYPE.get().unwrap_or(obj))
 }
 
 /// `newtype.py _new_pointer_type` — `W_CType._pointer_type`'s memo, which
@@ -484,15 +488,17 @@ fn complete_sflags(mut sflags: i64) -> i64 {
 pub fn ffi_error() -> PyObjectRef {
     static FFI_ERROR: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    FFI_ERROR.get_or_init(|| {
-        let w_exception = pyre_interpreter::builtins::lookup_exc_class("Exception")
-            .expect("Exception must be installed before _cffi_backend init");
-        pyre_interpreter::builtins::make_exc_type(
-            "ffi.error",
-            pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
-            w_exception,
-        )
-    })
+    FFI_ERROR.get_or_init(new_ffi_error)
+}
+
+fn new_ffi_error() -> PyObjectRef {
+    let w_exception = pyre_interpreter::builtins::lookup_exc_class("Exception")
+        .expect("Exception must be installed before _cffi_backend init");
+    pyre_interpreter::builtins::make_exc_type(
+        "ffi.error",
+        pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
+        w_exception,
+    )
 }
 
 /// `newtype.py new_struct_type`.

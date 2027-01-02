@@ -74,23 +74,22 @@ static CFUNCPTR_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 /// The native `CFuncPtr` type object (cached, `hasdict=true`).
 pub(super) fn cfuncptr_type() -> PyObjectRef {
-    CFUNCPTR_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
-            "CFuncPtr",
-            init_cfuncptr_type,
-            cdata::cdata_type(),
-        );
-        unsafe {
-            pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true);
-            pyre_object::w_type_set_weakrefable(tp, true);
-            // PyPy `function.py:CFuncPtr.__metaclass__ = CFuncPtrType`.
-            pyre_object::typeobject::w_type_set_w_class(
-                tp,
-                super::metaclass::pycfuncptrtype_type(),
-            );
-        }
-        super::finish_cpython_type(tp, "_ctypes", true)
-    })
+    CFUNCPTR_TYPE_OBJ.get_or_init(new_cfuncptr_type)
+}
+
+fn new_cfuncptr_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_base(
+        "CFuncPtr",
+        init_cfuncptr_type,
+        cdata::cdata_type(),
+    );
+    unsafe {
+        pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true);
+        pyre_object::w_type_set_weakrefable(tp, true);
+        // PyPy `function.py:CFuncPtr.__metaclass__ = CFuncPtrType`.
+        pyre_object::typeobject::w_type_set_w_class(tp, super::metaclass::pycfuncptrtype_type());
+    }
+    super::finish_cpython_type(tp, "_ctypes", true)
 }
 
 fn init_cfuncptr_type(ns: PyObjectRef) {

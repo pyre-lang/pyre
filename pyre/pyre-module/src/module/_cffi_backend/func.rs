@@ -31,23 +31,25 @@ static OFFSET_IN_BYTES_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 fn offset_in_bytes_type() -> PyObjectRef {
-    OFFSET_IN_BYTES_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_cffi_backend._OffsetInBytes",
-            |_| {},
-            pyre_interpreter::typedef::w_object(),
-            <OffsetInBytes as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<OffsetInBytes as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        unsafe {
-            pyre_object::w_type_set_disallow_instantiation(tp);
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-        }
-        tp
-    })
+    OFFSET_IN_BYTES_TYPE_OBJ.get_or_init(new_offset_in_bytes_type)
+}
+
+fn new_offset_in_bytes_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_cffi_backend._OffsetInBytes",
+        |_| {},
+        pyre_interpreter::typedef::w_object(),
+        <OffsetInBytes as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<OffsetInBytes as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    unsafe {
+        pyre_object::w_type_set_disallow_instantiation(tp);
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+    }
+    tp
 }
 
 /// The positional-or-keyword binding a `gateway.py` `unwrap_spec` wrapper does

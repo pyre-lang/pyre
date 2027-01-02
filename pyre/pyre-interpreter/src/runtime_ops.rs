@@ -1164,10 +1164,8 @@ pub fn build_map_from_refs(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     // back.  `build_set_from_refs` reaches the same bracket through
     // `builtin_set_add_items_impl`.
     let _roots = pyre_object::gc_roots::push_roots();
-    let items_base = pyre_object::gc_roots::shadow_stack_len();
-    for &item in items {
-        let _ = pyre_object::gc_roots::pin_root(item);
-    }
+    // Every operand is written before the first safepoint.
+    let items_base = _roots.pin_roots(items);
     let dict_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_dict_new());
     let dict = || pyre_object::gc_roots::shadow_stack_get(dict_slot);

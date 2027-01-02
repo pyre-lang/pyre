@@ -17298,9 +17298,20 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
             .any(|op| op.starts_with("residual_call_") && op.ends_with("_i")),
         "the STR length must not be a Signed residual; ops={descr_str_ops:?}"
     );
+    // The backend inliner may leave the constructor in its own graph.
+    // jtransform.py Transformer.handle_regular_call puts the callee's
+    // JitCode in the first operand. Follow that exact edge to the allocation
+    // checked below, so an unrelated inline call cannot satisfy this test.
+    let wraps = crate::jitcode_runtime::decoded_ops(&descr_str.code)
+        .skip(strlen_at + 1)
+        .any(|op| {
+            op.opname == "new_with_vtable"
+                || (op.opname == "inline_call_ir_r"
+                    && inline_call_callee_index(&descr_str.code, &op) == Some(newutf8.index()))
+        });
     assert!(
-        descr_str_ops[strlen_at..].contains(&"new_with_vtable"),
-        "descr_str must wrap through the inlined newutf8 body; ops={descr_str_ops:?}"
+        wraps,
+        "descr_str must allocate or enter newutf8 after strlen; ops={descr_str_ops:?}"
     );
     assert!(
         newutf8_ops.iter().any(|op| *op == "new_with_vtable"),

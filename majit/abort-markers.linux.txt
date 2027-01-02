@@ -3,7 +3,7 @@
 # name may leave this list, and may not join it.  A listed graph is
 # unsafe: tracing into its marker panics, and a blackhole that reaches
 # the marker repeats effects.
-# corpus=55de0543836de99a platform=linux
+# corpus=8f1b9519245e6a5a platform=linux
 raw-address	baseobjspace::SimpleBufferBytes::as_bytes
 raw-address	baseobjspace::charbuf_w::closure::<impl core::ops::function::FnOnce<pyre_interpreter::baseobjspace::charbuf_w::closure,(core::option::Option<pyre_interpreter::baseobjspace::SimpleBufferBytes>,)>>::call_once
 raw-address	buffer::Buffer::<impl core::clone::Clone<pyre_object::buffer::Buffer>>::clone
@@ -20,6 +20,7 @@ raw-address	module::_hashlib::W_HashState::update
 raw-address	module::_hashlib::W_Hmac::copy
 raw-address	module::_hashlib::W_Hmac::digest
 raw-address	module::_hashlib::W_Hmac::update
+raw-address	module::_io::interp_stringio::UnicodeIO::resize
 raw-address	module::_io::interp_textio::W_TextIOWrapper::read_all
 raw-address	module::_io::interp_textio::W_TextIOWrapper::seek
 raw-address	module::_lsprof::W_Profiler::clear
@@ -38,11 +39,6 @@ raw-address	module::thread::handle_class::W_ThreadHandle::ident
 raw-address	module::thread::handle_class::W_ThreadHandle::is_done
 raw-address	module::thread::rlock_class::W_RLock::acquire
 raw-address	pycode::box_code_constant_inheriting_unit
-raw-address	type_methods::format_finite_float
-raw-address	type_methods::format_int_or_long_kind
-raw-address	type_methods::format_with_spec
-raw-address	type_methods::get_locale
-raw-address	type_methods::validate_float_spec
 raw-address	typeobject::Layout::expands_equal
 raw-address	warn::warn_category_w_source
 unwired-ref-result	error::PyError::clean_strerror
@@ -52,5 +48,3 @@ unwired-ref-result	module::_pickle::unpickler::W_Unpickler::find_class
 unwired-ref-result	module::_ssl::context_methods::<Impl>::load_dh_params::closure::<impl core::ops::function::FnOnce<pyre_module::module::_ssl::context_methods::<Impl>::load_dh_params::closure,(core::io::error::Error,)>>::call_once
 unwired-ref-result	module::_warnings::do_warn_explicit
 unwired-ref-result	module::posix::interp_posix::urandom
-unwired-ref-result	type_methods::format_finite_float
-unwired-ref-result	type_methods::format_int_or_long_kind

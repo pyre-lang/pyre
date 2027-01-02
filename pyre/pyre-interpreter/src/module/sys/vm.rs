@@ -198,31 +198,33 @@ fn get_sizeof(w_obj: PyObjectRef) -> crate::PyResult {
 /// typedef slots so every stub instance supports `setattr`.
 fn sys_namespace_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type("sys.namespace", |ns| {
-            let _root_scope = pyre_object::gc_roots::push_roots();
-            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(ns);
-            unsafe {
-                crate::__pyre_put_new!(
-                    ns_slot,
+    TYPE.get_or_init(new_sys_namespace_type)
+}
+
+fn new_sys_namespace_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type("sys.namespace", |ns| {
+        let _root_scope = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(ns);
+        unsafe {
+            crate::__pyre_put_new!(
+                ns_slot,
+                "__init__",
+                crate::gateway::make_builtin_function_passthrough1(
                     "__init__",
-                    crate::gateway::make_builtin_function_passthrough1(
-                        "__init__",
-                        sys_namespace_init,
-                        sys_namespace_init_args,
-                    )
+                    sys_namespace_init,
+                    sys_namespace_init_args,
                 )
-            };
-        });
-        // The stubs want a per-instance mapdict store; a `__dict__`
-        // rawdict key would instead claim the typedef manages the dict
-        // (typedef.py:40) and suppress the mapdict one
-        // (typeobject.py:253-257), so flip `hasdict` directly — the
-        // `create_dict_slot` flag flip (typeobject.py).
-        unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        tp
-    })
+            )
+        };
+    });
+    // The stubs want a per-instance mapdict store; a `__dict__`
+    // rawdict key would instead claim the typedef manages the dict
+    // (`TypeDef.__init__`) and suppress the mapdict one
+    // (`W_TypeObject.__init__`), so flip `hasdict` directly — the
+    // `create_dict_slot` flag flip (typeobject.py).
+    unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    tp
 }
 
 fn sys_namespace_init(args: &[PyObjectRef]) -> crate::PyResult {
@@ -574,162 +576,164 @@ pub(crate) unsafe fn is_simple_namespace(obj: PyObjectRef) -> bool {
 /// "cannot set 'foo' attribute of immutable type 'types.SimpleNamespace'".
 pub(crate) fn simple_namespace_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        // PyPy owns this as the app-level class
-        // `lib_pypy._structseq.SimpleNamespace`, so it keeps `object`'s
-        // TypeDef/Layout instead of introducing an interpreter TypeDef merely
-        // because pyre materialises its methods in Rust.
-        let object = crate::typedef::w_object();
-        let object_layout = unsafe { pyre_object::w_type_get_layout_ptr(object) };
-        let object_typedef = unsafe { (*object_layout).typedef };
-        let tp = crate::typedef::make_builtin_type_with_overridetypedef(
-            "types.SimpleNamespace",
-            |ns| {
-                let _roots = pyre_object::gc_roots::push_roots();
-                let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(ns);
+    TYPE.get_or_init(new_simple_namespace_type)
+}
 
-                macro_rules! install {
-                    ($name:literal, $value:expr) => {{
-                        // The value pin lives across this one setitem. `ns_slot`
-                        // stays on `_roots`.
-                        let _pyre_store_roots = pyre_object::gc_roots::push_roots();
-                        let value = $value;
-                        let value_slot = pyre_object::gc_roots::shadow_stack_len();
-                        let _ = pyre_object::gc_roots::pin_root(value);
-                        let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
-                        let value = pyre_object::gc_roots::shadow_stack_get(value_slot);
-                        unsafe {
-                            pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                                ns, $name, value,
-                            )
-                        };
-                    }};
-                }
+fn new_simple_namespace_type() -> PyObjectRef {
+    // PyPy owns this as the app-level class
+    // `lib_pypy._structseq.SimpleNamespace`, so it keeps `object`'s
+    // TypeDef/Layout instead of introducing an interpreter TypeDef merely
+    // because pyre materialises its methods in Rust.
+    let object = crate::typedef::w_object();
+    let object_layout = unsafe { pyre_object::w_type_get_layout_ptr(object) };
+    let object_typedef = unsafe { (*object_layout).typedef };
+    let tp = crate::typedef::make_builtin_type_with_overridetypedef(
+        "types.SimpleNamespace",
+        |ns| {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(ns);
 
-                // PyPy `lib_pypy._structseq.SimpleNamespace` is an app-level
-                // class: the class-body rows lead the namespace in source
-                // order.  CPython 3.14 contributes the additional observable
-                // slots below, but does not replace that storage owner.
-                // [3.14-spec] `_structseq.py SimpleNamespace` takes
-                // `**kwargs` only, sorts its repr and has no `__replace__`
-                // or `__reduce__`; `namespaceobject.c namespace_init` /
-                // `namespace_repr` / `namespace_replace` /
-                // `namespace_reduce` (`PyNamespace_Type`) take one
-                // positional mapping or iterable, keep insertion order and
-                // publish both. Evidence: `lib-python/3/test/test_types.py`
-                // `SimpleNamespaceTests.test_constructor`
-                // (`SimpleNamespace({'x': 1, 'y': 2}, x=4, z=3)`),
-                // `test_repr` ("namespace(x=1, y=2, w=3)") and
-                // `test_replace`. `__reduce__`, and the `__lt__`/`__le__`/
-                // `__gt__`/`__ge__` entries `typeobject.c slotdefs` derives
-                // from `namespace_richcompare`, rest on the C source at
-                // v3.14.6. The instance dict and control-flow shape remain
-                // PyPy's.
-                install!("__module__", w_str_new("types"));
-                install!("__doc__", w_str_new("A simple attribute-based namespace."));
-                install!("__new__", simple_namespace_new_descr());
-                install!(
-                    "__init__",
-                    simple_namespace_variadic_method(
-                        "__init__",
-                        simple_namespace_init,
-                        simple_namespace_init_args,
-                        "Initialize self.  See help(type(self)) for accurate signature.",
-                        "($self, /, *args, **kwargs)",
-                    )
-                );
-                install!(
-                    "__repr__",
-                    simple_namespace_method(
-                        "__repr__",
-                        simple_namespace_repr,
-                        1,
-                        "Return repr(self).",
-                        "($self, /)",
-                    )
-                );
-                install!(
-                    "__eq__",
-                    simple_namespace_method(
-                        "__eq__",
-                        simple_namespace_eq,
-                        2,
-                        "Return self==value.",
-                        "($self, value, /)",
-                    )
-                );
-                install!(
-                    "__ne__",
-                    simple_namespace_method(
-                        "__ne__",
-                        simple_namespace_ne,
-                        2,
-                        "Return self!=value.",
-                        "($self, value, /)",
-                    )
-                );
-                for (name, function, doc) in [
-                    (
-                        "__lt__",
-                        simple_namespace_lt as fn(&[PyObjectRef]) -> crate::PyResult,
-                        "Return self<value.",
-                    ),
-                    ("__le__", simple_namespace_le, "Return self<=value."),
-                    ("__gt__", simple_namespace_gt, "Return self>value."),
-                    ("__ge__", simple_namespace_ge, "Return self>=value."),
-                ] {
-                    // The method pin lives across this one setitem. `ns_slot`
+            macro_rules! install {
+                ($name:literal, $value:expr) => {{
+                    // The value pin lives across this one setitem. `ns_slot`
                     // stays on `_roots`.
                     let _pyre_store_roots = pyre_object::gc_roots::push_roots();
-                    let method = simple_namespace_method(
-                        name,
-                        function,
-                        2,
-                        doc,
-                        "($self, value, /)",
-                    );
-                    let method_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(method);
+                    let value = $value;
+                    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+                    let _ = pyre_object::gc_roots::pin_root(value);
                     let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
-                    let method = pyre_object::gc_roots::shadow_stack_get(method_slot);
+                    let value = pyre_object::gc_roots::shadow_stack_get(value_slot);
                     unsafe {
                         pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                            ns, name, method,
+                            ns, $name, value,
                         )
                     };
-                }
-                install!(
+                }};
+            }
+
+            // PyPy `lib_pypy._structseq.SimpleNamespace` is an app-level
+            // class: the class-body rows lead the namespace in source
+            // order.  CPython 3.14 contributes the additional observable
+            // slots below, but does not replace that storage owner.
+            // [3.14-spec] `_structseq.py SimpleNamespace` takes
+            // `**kwargs` only, sorts its repr and has no `__replace__`
+            // or `__reduce__`; `namespaceobject.c namespace_init` /
+            // `namespace_repr` / `namespace_replace` /
+            // `namespace_reduce` (`PyNamespace_Type`) take one
+            // positional mapping or iterable, keep insertion order and
+            // publish both. Evidence: `lib-python/3/test/test_types.py`
+            // `SimpleNamespaceTests.test_constructor`
+            // (`SimpleNamespace({'x': 1, 'y': 2}, x=4, z=3)`),
+            // `test_repr` ("namespace(x=1, y=2, w=3)") and
+            // `test_replace`. `__reduce__`, and the `__lt__`/`__le__`/
+            // `__gt__`/`__ge__` entries `typeobject.c slotdefs` derives
+            // from `namespace_richcompare`, rest on the C source at
+            // v3.14.6. The instance dict and control-flow shape remain
+            // PyPy's.
+            install!("__module__", w_str_new("types"));
+            install!("__doc__", w_str_new("A simple attribute-based namespace."));
+            install!("__new__", simple_namespace_new_descr());
+            install!(
+                "__init__",
+                simple_namespace_variadic_method(
+                    "__init__",
+                    simple_namespace_init,
+                    simple_namespace_init_args,
+                    "Initialize self.  See help(type(self)) for accurate signature.",
+                    "($self, /, *args, **kwargs)",
+                )
+            );
+            install!(
+                "__repr__",
+                simple_namespace_method(
+                    "__repr__",
+                    simple_namespace_repr,
+                    1,
+                    "Return repr(self).",
+                    "($self, /)",
+                )
+            );
+            install!(
+                "__eq__",
+                simple_namespace_method(
+                    "__eq__",
+                    simple_namespace_eq,
+                    2,
+                    "Return self==value.",
+                    "($self, value, /)",
+                )
+            );
+            install!(
+                "__ne__",
+                simple_namespace_method(
+                    "__ne__",
+                    simple_namespace_ne,
+                    2,
+                    "Return self!=value.",
+                    "($self, value, /)",
+                )
+            );
+            for (name, function, doc) in [
+                (
+                    "__lt__",
+                    simple_namespace_lt as fn(&[PyObjectRef]) -> crate::PyResult,
+                    "Return self<value.",
+                ),
+                ("__le__", simple_namespace_le, "Return self<=value."),
+                ("__gt__", simple_namespace_gt, "Return self>value."),
+                ("__ge__", simple_namespace_ge, "Return self>=value."),
+            ] {
+                // The method pin lives across this one setitem. `ns_slot`
+                // stays on `_roots`.
+                let _pyre_store_roots = pyre_object::gc_roots::push_roots();
+                let method = simple_namespace_method(
+                    name,
+                    function,
+                    2,
+                    doc,
+                    "($self, value, /)",
+                );
+                let method_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(method);
+                let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
+                let method = pyre_object::gc_roots::shadow_stack_get(method_slot);
+                unsafe {
+                    pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
+                        ns, name, method,
+                    )
+                };
+            }
+            install!(
+                "__reduce__",
+                simple_namespace_method(
                     "__reduce__",
-                    simple_namespace_method(
-                        "__reduce__",
-                        simple_namespace_reduce,
-                        1,
-                        "Return state information for pickling",
-                        "($self, /)",
-                    )
-                );
-                install!(
+                    simple_namespace_reduce,
+                    1,
+                    "Return state information for pickling",
+                    "($self, /)",
+                )
+            );
+            install!(
+                "__replace__",
+                simple_namespace_variadic_method(
                     "__replace__",
-                    simple_namespace_variadic_method(
-                        "__replace__",
-                        simple_namespace_replace,
-                        simple_namespace_replace_args,
-                        "Return a copy of the namespace object with new values for the specified attributes.",
-                        "($self, /, **changes)",
-                    )
-                );
-                install!("__dict__", crate::typedef::dict_descr());
-            },
-            object,
-            object_typedef,
-        );
-        unsafe {
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
-            pyre_object::w_type_set_text_signature(tp, "(mapping_or_iterable=(), /, **kwargs)");
-        }
-        tp
-    })
+                    simple_namespace_replace,
+                    simple_namespace_replace_args,
+                    "Return a copy of the namespace object with new values for the specified attributes.",
+                    "($self, /, **changes)",
+                )
+            );
+            install!("__dict__", crate::typedef::dict_descr());
+        },
+        object,
+        object_typedef,
+    );
+    unsafe {
+        crate::objspace::std::mapdict::set_type_hasdict(tp, true);
+        pyre_object::w_type_set_text_signature(tp, "(mapping_or_iterable=(), /, **kwargs)");
+    }
+    tp
 }
 
 /// CPython 3.14 `namespace_repr`, layered over PyPy's recursion guard.  Exact
@@ -1303,9 +1307,11 @@ fn sys_set_coroutine_origin_tracking_depth(args: &[PyObjectRef]) -> crate::PyRes
 
 fn asyncgen_hooks_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        crate::_structseq::make_struct_seq("asyncgen_hooks", &["firstiter", "finalizer"])
-    })
+    TYPE.get_or_init(new_asyncgen_hooks_type)
+}
+
+fn new_asyncgen_hooks_type() -> PyObjectRef {
+    crate::_structseq::make_struct_seq("asyncgen_hooks", &["firstiter", "finalizer"])
 }
 
 fn sys_get_asyncgen_hooks_impl(_args: &[PyObjectRef]) -> crate::PyResult {
@@ -1880,6 +1886,23 @@ pub(crate) fn unraisable_hook_args_type() -> Result<PyObjectRef, crate::PyError>
     )?;
     TYPE.set(cls);
     Ok(TYPE.get().unwrap_or(cls))
+}
+
+#[cfg(windows)]
+fn new_seq_type() -> PyObjectRef {
+    crate::_structseq::disallow_instantiation(
+        crate::_structseq::make_struct_seq_with_indexed_extra(
+            "sys.getwindowsversion",
+            &["major", "minor", "build", "platform", "service_pack"],
+            &[
+                (10, "service_pack_major"),
+                (11, "service_pack_minor"),
+                (12, "suite_mask"),
+                (13, "product_type"),
+                (14, "platform_version"),
+            ],
+        ),
+    )
 }
 
 pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyError> {
@@ -2469,21 +2492,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 // `type(sys.getwindowsversion())` a different class each time.
                 static SEQ_TYPE: pyre_object::gc_roots::RootedOnceRef =
                     pyre_object::gc_roots::RootedOnceRef::new();
-                let cls = SEQ_TYPE.get_or_init(|| {
-                    crate::_structseq::disallow_instantiation(
-                        crate::_structseq::make_struct_seq_with_indexed_extra(
-                            "sys.getwindowsversion",
-                            &["major", "minor", "build", "platform", "service_pack"],
-                            &[
-                                (10, "service_pack_major"),
-                                (11, "service_pack_minor"),
-                                (12, "suite_mask"),
-                                (13, "product_type"),
-                                (14, "platform_version"),
-                            ],
-                        ),
-                    )
-                });
+                let cls = SEQ_TYPE.get_or_init(new_seq_type);
                 let (major, minor, build) = rustpython_host_env::winapi::version_ex_triple()
                     .unwrap_or((info.major, info.minor, info.build));
                 let _roots = pyre_object::gc_roots::push_roots();

@@ -15,38 +15,40 @@ fn format_gc_stat(value: i64) -> String {
 
 fn gc_stats_public_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        // PyPy `app_referents.GcStats` is an ordinary app-level class, not a
-        // second interpreter TypeDef beside `referents.W_GcStats`.  Build it
-        // through `type.__new__`, so it inherits object's allocator and owns
-        // the normal mapdict layout an app-level class receives.
-        let roots = pyre_object::gc_roots::push_roots();
-        let ns_slot = roots.base();
-        let _ = roots.pin_root(pyre_object::w_dict_new());
-        let store = |name: &str, value: PyObjectRef| unsafe {
-            pyre_object::w_dict_setitem_str_no_proxy(roots.get(ns_slot), name, value);
-        };
-        store("__module__", w_str_new("gc"));
-        store(
-            "__init__",
-            pyre_interpreter::make_builtin_function_with_arity("__init__", gc_stats_public_init, 2),
-        );
-        store(
-            "__repr__",
-            pyre_interpreter::make_builtin_function_with_arity("__repr__", gc_stats_repr, 1),
-        );
-        let bases_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(pyre_object::w_tuple_new(vec![
-            pyre_interpreter::typedef::w_object(),
-        ]));
-        let args = [
-            pyre_interpreter::typedef::w_type(),
-            w_str_new("GcStats"),
-            pyre_object::gc_roots::shadow_stack_get(bases_slot),
-            roots.get(ns_slot),
-        ];
-        pyre_interpreter::builtins::type_descr_new(&args).expect("construct app_referents.GcStats")
-    })
+    TYPE.get_or_init(new_gc_stats_public_type)
+}
+
+fn new_gc_stats_public_type() -> PyObjectRef {
+    // PyPy `app_referents.GcStats` is an ordinary app-level class, not a
+    // second interpreter TypeDef beside `referents.W_GcStats`.  Build it
+    // through `type.__new__`, so it inherits object's allocator and owns
+    // the normal mapdict layout an app-level class receives.
+    let roots = pyre_object::gc_roots::push_roots();
+    let ns_slot = roots.base();
+    let _ = roots.pin_root(pyre_object::w_dict_new());
+    let store = |name: &str, value: PyObjectRef| unsafe {
+        pyre_object::w_dict_setitem_str_no_proxy(roots.get(ns_slot), name, value);
+    };
+    store("__module__", w_str_new("gc"));
+    store(
+        "__init__",
+        pyre_interpreter::make_builtin_function_with_arity("__init__", gc_stats_public_init, 2),
+    );
+    store(
+        "__repr__",
+        pyre_interpreter::make_builtin_function_with_arity("__repr__", gc_stats_repr, 1),
+    );
+    let bases_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(pyre_object::w_tuple_new(vec![
+        pyre_interpreter::typedef::w_object(),
+    ]));
+    let args = [
+        pyre_interpreter::typedef::w_type(),
+        w_str_new("GcStats"),
+        pyre_object::gc_roots::shadow_stack_get(bases_slot),
+        roots.get(ns_slot),
+    ];
+    pyre_interpreter::builtins::type_descr_new(&args).expect("construct app_referents.GcStats")
 }
 
 fn gc_stats_public_init(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {

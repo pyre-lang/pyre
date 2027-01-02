@@ -345,7 +345,9 @@ CHARON_GCTYPE_IMPL_START = [
 # stays `body: "Opaque"` unless the item is included. The constants are
 # named one by one where their module also holds functions, whose bodies
 # stay behind the library boundary. `xz_sys` and `xz_core` hold what the
-# `lzma` ones are initialized from.
+# `lzma` ones are initialized from. The list also names
+# `majit_gc::rawrefcount::REFCNT_IMMORTAL`, which `cpyext` compares against
+# and whose initializer is otherwise absent from the artefact.
 FOREIGN_CONSTANTS = [
     "rustpython_common::binascii::BASE64_ALPHABET",
     *(
@@ -359,6 +361,7 @@ FOREIGN_CONSTANTS = [
             "PRESET_DEFAULT PRESET_EXTREME"
         ).split()
     ),
+    "majit_gc::rawrefcount::REFCNT_IMMORTAL",
     "xz_sys::LZMA_PRESET_EXTREME",
     *(
         f"xz_core::types::LZMA_{name}"

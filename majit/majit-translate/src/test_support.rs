@@ -178,6 +178,33 @@ pub(crate) fn with_shared_lowering<R>(
     with_llbc_link_read(std::iter::once(llbc), || f(cached_lower_context(llbc)))
 }
 
+/// The field registry the translator builds from `artefacts`, in this order
+/// (`front::mir::absorb_semantic_program`).
+pub(crate) fn merged_struct_field_registry(
+    artefacts: &[&'static Llbc],
+) -> crate::front::semantic::StructFieldRegistry {
+    let mut merged = None;
+    let mut seen_function_keys = std::collections::HashSet::new();
+    let mut seen_struct_names = std::collections::HashSet::new();
+    let mut seen_trait_names = std::collections::HashSet::new();
+    let dedup = |f: &crate::front::semantic::SemanticFunction| f.name.clone();
+    for &llbc in artefacts {
+        let prog = crate::front::semantic::SemanticProgram {
+            struct_fields: with_shared_lowering(llbc, |ctx| ctx.struct_field_registry()),
+            ..Default::default()
+        };
+        crate::front::mir::absorb_semantic_program(
+            &mut merged,
+            prog,
+            &mut seen_function_keys,
+            &mut seen_struct_names,
+            &mut seen_trait_names,
+            &dedup,
+        );
+    }
+    merged.expect("merged program").struct_fields
+}
+
 /// Shared artefacts use the cached context under the read lock; fixtures
 /// build a fresh [`LowerContext`].
 pub(crate) fn with_lowering<R>(llbc: &Llbc, f: impl FnOnce(&LowerContext<'_>) -> R) -> R {

@@ -2071,6 +2071,62 @@ fn setattr_instance_field(
     )])
 }
 
+/// `rclass.py` `InstanceRepr.new_instance` stores the class right after the
+/// malloc. `instantiate(cls)` stores the one of `cls`, but a Rust struct can be
+/// the instance layout of several classes, so the class that
+/// `NewWithVtable.vtable` names is stored in the object header as well.
+/// `Transformer.stamp_stored_typeptr` puts it back on the allocation. Empty
+/// when no registered header is reached over the first fields of `owner`.
+fn typeptr_store_ops(
+    owner: &str,
+    vtable: i64,
+    object: Hlvalue,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Result<Vec<FlowspaceOp>, TyperError> {
+    let bk = call_registry.bookkeeper();
+    let header = bk.struct_fields.borrow().as_ref().and_then(|reg| {
+        let mut cursor = owner.to_string();
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(cursor.clone()) {
+            let first = reg.lookup_fields(&cursor)?.first()?;
+            if crate::codewriter::heaptracker::is_object_header_typeptr(&cursor, &first.name) {
+                let class_root = crate::front::typestr::peel_pointer_prefix(&first.ty)?;
+                return Some((cursor, first.name.clone(), class_root.to_string()));
+            }
+            cursor = first.ty.clone();
+        }
+        None
+    });
+    let Some((header_owner, typeptr, class_root)) = header else {
+        return Ok(Vec::new());
+    };
+    let cast_instance = HOST_ENV
+        .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+        .ok_or_else(|| {
+            TyperError::message(
+                "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
+            )
+        })?;
+    let class = Hlvalue::Variable(Variable::new());
+    let mut ops = vec![FlowspaceOp::new(
+        "simple_call",
+        vec![
+            Hlvalue::Constant(Constant::new(ConstValue::HostObject(cast_instance))),
+            Hlvalue::Constant(const_ref_gcref_constant(Some(vtable))),
+            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&class_root))),
+        ],
+        class.clone(),
+    )];
+    ops.extend(setattr_instance_field(
+        object,
+        &crate::model::FieldDescriptor::new(typeptr, Some(header_owner)),
+        class,
+        Hlvalue::Variable(Variable::new()),
+        call_registry,
+    )?);
+    Ok(ops)
+}
+
 /// `model.rs nest_inline_leaf` / `fuse_boxing_alloc` keep the offset-0
 /// `PyObject` header owner on `ob_type` / `w_class` leaf stores and reads
 /// (`heaptracker.all_fielddescrs` / `Struct._first_struct`). Cast the
@@ -4919,10 +4975,16 @@ pub fn translate_op(
                     "translate_op: allocation owner {owner:?} is not a known struct root: {e}"
                 ))
             })?;
-            Ok(vec![instantiate_op(
+            let mut ops = vec![instantiate_op(
                 bk.intern_class_by_qualname(owner),
-                result,
-            )?])
+                result.clone(),
+            )?];
+            if let OpKind::NewWithVtable { vtable, .. } = &op.kind
+                && *vtable != 0
+            {
+                ops.extend(typeptr_store_ops(owner, *vtable, result, call_registry)?);
+            }
+            Ok(ops)
         }
 
         // ─── `LoadStatic` — single-segment static lookup ─
@@ -23837,6 +23899,61 @@ mod tests {
                 "New/NewWithVtable allocate through objectmodel.instantiate"
             );
         }
+    }
+
+    /// The class of a fused allocation is stored in the object header.
+    #[test]
+    fn new_with_vtable_stores_its_class_in_the_header() {
+        let registry = empty_call_registry();
+        registry.bookkeeper().set_struct_fields(std::rc::Rc::new(
+            crate::front::StructFieldRegistry {
+                fields: std::collections::HashMap::from([
+                    (
+                        "PyObject".to_string(),
+                        vec![("ob_type".to_string(), "*const PyType".to_string())],
+                    ),
+                    (
+                        "PyType".to_string(),
+                        vec![("weakref_offset".to_string(), "usize".to_string())],
+                    ),
+                    (
+                        "W_FloatObject".to_string(),
+                        vec![
+                            ("ob_header".to_string(), "PyObject".to_string()),
+                            ("floatval".to_string(), "f64".to_string()),
+                        ],
+                    ),
+                ])
+                .into(),
+                ..crate::front::StructFieldRegistry::default()
+            },
+        ));
+        let mut graph = LegacyGraph::new("allocation_class_fixture");
+        let mut opnames = |vtable: i64| -> Vec<String> {
+            let result = graph.alloc_value_var();
+            let value_map = HashMap::from([(result.clone(), Hlvalue::Variable(Variable::new()))]);
+            translate_op(
+                &SpaceOperation {
+                    result: Some(result),
+                    kind: OpKind::NewWithVtable {
+                        owner: "W_FloatObject".into(),
+                        vtable,
+                    },
+                },
+                &value_map,
+                &registry,
+            )
+            .expect("a fused allocation lifts")
+            .iter()
+            .map(|op| op.opname.to_string())
+            .collect()
+        };
+        assert_eq!(
+            opnames(0x1000),
+            ["simple_call", "simple_call", "simple_call", "setattr"],
+            "instantiate, class constant, header cast, header store"
+        );
+        assert_eq!(opnames(0), ["simple_call"]);
     }
 
     /// The prebuilt-constant-array define-op (`front::mir`'s

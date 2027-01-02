@@ -19915,7 +19915,8 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
         // `next_instr` starts as the green the marker declared
         // (`self.handle_bytecode(co_code, next_instr, ec)`): the marker's
         // `int_guard_value` makes it a constant, and the fetch and decode of
-        // the opcode fold. A read of `last_instr` here is not that constant.
+        // the opcode fold. A second read of `last_instr` would yield a box
+        // the marker did not promote.
         let mut fallthrough_pc = pc;
         loop {
             let pc = dispatch_pc_past_caches(code, fallthrough_pc);

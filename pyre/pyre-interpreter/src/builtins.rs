@@ -25276,28 +25276,32 @@ fn sort_compare_for(slot: usize, len: usize, keyed: bool) -> SortCompare {
 #[majit_macros::elidable]
 pub fn prebuilt_builtin_any() -> PyObjectRef {
     static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    CELL.get_or_init(|| {
-        crate::gateway::make_module_builtin_function_with_arity_and_sig(
-            "any",
-            builtin_any,
-            1,
-            crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
-        )
-    })
+    CELL.get_or_init(new_prebuilt_builtin_any)
+}
+
+fn new_prebuilt_builtin_any() -> PyObjectRef {
+    crate::gateway::make_module_builtin_function_with_arity_and_sig(
+        "any",
+        builtin_any,
+        1,
+        crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
+    )
 }
 
 /// Process-global `builtins.all`. Twin of [`prebuilt_builtin_any`].
 #[majit_macros::elidable]
 pub fn prebuilt_builtin_all() -> PyObjectRef {
     static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    CELL.get_or_init(|| {
-        crate::gateway::make_module_builtin_function_with_arity_and_sig(
-            "all",
-            builtin_all,
-            1,
-            crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
-        )
-    })
+    CELL.get_or_init(new_prebuilt_builtin_all)
+}
+
+fn new_prebuilt_builtin_all() -> PyObjectRef {
+    crate::gateway::make_module_builtin_function_with_arity_and_sig(
+        "all",
+        builtin_all,
+        1,
+        crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
+    )
 }
 
 /// `any(iterable)` — PyPy: operation.py any
@@ -25359,15 +25363,17 @@ pub fn file_wrapper_type() -> PyObjectRef {
     // per host thread and break cross-thread isinstance/type identity.
     static FILE_WRAPPER_TYPE: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
-    FILE_WRAPPER_TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type("_io.TextIOWrapper", init_file_wrapper_type);
-        // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
-        // TextIOWrapper heap spec.  This legacy wrapper accessor must publish
-        // the same owner as `_io::interp_textio::type_object`.
-        crate::typedef::mark_cpython_heap_type(tp, true);
-        unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        tp
-    })
+    FILE_WRAPPER_TYPE.get_or_init(new_file_wrapper_type)
+}
+
+fn new_file_wrapper_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type("_io.TextIOWrapper", init_file_wrapper_type);
+    // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
+    // TextIOWrapper heap spec.  This legacy wrapper accessor must publish
+    // the same owner as `_io::interp_textio::type_object`.
+    crate::typedef::mark_cpython_heap_type(tp, true);
+    unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    tp
 }
 
 /// PyPy: pypy/module/_io/interp_iobase.py W_IOBase.

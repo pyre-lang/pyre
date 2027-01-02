@@ -47,19 +47,21 @@ static CDATA_ITER_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 /// `_cffi_backend.__CData_iterator`.
 pub fn cdata_iter_type() -> PyObjectRef {
-    CDATA_ITER_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_cffi_backend.__CData_iterator",
-            init_cdata_iter_type,
-            pyre_interpreter::typedef::w_object(),
-            <W_CDataIter as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_CDataIter as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        tp
-    })
+    CDATA_ITER_TYPE_OBJ.get_or_init(new_cdata_iter_type)
+}
+
+fn new_cdata_iter_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_cffi_backend.__CData_iterator",
+        init_cdata_iter_type,
+        pyre_interpreter::typedef::w_object(),
+        <W_CDataIter as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_CDataIter as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    tp
 }
 
 fn init_cdata_iter_type(ns: PyObjectRef) {

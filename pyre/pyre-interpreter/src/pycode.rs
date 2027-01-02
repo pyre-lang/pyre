@@ -3526,7 +3526,7 @@ pub unsafe fn branches_iter_next(obj: PyObjectRef) -> Option<PyObjectRef> {
         let mut offset = usize::try_from(it.offset).ok()?;
         let mut op_arg = 0usize;
         while offset < code.instructions.len() {
-            let op = code.instructions.read_op(offset).deoptimize();
+            let op = code.instructions.read_op(offset);
             let next_offset = offset + 1 + op.cache_entries();
             let arg = u8::from(code.instructions.read_arg(offset)) as usize;
             match op {
@@ -3565,11 +3565,11 @@ pub unsafe fn branches_iter_next(obj: PyObjectRef) -> Option<PyObjectRef> {
                     let src_offset = next_offset - op_arg;
                     it.offset = next_offset as i64;
                     debug_assert!(matches!(
-                        code.instructions.read_op(src_offset).deoptimize(),
+                        code.instructions.read_op(src_offset),
                         crate::bytecode::Instruction::EndSend
                     ));
                     debug_assert!(matches!(
-                        code.instructions.read_op(src_offset + 1).deoptimize(),
+                        code.instructions.read_op(src_offset + 1),
                         crate::bytecode::Instruction::NotTaken
                     ));
                     let not_taken = src_offset + 2;

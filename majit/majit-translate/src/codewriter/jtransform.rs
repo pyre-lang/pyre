@@ -5042,6 +5042,56 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    /// Put the class a constructor stores on its `new_with_vtable`.
+    ///
+    /// In `jtransform.py rewrite_op_malloc` the vtable is
+    /// `heaptracker.get_vtable_for_gcstruct(cpu, STRUCT)`, one per STRUCT. A
+    /// Rust struct can be the instance layout of several classes, so the
+    /// class is the constant the constructor stores, and
+    /// `rewrite_op_setfield` drops that store. The store `new_instance` makes
+    /// on `rclass.OBJECT` names the class of the STRUCT and is not counted.
+    /// Without one agreed constant the vtable stays 0 and comes from the size
+    /// descr.
+    fn stamp_stored_typeptr(
+        &self,
+        graph: &FunctionGraph,
+        original_ops: &[SpaceOperation],
+        new_ops: &mut [SpaceOperation],
+    ) {
+        let Some(cc) = self.callcontrol.as_deref() else {
+            return;
+        };
+        for op in new_ops {
+            let (OpKind::NewWithVtable { vtable, .. }, Some(object)) = (&mut op.kind, &op.result)
+            else {
+                continue;
+            };
+            if *vtable != 0 {
+                continue;
+            }
+            let object = resolve_alias(object, &self.aliases);
+            let mut stored = original_ops.iter().filter_map(|op| match &op.kind {
+                OpKind::FieldWrite {
+                    base, field, value, ..
+                } if !field.owner_typeptr_hint
+                    && resolve_alias(base, &self.aliases) == object
+                    && crate::codewriter::heaptracker::is_typeptr_field(cc, field) =>
+                {
+                    Some(value.as_variable().and_then(|var| {
+                        let class = resolve_alias(var, &self.aliases);
+                        crate::model::const_ref_addr(graph, &class, 8)
+                    }))
+                }
+                _ => None,
+            });
+            if let Some(Some(typeptr)) = stored.next()
+                && stored.all(|other| other == Some(typeptr))
+            {
+                *vtable = typeptr;
+            }
+        }
+    }
+
     /// RPython: Transformer.optimize_block()
     fn optimize_block(
         &mut self,
@@ -5180,6 +5230,8 @@ impl<'a> Transformer<'a> {
             self.direct_ptradd_type_arg = None;
             self.pct_x_rhs_before_alias = None;
         }
+
+        self.stamp_stored_typeptr(graph, &original_ops, &mut new_ops);
 
         // `jtransform.py:116-118`: the block's exception exits belong to its
         // last operation.  If rewriting that operation contributed nothing,
@@ -58927,6 +58979,93 @@ pub(crate) mod tests {
             }),
             "typeptr store on new_with_vtable must drop"
         );
+    }
+
+    /// Vtable of the one `new_with_vtable` built with vtable 0 whose
+    /// constructor stores `typeptrs` in turn.
+    fn vtable_after_typeptr_stores(typeptrs: &[i64]) -> i64 {
+        let mut graph = FunctionGraph::new("w_stop_iteration_setup_empty");
+        let bb = graph.startblock;
+        let obj = graph
+            .push_op_var(
+                bb,
+                OpKind::NewWithVtable {
+                    owner: "W_FloatObject".into(),
+                    vtable: 0,
+                },
+                true,
+            )
+            .unwrap();
+        let copy_of = |graph: &mut FunctionGraph, operand: crate::flowspace::model::Variable| {
+            let copy = OpKind::UnaryOp {
+                op: "same_as".into(),
+                operand,
+                result_ty: ValueType::Ref(None),
+            };
+            graph.push_op_var(bb, copy, true).unwrap()
+        };
+        // `rclass.py` `InstanceRepr.new_instance`: the class of the STRUCT.
+        let object = copy_of(&mut graph, obj.clone());
+        let struct_class = graph.push_op_var(bb, OpKind::ConstInt(7), true).unwrap();
+        let mut typeptr_field =
+            crate::model::FieldDescriptor::new("typeptr", Some("object".into()));
+        typeptr_field.owner_typeptr_hint = true;
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base: object,
+                field: typeptr_field,
+                value: LinkArg::Value(struct_class),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+        for &typeptr in typeptrs {
+            let address = graph
+                .push_op_var(bb, OpKind::ConstRefAddr(typeptr), true)
+                .unwrap();
+            let value = copy_of(&mut graph, address);
+            let header = copy_of(&mut graph, obj.clone());
+            graph.push_op_var(
+                bb,
+                OpKind::FieldWrite {
+                    base: header,
+                    field: crate::model::FieldDescriptor::new("ob_type", Some("PyObject".into())),
+                    value: LinkArg::Value(value),
+                    ty: ValueType::Ref(None),
+                },
+                false,
+            );
+        }
+        graph.set_return(bb, Some(obj));
+        let transformed = transform_with_header_layouts(&graph);
+        let ops = || transformed.graph.blocks.iter().flat_map(|b| &b.operations);
+        assert!(
+            !ops().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, .. }
+                    if field.name == "ob_type" || field.name == "typeptr"
+            )),
+            "the typeptr stores are dropped"
+        );
+        ops()
+            .find_map(|op| match op.kind {
+                OpKind::NewWithVtable { vtable, .. } => Some(vtable),
+                _ => None,
+            })
+            .expect("the allocation stays")
+    }
+
+    /// The class a constructor stores travels on the allocation.
+    #[test]
+    fn new_with_vtable_takes_the_stored_typeptr() {
+        assert_eq!(vtable_after_typeptr_stores(&[0x1000]), 0x1000);
+    }
+
+    /// Two different classes name none.
+    #[test]
+    fn new_with_vtable_keeps_zero_for_disagreeing_typeptrs() {
+        assert_eq!(vtable_after_typeptr_stores(&[0x1000, 0x2000]), 0);
     }
 
     fn install_quasi_layout(cc: &mut crate::call::CallControl, owner: &str, field: &str) {

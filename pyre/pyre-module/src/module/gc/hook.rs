@@ -695,71 +695,73 @@ fn collect_step_stats_setattr(
 
 pub(super) fn gc_collect_step_stats_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type("GcCollectStepStats", |ns| {
-            let _root_scope = pyre_object::gc_roots::push_roots();
-            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(ns);
-            pyre_interpreter::__pyre_put_new!(
-                ns_slot,
+    TYPE.get_or_init(new_gc_collect_step_stats_type)
+}
+
+fn new_gc_collect_step_stats_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type("GcCollectStepStats", |ns| {
+        let _root_scope = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(ns);
+        pyre_interpreter::__pyre_put_new!(
+            ns_slot,
+            "__getattribute__",
+            pyre_interpreter::make_builtin_function_with_arity(
                 "__getattribute__",
-                pyre_interpreter::make_builtin_function_with_arity(
-                    "__getattribute__",
-                    collect_step_stats_getattribute,
-                    2,
-                )
-            );
+                collect_step_stats_getattribute,
+                2,
+            )
+        );
+        pyre_interpreter::__pyre_put_new!(
+            ns_slot,
+            "__setattr__",
+            pyre_interpreter::make_builtin_function_with_arity(
+                "__setattr__",
+                collect_step_stats_setattr,
+                3,
+            )
+        );
+        for (name, value) in [
+            ("STATE_SCANNING", STATE_SCANNING),
+            ("STATE_MARKING", STATE_MARKING),
+            ("STATE_SWEEPING", STATE_SWEEPING),
+            ("STATE_FINALIZING", STATE_FINALIZING),
+            ("STATE_USERDEL", STATE_USERDEL),
+        ] {
+            pyre_interpreter::__pyre_put_new!(ns_slot, name, w_int_new(value as i64));
+        }
+        {
+            let mut names = pyre_object::gc_roots::RootedItems::new();
+            for s in ["SCANNING", "MARKING", "SWEEPING", "FINALIZING", "USERDEL"] {
+                names.push(w_str_new(s));
+            }
+            pyre_interpreter::__pyre_put_new!(ns_slot, "GC_STATES", w_tuple_new(names.take()));
+        }
+        for (name, getter) in [
+            (
+                "count",
+                collect_step_count as pyre_interpreter::gateway::BuiltinCodeFn,
+            ),
+            ("duration", collect_step_duration),
+            ("duration_min", collect_step_duration_min),
+            ("duration_max", collect_step_duration_max),
+            ("oldstate", collect_step_oldstate),
+            ("newstate", collect_step_newstate),
+            ("major_is_done", collect_step_major_is_done),
+        ] {
             pyre_interpreter::__pyre_put_new!(
                 ns_slot,
-                "__setattr__",
-                pyre_interpreter::make_builtin_function_with_arity(
-                    "__setattr__",
-                    collect_step_stats_setattr,
-                    3,
+                name,
+                pyre_interpreter::typedef::make_getset_descriptor_named(
+                    pyre_interpreter::make_builtin_function_with_arity(name, getter, 2),
+                    name,
                 )
             );
-            for (name, value) in [
-                ("STATE_SCANNING", STATE_SCANNING),
-                ("STATE_MARKING", STATE_MARKING),
-                ("STATE_SWEEPING", STATE_SWEEPING),
-                ("STATE_FINALIZING", STATE_FINALIZING),
-                ("STATE_USERDEL", STATE_USERDEL),
-            ] {
-                pyre_interpreter::__pyre_put_new!(ns_slot, name, w_int_new(value as i64));
-            }
-            {
-                let mut names = pyre_object::gc_roots::RootedItems::new();
-                for s in ["SCANNING", "MARKING", "SWEEPING", "FINALIZING", "USERDEL"] {
-                    names.push(w_str_new(s));
-                }
-                pyre_interpreter::__pyre_put_new!(ns_slot, "GC_STATES", w_tuple_new(names.take()));
-            }
-            for (name, getter) in [
-                (
-                    "count",
-                    collect_step_count as pyre_interpreter::gateway::BuiltinCodeFn,
-                ),
-                ("duration", collect_step_duration),
-                ("duration_min", collect_step_duration_min),
-                ("duration_max", collect_step_duration_max),
-                ("oldstate", collect_step_oldstate),
-                ("newstate", collect_step_newstate),
-                ("major_is_done", collect_step_major_is_done),
-            ] {
-                pyre_interpreter::__pyre_put_new!(
-                    ns_slot,
-                    name,
-                    pyre_interpreter::typedef::make_getset_descriptor_named(
-                        pyre_interpreter::make_builtin_function_with_arity(name, getter, 2),
-                        name,
-                    )
-                );
-            }
-        });
-        unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        unsafe { typeobject::w_type_set_acceptable_as_base_class(tp, false) };
-        tp
-    })
+        }
+    });
+    unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    unsafe { typeobject::w_type_set_acceptable_as_base_class(tp, false) };
+    tp
 }
 
 pub(super) fn new_collect_step_stats(
@@ -919,38 +921,42 @@ fn make_private_stats_type(
 
 fn gc_minor_stats_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        make_private_stats_type(
-            "GcMinorStats",
-            &[
-                ("count", minor_count),
-                ("duration", minor_duration),
-                ("duration_min", minor_duration_min),
-                ("duration_max", minor_duration_max),
-                ("total_memory_used", minor_total_memory_used),
-                ("pinned_objects", minor_pinned_objects),
-            ],
-        )
-    })
+    TYPE.get_or_init(new_gc_minor_stats_type)
+}
+
+fn new_gc_minor_stats_type() -> PyObjectRef {
+    make_private_stats_type(
+        "GcMinorStats",
+        &[
+            ("count", minor_count),
+            ("duration", minor_duration),
+            ("duration_min", minor_duration_min),
+            ("duration_max", minor_duration_max),
+            ("total_memory_used", minor_total_memory_used),
+            ("pinned_objects", minor_pinned_objects),
+        ],
+    )
 }
 
 fn gc_collect_stats_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        make_private_stats_type(
-            "GcCollectStats",
-            &[
-                ("count", collect_count),
-                ("num_major_collects", collect_num_major_collects),
-                ("arenas_count_before", collect_arenas_count_before),
-                ("arenas_count_after", collect_arenas_count_after),
-                ("arenas_bytes", collect_arenas_bytes),
-                ("rawmalloc_bytes_before", collect_rawmalloc_bytes_before),
-                ("rawmalloc_bytes_after", collect_rawmalloc_bytes_after),
-                ("pinned_objects", collect_pinned_objects),
-            ],
-        )
-    })
+    TYPE.get_or_init(new_gc_collect_stats_type)
+}
+
+fn new_gc_collect_stats_type() -> PyObjectRef {
+    make_private_stats_type(
+        "GcCollectStats",
+        &[
+            ("count", collect_count),
+            ("num_major_collects", collect_num_major_collects),
+            ("arenas_count_before", collect_arenas_count_before),
+            ("arenas_count_after", collect_arenas_count_after),
+            ("arenas_bytes", collect_arenas_bytes),
+            ("rawmalloc_bytes_before", collect_rawmalloc_bytes_before),
+            ("rawmalloc_bytes_after", collect_rawmalloc_bytes_after),
+            ("pinned_objects", collect_pinned_objects),
+        ],
+    )
 }
 
 /// One private stats field, still unbuilt.

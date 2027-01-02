@@ -5851,6 +5851,84 @@ fn is_cast_ptr_to_int_path(segments: &[String], args: &[LinkArg]) -> bool {
         ])
 }
 
+/// Resolve `var` to the constant address `terminal` reads off its producer.
+///
+/// The walk itself is shared by every header spelling: it steps through
+/// `__cast_instance_intrinsic[<root>]` pointer reinterprets and
+/// `cast_ptr_to_int` (a stored class word is the constant's own address),
+/// and through the links when `var` is a `Block.inputargs` phi rather than
+/// an op result.
+/// A boxing cluster whose header stores sit before a call is exactly that
+/// shape — each call ends a block, so the header value crosses the
+/// boundary as a link arg while its producer stays in the predecessor.
+/// Every predecessor must agree: a phi merging two different pointers is
+/// not a constant and must keep the cluster unfused.  `depth` bounds the
+/// walk, which is what keeps a loop-carried phi (whose own link arg is
+/// itself) from recursing forever.
+fn resolve_addr<F>(graph: &FunctionGraph, var: &Variable, depth: u32, terminal: &F) -> Option<i64>
+where
+    F: Fn(&FunctionGraph, &OpKind, u32) -> Option<i64>,
+{
+    if depth == 0 {
+        return None;
+    }
+    let producer = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .find(|o| o.result.as_ref() == Some(var));
+    let Some(producer) = producer else {
+        let (target_id, slot) = graph.blocks.iter().find_map(|b| {
+            b.inputargs
+                .iter()
+                .position(|arg| arg == var)
+                .map(|slot| (b.id, slot))
+        })?;
+        let mut resolved: Option<i64> = None;
+        for block in &graph.blocks {
+            for link in &block.exits {
+                if link.target != target_id {
+                    continue;
+                }
+                // A link whose arity does not cover the slot is a malformed
+                // edge; treat it as a disagreement rather than reading past it.
+                let addr = link
+                    .args
+                    .get(slot)
+                    .and_then(LinkArg::as_variable)
+                    .and_then(|arg| resolve_addr(graph, arg, depth - 1, terminal))?;
+                match resolved {
+                    None => resolved = Some(addr),
+                    Some(seen) if seen == addr => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        return resolved;
+    };
+    if let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        args,
+        ..
+    } = &producer.kind
+        && (segments.first().map(String::as_str)
+            == Some(crate::runtime_names::shims::CAST_INSTANCE)
+            || is_cast_ptr_to_int_path(segments, args))
+        && let Some(operand) = args.first().and_then(LinkArg::as_variable)
+    {
+        return resolve_addr(graph, operand, depth - 1, terminal);
+    }
+    terminal(graph, &producer.kind, depth)
+}
+
+/// The constant address `var` holds ([`resolve_addr`]).
+pub(crate) fn const_ref_addr(graph: &FunctionGraph, var: &Variable, depth: u32) -> Option<i64> {
+    resolve_addr(graph, var, depth, &|_, kind, _| match kind {
+        OpKind::ConstRefAddr(addr) => Some(*addr),
+        _ => None,
+    })
+}
+
 /// Fuse the boxing-constructor idiom into a native GC allocation.
 ///
 /// pyre's boxing constructors (`floatobject::w_float_new` etc.) are written
@@ -7004,86 +7082,6 @@ pub fn fuse_boxing_alloc_with(
             }
         }
         found
-    }
-    /// Resolve `var` to the constant address `terminal` reads off its producer.
-    ///
-    /// The walk itself is shared by every header spelling: it steps through
-    /// `__cast_instance_intrinsic[<root>]` pointer reinterprets and
-    /// `cast_ptr_to_int` (a stored class word is the constant's own address),
-    /// and through the links when `var` is a `Block.inputargs` phi rather than
-    /// an op result.
-    /// A boxing cluster whose header stores sit before a call is exactly that
-    /// shape — each call ends a block, so the header value crosses the
-    /// boundary as a link arg while its producer stays in the predecessor.
-    /// Every predecessor must agree: a phi merging two different pointers is
-    /// not a constant and must keep the cluster unfused.  `depth` bounds the
-    /// walk, which is what keeps a loop-carried phi (whose own link arg is
-    /// itself) from recursing forever.
-    fn resolve_addr<F>(
-        graph: &FunctionGraph,
-        var: &Variable,
-        depth: u32,
-        terminal: &F,
-    ) -> Option<i64>
-    where
-        F: Fn(&FunctionGraph, &OpKind, u32) -> Option<i64>,
-    {
-        if depth == 0 {
-            return None;
-        }
-        let producer = graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .find(|o| o.result.as_ref() == Some(var));
-        let Some(producer) = producer else {
-            let (target_id, slot) = graph.blocks.iter().find_map(|b| {
-                b.inputargs
-                    .iter()
-                    .position(|arg| arg == var)
-                    .map(|slot| (b.id, slot))
-            })?;
-            let mut resolved: Option<i64> = None;
-            for block in &graph.blocks {
-                for link in &block.exits {
-                    if link.target != target_id {
-                        continue;
-                    }
-                    // A link whose arity does not cover the slot is a malformed
-                    // edge; treat it as a disagreement rather than reading past it.
-                    let addr = link
-                        .args
-                        .get(slot)
-                        .and_then(LinkArg::as_variable)
-                        .and_then(|arg| resolve_addr(graph, arg, depth - 1, terminal))?;
-                    match resolved {
-                        None => resolved = Some(addr),
-                        Some(seen) if seen == addr => {}
-                        Some(_) => return None,
-                    }
-                }
-            }
-            return resolved;
-        };
-        if let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } = &producer.kind
-            && (segments.first().map(String::as_str)
-                == Some(crate::runtime_names::shims::CAST_INSTANCE)
-                || is_cast_ptr_to_int_path(segments, args))
-            && let Some(operand) = args.first().and_then(LinkArg::as_variable)
-        {
-            return resolve_addr(graph, operand, depth - 1, terminal);
-        }
-        terminal(graph, &producer.kind, depth)
-    }
-    fn const_ref_addr(graph: &FunctionGraph, var: &Variable, depth: u32) -> Option<i64> {
-        resolve_addr(graph, var, depth, &|_, kind, _| match kind {
-            OpKind::ConstRefAddr(addr) => Some(*addr),
-            _ => None,
-        })
     }
     /// The `&T` a runtime `get_instantiate(&T)` call was handed.
     ///

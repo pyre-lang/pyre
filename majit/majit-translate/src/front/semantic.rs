@@ -1629,7 +1629,7 @@ impl StructFieldRegistry {
         removed
     }
 
-    fn lookup_fields(&self, owner: &str) -> Option<&[FieldRow]> {
+    pub(crate) fn lookup_fields(&self, owner: &str) -> Option<&[FieldRow]> {
         // A per-instantiation enum spelling (`Result<Tuple>`,
         // `Result<Tuple>::Ok`) shares the bare template's rows: the
         // reference-payload split exists only to separate annotator attr

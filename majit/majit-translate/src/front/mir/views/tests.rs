@@ -2657,6 +2657,62 @@ fn nested_u8_array_unsize_call_passes_ptr_and_const_len() {
     );
 }
 
+/// `parts.iter().enumerate()` walks the one list parameter
+/// (`AbstractBaseListRepr.rtype_iter`, `EnumerateIteratorRepr`).
+#[test]
+fn join_module_name_iterates_the_parts_list() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "join_module_name")
+        .unwrap_or_else(|err| panic!("lower join_module_name: {err}"));
+    let start_inputs = &graph.block(graph.startblock).inputargs;
+    assert_eq!(
+        start_inputs.len(),
+        1,
+        "parts is one list; graph={}",
+        graph.dump()
+    );
+    let mut saw_iter = false;
+    let mut saw_enumerate = false;
+    let mut saw_next = false;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let leaf = segments.last().map(String::as_str).unwrap_or("");
+            match leaf {
+                // `lst.iter().enumerate()` is `iter(__majit_enumerate(lst))`.
+                "__majit_enumerate" => {
+                    saw_enumerate = true;
+                    assert!(
+                        graph.blocks.iter().any(|block| {
+                            block
+                                .inputargs
+                                .iter()
+                                .any(|v| Some(v) == args[0].as_variable())
+                        }),
+                        "enumerate walks the parts list; graph={}",
+                        graph.dump()
+                    );
+                }
+                "iter" => saw_iter = true,
+                "__iter_next" | "next" => saw_next = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_iter && saw_enumerate && saw_next,
+        "join_module_name iterates with enumerate; graph={}",
+        graph.dump()
+    );
+}
+
 #[test]
 fn alloc_vec_type_decl_id_caches_and_invalidates_on_type_decls_mut() {
     let mut llbc = rust_vec_stamp_llbc();

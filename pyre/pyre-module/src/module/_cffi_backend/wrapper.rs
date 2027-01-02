@@ -264,23 +264,25 @@ static FUNCTION_WRAPPER_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 /// `_cffi_backend.__FFIFunctionWrapper`.
 pub fn function_wrapper_type() -> PyObjectRef {
-    FUNCTION_WRAPPER_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_cffi_backend.__FFIFunctionWrapper",
-            init_function_wrapper_type,
-            pyre_interpreter::typedef::w_object(),
-            <W_FunctionWrapper as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_FunctionWrapper as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        unsafe {
-            pyre_object::w_type_set_disallow_instantiation(tp);
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-        }
-        tp
-    })
+    FUNCTION_WRAPPER_TYPE_OBJ.get_or_init(new_function_wrapper_type)
+}
+
+fn new_function_wrapper_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_cffi_backend.__FFIFunctionWrapper",
+        init_function_wrapper_type,
+        pyre_interpreter::typedef::w_object(),
+        <W_FunctionWrapper as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_FunctionWrapper as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    unsafe {
+        pyre_object::w_type_set_disallow_instantiation(tp);
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+    }
+    tp
 }
 
 fn init_function_wrapper_type(ns: PyObjectRef) {

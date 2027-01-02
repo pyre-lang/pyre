@@ -1197,19 +1197,21 @@ static FFI_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 /// `_cffi_backend.FFI`.
 pub fn ffi_type_object() -> PyObjectRef {
-    FFI_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_cffi_backend.FFI",
-            init_ffi_type,
-            pyre_interpreter::typedef::w_object(),
-            <W_FFIObject as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_FFIObject as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        tp
-    })
+    FFI_TYPE_OBJ.get_or_init(new_ffi_type_object)
+}
+
+fn new_ffi_type_object() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_cffi_backend.FFI",
+        init_ffi_type,
+        pyre_interpreter::typedef::w_object(),
+        <W_FFIObject as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_FFIObject as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    tp
 }
 
 /// `W_FFIObject.descr_*.__doc__` — `interp2app` publishes these literals on

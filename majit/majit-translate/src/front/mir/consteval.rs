@@ -3512,7 +3512,15 @@ pub(crate) fn harvest_named_const_folds(
                 let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
                 const_eval_init_body(llbc, &llbc.fn_by_id(init_id)?.unstructured()?)
             })
-            .or_else(|| const_fn_int_array_op(llbc, gd.def_id));
+            .or_else(|| const_fn_int_array_op(llbc, gd.def_id))
+            // Keep the variant and its fields together, as in
+            // discover_foldable_const_lits (flowcontext.py LOAD_GLOBAL).
+            .or_else(|| {
+                named_const_prebuilt_op(llbc, gd.def_id).filter(|op| {
+                    matches!(op, OpKind::ConstPrebuilt { value, .. }
+                        if matches!(value.as_ref(), PrebuiltConst::Variant { .. }))
+                })
+            });
         by_path
             .entry(gd.item_meta.name_path())
             .or_default()

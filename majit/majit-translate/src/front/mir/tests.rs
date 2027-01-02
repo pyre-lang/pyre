@@ -56239,6 +56239,128 @@ fn null_mut_of_fixed_object_array_recasts_list_root() {
     assert_null_mut_recasts_object_gcarray("FixedObjectArray", ["len", "_items"]);
 }
 
+/// Recast dest of `null_mut::<FixedObjectArray>()` is the TypeDecl class
+/// root (`object_items_list_ptr_null_cast`). A crate-root Use dest strips
+/// to the leaf; CAST of that leaf is `SomeList` that noneifies and unions
+/// with a `SomeList` of objects (`annmodel.SomeList.noneify`).
+#[test]
+fn null_mut_of_fixed_object_array_ptr_null_cast_annotates_noneable_list() {
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::annotator::model::{SomeInstance, SomeValue};
+    use crate::flowspace::model::ConstValue;
+    use crate::front::StructFieldRegistry;
+
+    let usize_ty = interior_usize();
+    let pyobj = interior_struct(
+        1,
+        &["pyobject", "PyObject"],
+        &[("type_ptr", usize_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let items = interior_array_zero(interior_raw_mut(interior_adt(1)));
+    let block = interior_struct(
+        0,
+        &["object_array", "FixedObjectArray"],
+        &[("len", usize_ty), ("_items", items)],
+        8,
+        &[0, 8],
+        false,
+    );
+    let ptr = interior_raw_mut(interior_adt(0));
+    let caller = interior_caller(
+        "null_items_block_ptr",
+        0,
+        vec![],
+        ptr.clone(),
+        vec![interior_local(0, None, &ptr)],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(1, vec![], interior_place(0, &ptr), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let null_mut = interior_opaque(1, &["std", "ptr", "null_mut"], vec![], ptr);
+    let llbc = llbc_with_types("fixture", vec![block, pyobj], vec![caller, null_mut]);
+    let graph = lower_interior(&llbc, "null_items_block_ptr");
+    let recast_root = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| crate::model::cast_instance_root(&op.kind).map(str::to_string))
+        .expect("null_mut must recast onto FixedObjectArray");
+    assert_eq!(
+        recast_root.rsplit("::").next(),
+        Some("FixedObjectArray"),
+        "recast root must be the GcArray pointee, got {recast_root}"
+    );
+
+    let bk = Rc::new(Bookkeeper::new());
+    let mut reg = StructFieldRegistry::default();
+    let identity = "object_array::FixedObjectArray";
+    let full = "pyre_object::object_array::FixedObjectArray";
+    let rows = vec![
+        ("len".to_string(), "usize".to_string()),
+        (
+            "_items".to_string(),
+            "[pyre_object::PyObjectRef; 0]".to_string(),
+        ),
+    ];
+    for key in [full, identity] {
+        reg.fields.insert(key.to_string(), rows.clone());
+    }
+    reg.fields.insert(
+        "pyobject::PyObject".to_string(),
+        vec![("type_ptr".to_string(), "usize".to_string())],
+    );
+    reg.note_declared_gc_name(identity);
+    reg.note_declared_gc_name(full);
+    bk.set_struct_fields(Rc::new(reg));
+    let intern = bk.project_struct_field_type(&format!("*mut {identity}"));
+    let s_null = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+    let s_root = bk
+        .immutablevalue(&ConstValue::byte_str(&recast_root))
+        .expect("recast root constant");
+    let null = crate::annotator::builtin::call_builtin(
+        Some(&bk),
+        crate::runtime_names::shims::CAST_INSTANCE,
+        &[Some(s_null), Some(s_root)],
+        &HashMap::new(),
+    )
+    .expect("CAST of recast FixedObjectArray")
+    .expect("CAST dest is a value");
+    assert!(
+        matches!(null, SomeValue::List(_)),
+        "recast FixedObjectArray must annotate SomeList, got {null:?}"
+    );
+    let noneified = null
+        .noneify()
+        .expect("SomeList.noneify is the list (unionof(SomeList, s_None))");
+    assert!(
+        matches!(noneified, SomeValue::List(_)),
+        "noneify of the recast list is the list, got {noneified:?}"
+    );
+    let live = crate::annotator::model::union(&null, &intern)
+        .expect("NULL FixedObjectArray unions with the live intern list");
+    assert!(matches!(live, SomeValue::List(_)), "got {live:?}");
+    let classdef =
+        crate::annotator::classdesc::ClassDef::new_standalone("pyobject::PyObject", None);
+    let s_item = SomeValue::Instance(SomeInstance::new(Some(classdef), false, Default::default()));
+    let objects = SomeValue::List(crate::annotator::model::SomeList::new(
+        crate::annotator::listdef::ListDef::new(Some(bk.clone()), s_item, false, false),
+    ));
+    let merged = crate::annotator::model::union(&null, &objects)
+        .expect("NULL FixedObjectArray unions with a SomeList of objects");
+    assert!(matches!(merged, SomeValue::List(_)), "got {merged:?}");
+}
+
 /// `null_mut::<GcEntries>()` is `lltype.nullptr(DICTENTRYARRAY)`: the ITEM is
 /// an inlined struct, the wrapper is not a class, and a NULL arm unions with
 /// the live `SomePtr(GcArray(DICTENTRY))` (`rordereddict.py`).
@@ -64955,6 +65077,223 @@ fn one_word_vec_deref_leaves(item: serde_json::Value, callee_path: &[&str]) -> V
     let graph = crate::test_support::lower_function(&llbc, "view")
         .unwrap_or_else(|err| panic!("lower view: {err}"));
     object_vec_call_leaves(&graph)
+}
+
+/// `let s: &[f64] = v; [v = other;] for _ in s.iter()`, returning `v`. The
+/// answer is whether `iter` walks the value `v` has at that point.
+fn iter_of_vec_view_walks_the_vec(reassign_vec_ref: bool) -> bool {
+    use crate::model::{CallTarget, OpKind};
+    let span = fixture_span();
+    let generics = mir_json::no_generics();
+    let f64_ty = serde_json::json!({"Scalar": {"Float": "F64"}});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": {"types": [f64_ty.clone()]}}
+    });
+    let vec_ref = serde_json::json!({"Ref": ["'_", vec_ty, "Shared"]});
+    let slice_ty = serde_json::json!({"Ref": ["'_", {"Slice": [f64_ty.clone(), null]}, "Shared"]});
+    let iter_ty = serde_json::json!({"Adt": {"id": 1, "generics": {"types": [f64_ty]}}});
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let assign = |dest: serde_json::Value, src: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, {"Use": [{"Read": src}, "No"]}]}});
+    let call = |id: u64, arg: serde_json::Value, dest: serde_json::Value, target: u64| {
+        serde_json::json!({"span": span, "kind": {"Call": {
+            "call": {
+                "func": {"Regular": {"kind": {"Fun": id}, "generics": generics}},
+                "args": [{"Read": arg}]
+            },
+            "dest": dest,
+            "target": target,
+            "on_unwind": 3
+        }}})
+    };
+    let before_iter = if reassign_vec_ref {
+        vec![assign(place(1, &vec_ref), place(2, &vec_ref))]
+    } else {
+        vec![]
+    };
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 2, "locals": [
+            local(0, Some("ret"), &vec_ref),
+            local(1, Some("vec"), &vec_ref),
+            local(2, Some("other"), &vec_ref),
+            local(3, Some("slice"), &slice_ty),
+            local(4, Some("iter"), &iter_ty),
+        ]},
+        "body": [
+            {"statements": [], "kind": "Regular",
+             "terminator": call(1, place(1, &vec_ref), place(3, &slice_ty), 1)},
+            {"statements": before_iter, "kind": "Regular",
+             "terminator": call(2, place(3, &slice_ty), place(4, &iter_ty), 2)},
+            {"statements": [assign(place(0, &vec_ref), place(1, &vec_ref))], "kind": "Regular",
+             "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular",
+             "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               fun_body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": mir_json::signature(&inputs, &output),
+            "body": fun_body,
+        })
+    };
+    let opaque = serde_json::json!("Opaque");
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["alloc", "vec", "Vec"]), "kind": {"Struct": []}},
+                {"def_id": 1, "item_meta": meta(&["core", "slice", "iter", "Iter"]), "kind": {"Struct": []}},
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "view"], vec![vec_ref.clone(), vec_ref.clone()], vec_ref.clone(), body),
+                fun(1, &["alloc", "vec", "<Impl>", "deref"], vec![vec_ref], slice_ty.clone(), opaque.clone()),
+                fun(2, &["core", "slice", "<Impl>", "iter"], vec![slice_ty], iter_ty, opaque),
+            ],
+        }),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "view")
+        .unwrap_or_else(|err| panic!("lower view: {err}"));
+    let (block, receiver) = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.operations.iter().find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if *segments == ["core", "slice", "iter"] => Some((block, args[0].clone())),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| panic!("no iter in {}", graph.dump()));
+    // The block's only live-out is `v`.
+    block.exits[0].args.contains(&receiver)
+}
+
+/// `iter` of a whole-`Vec` view is `iter` of the list (`rlist.py`
+/// `AbstractBaseListRepr.rtype_iter`), not of the view's item address.
+#[test]
+fn iter_of_a_whole_vec_view_walks_the_header() {
+    assert!(iter_of_vec_view_walks_the_vec(false));
+}
+
+/// A reference that names another `Vec` by the time of `iter` is not the
+/// list the view was taken from.
+#[test]
+fn iter_of_a_vec_view_does_not_follow_a_reassigned_reference() {
+    assert!(!iter_of_vec_view_walks_the_vec(true));
+}
+
+/// A one-word slice formal is the list (`AbstractBaseListRepr`), so a
+/// whole-`Vec` view passed to it is the header, not the item address
+/// `Vec::deref` binds.
+#[test]
+fn call_of_a_whole_rust_vec_view_passes_the_header() {
+    use crate::model::{CallTarget, OpKind};
+    let span = fixture_span();
+    let generics = mir_json::no_generics();
+    let f64_ty = serde_json::json!({"Scalar": {"Float": "F64"}});
+    let unit = serde_json::json!({"Tuple": []});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": {"types": [f64_ty.clone()]}}
+    });
+    let vec_ref = serde_json::json!({"Ref": ["'_", vec_ty, "Shared"]});
+    let slice_ty = serde_json::json!({"Ref": ["'_", {"Slice": [f64_ty, null]}, "Shared"]});
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let assign = |dest: serde_json::Value, src: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, {"Use": [{"Read": src}, "No"]}]}});
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 1, "locals": [
+            local(0, Some("ret"), &vec_ref),
+            local(1, Some("vec"), &vec_ref),
+            local(2, Some("slice"), &slice_ty),
+            local(3, Some("unit"), &unit),
+        ]},
+        "body": [
+            {"statements": [], "kind": "Regular",
+             "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                    "args": [{"Read": place(1, &vec_ref)}]
+                },
+                "dest": place(2, &slice_ty),
+                "target": 1,
+                "on_unwind": 3
+            }}}},
+            {"statements": [], "kind": "Regular",
+             "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": 2}, "generics": generics}},
+                    "args": [{"Read": place(2, &slice_ty)}]
+                },
+                "dest": place(3, &unit),
+                "target": 2,
+                "on_unwind": 3
+            }}}},
+            {"statements": [assign(place(0, &vec_ref), place(1, &vec_ref))], "kind": "Regular",
+             "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular",
+             "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               fun_body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": mir_json::signature(&inputs, &output),
+            "body": fun_body,
+        })
+    };
+    let opaque = serde_json::json!("Opaque");
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["alloc", "vec", "Vec"]), "kind": {"Struct": []}},
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "view"], vec![vec_ref.clone()], vec_ref.clone(), body),
+                fun(1, &["alloc", "vec", "<Impl>", "deref"], vec![vec_ref], slice_ty.clone(), opaque.clone()),
+                fun(2, &["fixture", "take"], vec![slice_ty], unit, opaque),
+            ],
+        }),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "view")
+        .unwrap_or_else(|err| panic!("lower view: {err}"));
+    let (block, receiver) = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.operations.iter().find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("take") => {
+                    Some((block, args[0].clone()))
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| panic!("no take in {}", graph.dump()));
+    assert!(
+        block.exits[0].args.contains(&receiver),
+        "take must receive the Vec header; graph={}",
+        graph.dump()
+    );
 }
 
 /// One-word `Vec<i64>` / `Vec<f64>` deref: the trait-impl path emits the

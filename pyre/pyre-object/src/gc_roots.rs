@@ -888,31 +888,16 @@ impl RootedOnceRef {
 
     /// The value, built by `init` on the first call.
     ///
-    /// What `init` builds is a prebuilt constant: it allocates and links new
-    /// objects and changes none that a trace has read.
+    /// Only the read of a built value is traced. The value is a prebuilt
+    /// constant, as a type object made by `TypeCache.build` is, so the
+    /// annotator does not follow the builders.
     #[majit_macros::no_random_effects_on_gcobjs]
-    pub fn get_or_init(&self, init: impl FnOnce() -> PyObjectRef) -> PyObjectRef {
+    pub fn get_or_init(&self, init: fn() -> PyObjectRef) -> PyObjectRef {
         if self.ready.load(std::sync::atomic::Ordering::Acquire) {
             let _ = self.try_register();
             return unsafe { *self.slot.get() as PyObjectRef };
         }
-        let _guard = self.init.lock().unwrap_or_else(|e| e.into_inner());
-        if self.ready.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = self.try_register();
-            return unsafe { *self.slot.get() as PyObjectRef };
-        }
-        // Register the empty slot first. A hook that declines it leaves
-        // the cell uninitialized so a later call retries; publishing
-        // first would cache a pointer the collector cannot rewrite.
-        if !self.can_publish() {
-            return init();
-        }
-        let value = init();
-        unsafe {
-            *self.slot.get() = value as usize;
-        }
-        self.ready.store(true, std::sync::atomic::Ordering::Release);
-        value
+        rooted_once_ref_build(self, init)
     }
 
     /// The value, or `None` before the first store. Reads the cell and changes
@@ -944,6 +929,33 @@ impl RootedOnceRef {
         }
         self.ready.store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// The first call of [`RootedOnceRef::get_or_init`]: builds the value under
+/// the cell's lock and publishes it.
+///
+/// What `init` builds is a prebuilt constant: it allocates and links new
+/// objects and changes none that a trace has read.
+#[majit_macros::dont_look_inside_cannot_raise]
+#[majit_macros::no_random_effects_on_gcobjs]
+fn rooted_once_ref_build(cell: &RootedOnceRef, init: fn() -> PyObjectRef) -> PyObjectRef {
+    let _guard = cell.init.lock().unwrap_or_else(|e| e.into_inner());
+    if cell.ready.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = cell.try_register();
+        return unsafe { *cell.slot.get() as PyObjectRef };
+    }
+    // Register the empty slot first. A hook that declines it leaves
+    // the cell uninitialized so a later call retries; publishing
+    // first would cache a pointer the collector cannot rewrite.
+    if !cell.can_publish() {
+        return init();
+    }
+    let value = init();
+    unsafe {
+        *cell.slot.get() = value as usize;
+    }
+    cell.ready.store(true, std::sync::atomic::Ordering::Release);
+    value
 }
 
 impl Default for RootedOnceRef {

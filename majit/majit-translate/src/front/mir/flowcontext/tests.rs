@@ -14278,6 +14278,70 @@ fn attribute_and_funccall_path_erases_push_roots() {
     }
 }
 
+/// Real `view_as_kwargs` null arm: each `null_mut` of `*mut FixedObjectArray`
+/// recasts onto the harvested list root.
+#[test]
+fn view_as_kwargs_null_arm_is_a_list() {
+    use crate::annotator::bookkeeper::gcarray_wrapper_resolved_root;
+
+    let interp =
+        crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let graph = crate::test_support::lower_function(
+        interp,
+        "pyre_interpreter::baseobjspace::view_as_kwargs",
+    )
+    .unwrap_or_else(|err| panic!("lower view_as_kwargs: {err:?}"));
+    let ops = graph_ops(&graph);
+    let merged = crate::test_support::merged_struct_field_registry(&[object, interp]);
+    let list_root = gcarray_wrapper_resolved_root("FixedObjectArray", Some(&merged))
+        .or_else(|| gcarray_wrapper_resolved_root("object_array::FixedObjectArray", Some(&merged)))
+        .or_else(|| {
+            gcarray_wrapper_resolved_root(
+                "pyre_object::object_array::FixedObjectArray",
+                Some(&merged),
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!("merged registry must intern a FixedObjectArray list root; ops={ops:?}")
+        });
+
+    let nulls: Vec<_> = ops
+        .iter()
+        .copied()
+        .filter(|op| crate::model::is_core_ptr_null_call(&op.kind))
+        .collect();
+    let recasts: Vec<_> = nulls
+        .iter()
+        .filter_map(|null| {
+            let null_var = null.result.as_ref()?;
+            ops.iter().copied().find_map(|op| {
+                let dest = crate::model::cast_instance_of(&op.kind, null_var)?;
+                (dest.rsplit("::").next() == Some("FixedObjectArray")).then_some(dest)
+            })
+        })
+        .collect();
+    assert_eq!(
+        recasts.len(),
+        2,
+        "null arm is two null_mut recasts onto FixedObjectArray; ops={ops:?}"
+    );
+    for dest in &recasts {
+        let resolved = gcarray_wrapper_resolved_root(dest, Some(&merged)).unwrap_or_else(|| {
+            panic!("CAST dest {dest} must resolve to the list root; ops={ops:?}")
+        });
+        assert_eq!(
+            resolved, list_root,
+            "CAST dest {dest} must be the registered list root {list_root}; ops={ops:?}"
+        );
+        assert_eq!(
+            dest.rsplit("::").next(),
+            Some("FixedObjectArray"),
+            "CAST dest last segment is FixedObjectArray, got {dest}; ops={ops:?}"
+        );
+    }
+}
+
 fn function_path_leaves(graph: &crate::model::FunctionGraph) -> Vec<String> {
     leftover_call_summaries(graph)
         .iter()

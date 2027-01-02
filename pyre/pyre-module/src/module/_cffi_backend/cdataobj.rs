@@ -724,19 +724,21 @@ static CDATA_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 /// `_cffi_backend._CDataBase`.
 pub fn cdata_type() -> PyObjectRef {
-    CDATA_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_cffi_backend._CDataBase",
-            init_cdata_type,
-            pyre_interpreter::typedef::w_object(),
-            <W_CData as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_CData as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        tp
-    })
+    CDATA_TYPE_OBJ.get_or_init(new_cdata_type)
+}
+
+fn new_cdata_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_cffi_backend._CDataBase",
+        init_cdata_type,
+        pyre_interpreter::typedef::w_object(),
+        <W_CData as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_CData as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    tp
 }
 
 const CDATA_DOC: &str = "The internal base type for CData objects.  Use FFI.CData to access it.  Always check with isinstance(): subtypes are sometimes returned on CPython, for performance reasons.";

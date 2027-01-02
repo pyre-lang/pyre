@@ -1437,6 +1437,16 @@ fn encode_decode_foldable_str_const_round_trip() {
 }
 
 #[test]
+fn encode_decode_foldable_option_const_global() {
+    let llbc = optional_constants();
+    for id in [0, 1] {
+        let op = super::named_const_prebuilt_op(&llbc, id).unwrap();
+        let encoded = super::encode_foldable_op(&op).unwrap();
+        assert_eq!(super::decode_foldable_op(&encoded), Some(op));
+    }
+}
+
+#[test]
 fn discover_foldable_const_lits_folds_bitflag_from_element_bits() {
     let path = ["rustpython_compiler_core", "bytecode", "CO_FAST_CELL"];
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
@@ -10601,5 +10611,270 @@ fn prebuilt_variant_table_loads_an_instance_reference() {
                     ..
                 }
             ))
+    );
+}
+
+fn option_i32_ty(type_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": type_id,
+            "generics": {
+                "regions": [],
+                "types": [i32_ty()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+fn option_scalar_init_body(
+    option_ty: &serde_json::Value,
+    type_id: u64,
+    value: Option<i32>,
+) -> serde_json::Value {
+    let aggregate = match value {
+        None => serde_json::json!([{"Adt": [type_id, 0, null]}, []]),
+        Some(n) => serde_json::json!([
+            {"Adt": [type_id, 1, null]},
+            [{"Const": [{"Integer": {"Signed": ["I32", n.to_string()]}}, i32_ty()]}]
+        ]),
+    };
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span_json(), "ty": option_ty}
+        ]},
+        "body": [{
+            "statements": [{
+                "span": span_json(),
+                "kind": {"Assign": [
+                    {"kind": {"Local": 0}, "ty": option_ty},
+                    {"Aggregate": aggregate}
+                ]}
+            }],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }})
+}
+
+fn option_scalar_init_fun(
+    def_id: u64,
+    path: &[&str],
+    option_ty: &serde_json::Value,
+    type_id: u64,
+    value: Option<i32>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": mir_json::signature(serde_json::json!([]), option_ty),
+        "src": {"GlobalInitializer": {"id": def_id}},
+        "body": option_scalar_init_body(option_ty, type_id, value),
+    })
+}
+
+fn named_option_const_global(
+    def_id: u64,
+    path: &[&str],
+    source_text: &str,
+    is_local: bool,
+    init: u64,
+    option_ty: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, source_text, is_local),
+        "global_kind": "NamedConst",
+        "ty": option_ty,
+        "value": {"Value": [0, [{"Call": [{"kind": {"Fun": init}, "generics": empty_generics()}, []]}, option_ty]]}
+    })
+}
+
+fn option_reader_fun(
+    path: &[&str],
+    global_id: u64,
+    option_ty: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": option_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": option_ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": option_ty},
+                        {"Use": [{"Read": {
+                            "kind": {"Global": {"generics": empty_generics(), "id": global_id}},
+                            "ty": option_ty
+                        }}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+fn option_scalar_defining_llbc(path: &[&str], value: Option<i32>) -> Llbc {
+    let option_ty = option_i32_ty(0);
+    llbc_with_types_funs_globals(
+        "majit_rlib",
+        vec![option_enum(0)],
+        vec![
+            serde_json::Value::Null,
+            option_scalar_init_fun(1, path, &option_ty, 0, value),
+        ],
+        vec![
+            serde_json::Value::Null,
+            named_option_const_global(
+                1,
+                path,
+                "pub const CLOCK_MONOTONIC: Option<i32> = Some(6);",
+                true,
+                1,
+                &option_ty,
+            ),
+        ],
+    )
+}
+
+/// `Option::Some(6)` in an initializer is a prebuilt Constant, not a
+/// residual accessor (`flowcontext.py` `LOAD_GLOBAL`).
+#[test]
+fn harvest_named_const_folds_option_some_global_const() {
+    let path = ["majit_rlib", "rtime", "CLOCK_MONOTONIC"];
+    let llbc = option_scalar_defining_llbc(&path, Some(6));
+    let harvested = super::harvest_named_const_folds(&llbc);
+    let Some(Some(OpKind::ConstPrebuilt { value, .. })) =
+        harvested.get("majit_rlib::rtime::CLOCK_MONOTONIC")
+    else {
+        panic!("expected a prebuilt variant: {harvested:?}");
+    };
+    assert!(
+        matches!(value.as_ref(), PrebuiltConst::Variant { variant, tag: 1, .. } if variant == "Some")
+    );
+}
+
+#[test]
+fn harvest_named_const_folds_option_none_global_const() {
+    let path = ["majit_rlib", "rtime", "CLOCK_PROF"];
+    let option_ty = option_i32_ty(0);
+    let llbc = llbc_with_types_funs_globals(
+        "majit_rlib",
+        vec![option_enum(0)],
+        vec![
+            serde_json::Value::Null,
+            option_scalar_init_fun(1, &path, &option_ty, 0, None),
+        ],
+        vec![
+            serde_json::Value::Null,
+            named_option_const_global(
+                1,
+                &path,
+                "pub const CLOCK_PROF: Option<i32> = None;",
+                true,
+                1,
+                &option_ty,
+            ),
+        ],
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
+    let Some(Some(OpKind::ConstPrebuilt { value, .. })) =
+        harvested.get("majit_rlib::rtime::CLOCK_PROF")
+    else {
+        panic!("expected a prebuilt variant: {harvested:?}");
+    };
+    assert!(
+        matches!(value.as_ref(), PrebuiltConst::Variant { variant, tag: 0, .. } if variant == "None")
+    );
+}
+
+#[test]
+fn linked_foldable_const_lit_folds_foreign_const_option() {
+    let path = ["majit_rlib", "rtime", "CLOCK_MONOTONIC"];
+    let option_ty = option_i32_ty(0);
+    let defining = option_scalar_defining_llbc(&path, Some(6));
+    let mut opaque_init = option_scalar_init_fun(1, &path, &option_ty, 0, Some(6));
+    opaque_init["body"] = serde_json::json!("Opaque");
+    opaque_init["item_meta"]["is_local"] = serde_json::json!(false);
+    let dependent = llbc_with_types_funs_globals(
+        "pyre_interpreter",
+        vec![option_enum(0)],
+        vec![
+            option_reader_fun(&["pyre_interpreter", "read_clock"], 1, &option_ty),
+            opaque_init,
+        ],
+        vec![
+            serde_json::Value::Null,
+            named_option_const_global(
+                1,
+                &path,
+                "pub const CLOCK_MONOTONIC: Option<i32> = Some(6);",
+                false,
+                1,
+                &option_ty,
+            ),
+        ],
+    );
+    let llbcs = [defining, dependent];
+    super::register_foldable_const_lits(Vec::new());
+    let unlinked =
+        crate::test_support::lower_function(&llbcs[1], "read_clock").expect("unlinked lowers");
+    assert_eq!(
+        nullary_calls_ending(&unlinked, "CLOCK_MONOTONIC"),
+        1,
+        "a Foreign Option const without a harvest stays a nullary call: {unlinked:?}"
+    );
+
+    super::link_transparent_scalar_types(&llbcs);
+    let graph =
+        crate::test_support::lower_function(&llbcs[1], "read_clock").expect("linked lowers");
+    assert_eq!(
+        nullary_calls_ending(&graph, "CLOCK_MONOTONIC"),
+        0,
+        "the linked Option const must not remain a nullary call: {graph:?}"
+    );
+}
+
+/// `monotonic_nanos` reads `majit_rlib::rtime::CLOCK_MONOTONIC`. After the
+/// defining crate's initializer is harvested, that NamedConst is a
+/// prebuilt Constant (`flowcontext.py` `LOAD_GLOBAL`).
+#[test]
+fn clock_monotonic_nanos_lowers_without_const_path() {
+    use crate::runtime_names::artifacts;
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(interp) = crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let folds = super::harvest_named_const_folds(rlib);
+    assert!(
+        folds
+            .iter()
+            .any(|(path, value)| { path.ends_with("::CLOCK_MONOTONIC") && value.is_some() }),
+        "rlib must harvest CLOCK_MONOTONIC: {:?}",
+        folds
+            .keys()
+            .filter(|path| path.contains("CLOCK"))
+            .collect::<Vec<_>>()
+    );
+    let _guard = super::push_named_const_folds(folds);
+    let graph = crate::test_support::lower_function(interp, "monotonic_nanos")
+        .expect("monotonic_nanos lowers");
+    assert_eq!(
+        nullary_calls_ending(&graph, "CLOCK_MONOTONIC"),
+        0,
+        "CLOCK_MONOTONIC must not remain a nullary call: {graph:?}"
     );
 }

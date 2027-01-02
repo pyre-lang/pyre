@@ -277,25 +277,27 @@ static BUFFER_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 /// `_cffi_backend.buffer`.
 pub fn buffer_type() -> PyObjectRef {
-    BUFFER_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "_cffi_backend.buffer",
-            init_buffer_type,
-            pyre_interpreter::typedef::w_object(),
-            <MiniBuffer as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<MiniBuffer as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        unsafe {
-            pyre_object::w_type_set_acceptable_as_base_class(tp, false);
-            pyre_object::w_type_set_weakrefable(tp, true);
-            pyre_object::w_type_set_typedef_buffer(tp, Some(pyre_object::TypeDefBuffer::ReadWrite));
-            pyre_object::w_type_set_buffer_exporter(tp, &MINI_BUFFER_EXPORTER);
-        }
-        tp
-    })
+    BUFFER_TYPE_OBJ.get_or_init(new_buffer_type)
+}
+
+fn new_buffer_type() -> PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "_cffi_backend.buffer",
+        init_buffer_type,
+        pyre_interpreter::typedef::w_object(),
+        <MiniBuffer as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<MiniBuffer as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    unsafe {
+        pyre_object::w_type_set_acceptable_as_base_class(tp, false);
+        pyre_object::w_type_set_weakrefable(tp, true);
+        pyre_object::w_type_set_typedef_buffer(tp, Some(pyre_object::TypeDefBuffer::ReadWrite));
+        pyre_object::w_type_set_buffer_exporter(tp, &MINI_BUFFER_EXPORTER);
+    }
+    tp
 }
 
 fn init_buffer_type(ns: PyObjectRef) {

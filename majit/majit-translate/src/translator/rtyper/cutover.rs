@@ -6056,16 +6056,29 @@ fn declared_return_annotation(
         return Some(s_tuple);
     }
     if let Some(spelling) = graph.return_container_root.as_deref() {
-        let projected = registry.bookkeeper().project_struct_field_type(spelling);
+        let bk = registry.bookkeeper();
+        // A shaped tuple is the `SomeTuple` of its items
+        // (`rtuple.py` `TupleRepr`), including a pair of GcArray-list
+        // pointers. `project_struct_field_type` of `Tuple<…>` would intern
+        // a classdef whose FORCE `__pos_N` is the classdef-less `ref` shell.
+        let projected = if majit_ir::descr::is_shaped_tuple_name(spelling) {
+            bk.project_shaped_tuple(spelling)
+        } else {
+            bk.project_struct_field_type(spelling)
+        };
         if matches!(projected, crate::annotator::model::SomeValue::RustVec(_)) {
             return Some(projected);
         }
         // rlist.py ListRepr / listdef.py ListDef: a list-family
         // `return_container_root` is SomeList, not the opaque `Ref(None)`
-        // shell `foreign_opaque_method_return_shell` would mint.
-        if crate::front::semantic::is_list_family_spelling(spelling)
-            && matches!(projected, crate::annotator::model::SomeValue::List(_))
-        {
+        // shell `foreign_opaque_method_return_shell` would mint. A
+        // `Tuple<ref,ref>` FUNC.RESULT token never reaches the `"ref"`
+        // gate below, so a list-bearing tuple must be taken here.
+        if matches!(
+            projected,
+            crate::annotator::model::SomeValue::List(_)
+                | crate::annotator::model::SomeValue::Tuple(_)
+        ) {
             return Some(projected);
         }
     }
@@ -31740,6 +31753,114 @@ mod tests {
             "u8 items are integers, got {:?}",
             list.listdef.s_value()
         );
+    }
+
+    #[test]
+    fn declared_return_annotation_gcarray_tuple_is_lists() {
+        use std::rc::Rc;
+
+        use crate::annotator::model::SomeValue;
+        use crate::front::StructFieldRegistry;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let mut fields = StructFieldRegistry::default();
+        let owner = "object_array::FixedObjectArray";
+        fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                ("_items".to_string(), "[PyObjectRef; 0]".to_string()),
+            ],
+        );
+        fields.note_declared_gc_name(owner);
+        registry.set_struct_fields(Rc::new(fields));
+
+        let mut graph = LegacyGraph::new("view_as_kwargs_trampoline");
+        graph.return_type = Some("Tuple<ref,ref>".into());
+        graph.residual_return_type = Some("Tuple<ref,ref>".into());
+        assert_eq!(
+            declared_return_annotation(&registry, &graph),
+            None,
+            "Tuple<ref,ref> alone is the classdef-less shell"
+        );
+        graph.return_container_root = Some(format!("Tuple<*mut {owner},*mut {owner}>"));
+        let declared = declared_return_annotation(&registry, &graph)
+            .expect("a tuple of FixedObjectArray pointers declares lists");
+        let SomeValue::Tuple(tuple) = declared else {
+            panic!("tuple residual is SomeTuple of lists, got {declared:?}");
+        };
+        assert_eq!(tuple.items.len(), 2, "two kwargs arrays, got {tuple:?}");
+        for (i, item) in tuple.items.iter().enumerate() {
+            assert!(
+                matches!(item, SomeValue::List(_)),
+                "item {i} is SomeList, got {item:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_return_annotation_of_view_as_kwargs_trampoline_is_lists() {
+        use std::rc::Rc;
+
+        use crate::annotator::model::SomeValue;
+
+        let rlib =
+            crate::test_support::load_ullbc(crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC);
+        let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &[rlib, object],
+            crate::HostStaticAddrs::default(),
+            &[],
+            &["w_dict_view_as_kwargs_unicode_strategy_trampoline"],
+        )
+        .expect("lower w_dict_view_as_kwargs_unicode_strategy_trampoline");
+
+        let function = program
+            .functions
+            .iter()
+            .find(|f| f.name == "w_dict_view_as_kwargs_unicode_strategy_trampoline")
+            .unwrap_or_else(|| {
+                let names: Vec<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
+                panic!("expected w_dict_view_as_kwargs_unicode_strategy_trampoline, got {names:?}")
+            });
+        let graph = function.graph();
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        registry.set_struct_fields(Rc::new(crate::test_support::merged_struct_field_registry(
+            &[rlib, object],
+        )));
+
+        let declared = declared_return_annotation(&registry, graph);
+        let Some(SomeValue::Tuple(tuple)) = declared.as_ref() else {
+            panic!(
+                "trampoline return is SomeTuple of lists, got {declared:?}; return_container_root={:?} return_type={:?}",
+                graph.return_container_root, graph.return_type
+            );
+        };
+        assert_eq!(
+            tuple.items.len(),
+            2,
+            "two kwargs arrays, got {tuple:?}; return_container_root={:?} return_type={:?} declared={declared:?}",
+            graph.return_container_root,
+            graph.return_type,
+        );
+        // bookkeeper.py getlistdef: keys and values are independent
+        // source lists even when both use the same GcArray layout.
+        let [SomeValue::List(keys), SomeValue::List(values)] = tuple.items.as_slice() else {
+            panic!(
+                "expected separate key and value lists, got {:?}",
+                tuple.items
+            );
+        };
+        assert!(!keys.listdef.same_as(&values.listdef));
+        assert!(matches!(
+            registry
+                .bookkeeper()
+                .gcarray_wrapper_ptr_annotation("*mut object_array::FixedObjectArray"),
+            Some(SomeValue::Ptr(_))
+        ));
     }
 
     #[test]

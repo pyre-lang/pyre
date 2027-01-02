@@ -418,27 +418,30 @@ static MMAP_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 #[cfg(any(unix, windows))]
 #[majit_macros::dont_look_inside]
 pub(crate) fn mmap_type() -> pyre_object::PyObjectRef {
-    MMAP_TYPE_OBJ.get_or_init(|| {
-        let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
-            "mmap.mmap",
-            init_mmap_type,
-            pyre_interpreter::typedef::w_object(),
-            <W_MMap as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
-        );
-        // CPython 3.14 Modules/mmapmodule.c:mmap_exec uses
-        // PyType_FromModuleAndSpec; mmap_object_type_spec is immutable.
-        pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
-        unsafe {
-            pyre_object::w_type_set_typedef_buffer(tp, Some(pyre_object::TypeDefBuffer::ReadWrite));
-            pyre_object::w_type_set_buffer_exporter(tp, &MMAP_BUFFER_EXPORTER);
-        }
-        pyre_object::pyobject::set_instantiate(
-            unsafe { &*<W_MMap as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
-            tp,
-        );
-        unsafe { pyre_object::w_type_set_weakrefable(tp, true) };
-        tp
-    })
+    MMAP_TYPE_OBJ.get_or_init(new_mmap_type)
+}
+
+#[cfg(any(unix, windows))]
+fn new_mmap_type() -> pyre_object::PyObjectRef {
+    let tp = pyre_interpreter::typedef::make_builtin_type_with_layout(
+        "mmap.mmap",
+        init_mmap_type,
+        pyre_interpreter::typedef::w_object(),
+        <W_MMap as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE,
+    );
+    // CPython 3.14 Modules/mmapmodule.c:mmap_exec uses
+    // PyType_FromModuleAndSpec; mmap_object_type_spec is immutable.
+    pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
+    unsafe {
+        pyre_object::w_type_set_typedef_buffer(tp, Some(pyre_object::TypeDefBuffer::ReadWrite));
+        pyre_object::w_type_set_buffer_exporter(tp, &MMAP_BUFFER_EXPORTER);
+    }
+    pyre_object::pyobject::set_instantiate(
+        unsafe { &*<W_MMap as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
+        tp,
+    );
+    unsafe { pyre_object::w_type_set_weakrefable(tp, true) };
+    tp
 }
 
 /// interp2app wrapper for `mmap.flush`. The body has no loop, so a trace
@@ -1127,12 +1130,15 @@ static MMAP_ITER_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 
 #[cfg(any(unix, windows))]
 fn mmap_iterator_type() -> pyre_object::PyObjectRef {
-    MMAP_ITER_TYPE_OBJ.get_or_init(|| {
-        let tp =
-            pyre_interpreter::typedef::make_builtin_type("mmap_iterator", init_mmap_iterator_type);
-        unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
-        tp
-    })
+    MMAP_ITER_TYPE_OBJ.get_or_init(new_mmap_iterator_type)
+}
+
+#[cfg(any(unix, windows))]
+fn new_mmap_iterator_type() -> pyre_object::PyObjectRef {
+    let tp =
+        pyre_interpreter::typedef::make_builtin_type("mmap_iterator", init_mmap_iterator_type);
+    unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
+    tp
 }
 
 #[cfg(any(unix, windows))]
