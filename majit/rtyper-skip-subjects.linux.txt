@@ -156,8 +156,12 @@ two-phase-annotate-skipped	pyre_interpreter::app_functional::__majit_wrap_builti
 two-phase-annotate-skipped	pyre_interpreter::app_functional::__majit_wrap_builtin_sum
 two-phase-annotate-skipped	pyre_interpreter::argument::<Impl>::_combine_wrapped
 two-phase-annotate-skipped	pyre_interpreter::argument::<Impl>::new
+two-phase-annotate-skipped	pyre_interpreter::argument::_orig_check_not_duplicate_kwargs
 two-phase-annotate-skipped	pyre_interpreter::argument::call_function_ex_arguments_w
+two-phase-annotate-skipped	pyre_interpreter::argument::check_not_duplicate_kwargs
 two-phase-annotate-skipped	pyre_interpreter::argument::combine_starargs_wrapped
+two-phase-annotate-skipped	pyre_interpreter::argument::combine_starstarargs_wrapped
+two-phase-annotate-skipped	pyre_interpreter::argument::merge_keyword_arrays
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::<Impl>::into_bytes
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::<Impl>::release
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::<Impl>::release_export
@@ -2524,7 +2528,6 @@ two-phase-never-a-subject	_ll_fixed_alloc_and_set_nonnull___i64_
 two-phase-never-a-subject	_ll_fixed_alloc_and_set_nonnull___i64__look_inside_iff
 two-phase-never-a-subject	ll_fixed_alloc_and_set___i64_
 two-phase-never-a-subject	ll_listslice_rangeto__int
-two-phase-never-a-subject	ll_listslice_rangeto__ref
 two-phase-never-a-subject	ll_listslice_startonly__ref
 two-phase-never-a-subject	ll_listslice_startonly__ref__majit__object_ref_gcarray
 two-phase-never-a-subject	ll_max__int
