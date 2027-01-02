@@ -1,13 +1,18 @@
 ---
 name: apple-container
-description: Reproduce Linux-only pyre failures on macOS inside Apple's `container` CLI, using the Ubuntu 24.04 repro image in `tools/`. Invoked via `/apple-container`. Use this skill whenever a failure is visible on a Linux CI leg but not locally — a `CPython suite (gate)` row, an ubuntu-only `pyre/check.py` failure, a crash that only the linux runner sees — or when the user says "linux에서 재현해줘", "run this in the container", "ubuntu에서 확인", "apple container로 돌려줘". Also use it before claiming a Linux-only red is inherited or unreproducible.
+description: Reproduce Ubuntu-only pyre correctness failures with Apple's container CLI after the same test passes on macOS. Exclude all performance failures, including timing and ratio gates.
 ---
 
-# Reproduce Linux-only failures with Apple `container`
+# Reproduce Ubuntu-only correctness failures with Apple `container`
 
-Only the CI legs on `ubuntu-24.04` run some checks, and darwin/linux divergence
-is a recurring source of reds that cannot be judged from a macOS worktree. This
-skill runs the same code under a Linux userspace on the same machine.
+Run the failing test on macOS first. Use the Ubuntu 24.04 image in `tools/`
+only when that test passes on macOS and fails only on Ubuntu. A skip or
+missing result does not establish a pass. If the failure reproduces on
+macOS, debug it there.
+
+Classify each failure separately, even within one CI job. Rerun performance
+failures on macOS only. The VM shares host resources, so its timings cannot
+reliably reproduce the CI runner's performance.
 
 **Use Apple's `container` CLI and nothing else. Never Docker, never Podman,
 never `colima`.** If `container` is missing, stop and say so — do not substitute
@@ -22,7 +27,7 @@ promising a repro:
 |---|---|---|
 | A crash / wrong answer from a bench or script | **yes** | run the binary directly |
 | `pyre/cpython_tests/run.py` — the `CPython suite (gate)` job | **yes** | the runner needs no oracle |
-| `pyre/check.py` ratio + jitstats gates | **yes** | the image pins CI's CPython 3.15.2 and PyPy 8.0.0; container timings remain diagnostic |
+| `pyre/check.py` wrong output or crash | **yes** | use the pinned oracles for correctness checks only |
 | `pyre/extra_tests/parity_tests/run.py` | **yes** | the same pinned oracles are available |
 
 The image sets `PYRE_CHECK_PYTHON3` and `PYRE_CHECK_PYPY3` without replacing
@@ -130,7 +135,7 @@ container build --platform linux/amd64 -m 8G -c 4 --progress plain \
    Budget for it: on this machine the extract alone ran ~35 min (four dev-profile
    charon passes) and the release build another ~20.
 
-5. Run the thing that is red on Linux:
+5. Run the Ubuntu-only correctness failure:
 
    ```shell
    # a bench or script
@@ -177,9 +182,6 @@ container build --platform linux/amd64 -m 8G -c 4 --progress plain \
   a row the container disagrees about is a finding rather than a known skew.
 - **`target-linux/` must not be committed.** Confirm it is ignored before
   building, or the worktree fills with Linux objects.
-- **Timing measured in the container is not a measurement.** It is a VM sharing
-  the host's cores with whatever else is running. Use the container for
-  crashes, assertions, and wrong answers — never to judge a perf ratio.
 - **The container sees your uncommitted edits**, because the worktree is
   bind-mounted. That is the point, but it also means a rebase or a sibling
   session's edit changes what the container is building mid-run. It cuts the
