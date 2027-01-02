@@ -16126,9 +16126,25 @@ fn rust_vec_deref_reverse_only_watched_with_ids(
     local: usize,
     reverse_ids: &[u64],
 ) -> Option<bit_set::BitSet> {
+    rust_vec_deref_only_used_by(
+        body,
+        llbc,
+        local,
+        |reg| matches!(&reg.kind, CallKind::Fun(FunId::Regular { id }) if reverse_ids.contains(id)),
+    )
+}
+
+/// A whole-list operation can use the Vec header only if no alias also
+/// needs a window. Follow copies and reborrows up to every consuming call.
+pub(in crate::front::mir) fn rust_vec_deref_only_used_by(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+    accepts: impl Fn(&RegularCall) -> bool,
+) -> Option<bit_set::BitSet> {
     let forward_blocks = forward_reachable_mask(llbc, body);
     let watched = forwarded_locals(body, &forward_blocks, local);
-    let mut reverses = 0;
+    let mut uses = 0;
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
@@ -16155,10 +16171,7 @@ fn rust_vec_deref_reverse_only_watched_with_ids(
                     }
                     return None;
                 }
-                let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-                    return None;
-                };
-                if !reverse_ids.contains(id) {
+                if !accepts(reg) {
                     return None;
                 }
                 let arg_local =
@@ -16169,12 +16182,12 @@ fn rust_vec_deref_reverse_only_watched_with_ids(
                 if call.args.len() != 1 || arg_local.is_none_or(|arg| !watched.contains(arg)) {
                     return None;
                 }
-                reverses += 1;
+                uses += 1;
             }
             _ => return None,
         }
     }
-    (reverses > 0).then_some(watched)
+    (uses > 0).then_some(watched)
 }
 
 pub(in crate::front::mir) fn path_is_pair_slice_method(path: &str) -> bool {

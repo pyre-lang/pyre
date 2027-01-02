@@ -3174,8 +3174,18 @@ impl<'a> Lowering<'a> {
                     // `{ptr, len}` window (`rffi.ptradd` / `rgc.ll_arraycopy`
                     // / `rlist.py` `ll_listsetslice`); aliasing it as One
                     // JOINs the unbound shadow.
-                    if rust_vec_deref_feeds_only_reverse(self.body, self.llbc, dest_local)
-                        && self.len_shadow[dest_local].is_none()
+                    // rlist.py ListIteratorRepr needs both the items and
+                    // length. Keep the header for iter-only borrows too:
+                    // builtin_enumerate wraps its receiver unchanged.
+                    if self.len_shadow[dest_local].is_none()
+                        && (rust_vec_deref_feeds_only_reverse(self.body, self.llbc, dest_local)
+                            || rust_vec_deref_only_used_by(
+                                self.body,
+                                self.llbc,
+                                dest_local,
+                                |callee| self.is_concrete_iter_constructor(callee),
+                            )
+                            .is_some())
                     {
                         self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     } else {

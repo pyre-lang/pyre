@@ -2514,3 +2514,37 @@ fn native_vec_header_and_by_value_vec_lower_distinctly() {
         "DictStrategy::nth_key owns by-value Vec (GC ListRepr), never ll_vec_as_len; leaves={nth_key_leaves:?}"
     );
 }
+
+/// builtin.py builtin_enumerate keeps the sequence for SomeIterator.next.
+/// The buffer address alone has no item type or length.
+#[test]
+fn enumerate_module_parts_keeps_the_list_header() {
+    let graph = lower_function(load_llbc(INTERPRETER_LLBC), "absolute_import").unwrap();
+    let mut found = false;
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if segments.last().map(String::as_str) != Some("__majit_enumerate") {
+            continue;
+        }
+        let LinkArg::Value(receiver) = &args[0] else {
+            panic!("expected an iterable")
+        };
+        let roots = root_producers(&graph, receiver);
+        assert!(!roots.is_empty());
+        for (producer, _) in roots {
+            assert!(
+                matches!(&producer, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. } if segments.last().map(String::as_str) == Some("split_module_name")),
+                "unexpected enumerate receiver: {producer:?}"
+            );
+        }
+        found = true;
+    }
+    assert!(found, "absolute_import must enumerate the module parts");
+}
