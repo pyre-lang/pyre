@@ -4123,22 +4123,28 @@ fn option_niche_none_word(field: &FieldDescriptor) -> Option<i64> {
     }
 }
 
-/// The borrowed field is the whole of a `#[repr(transparent)]` owner, wider
-/// than a word.
-///
-/// The constructor of such an owner is its field value
-/// (`CallTarget::is_repr_transparent_struct`), so the owner's pointer is the
-/// field's pointer: `rclass.py` spells that `cast_pointer`, which
-/// `jtransform.py` renames (`rewrite_op_cast_pointer`), not `getsubstruct`.
-fn borrows_transparent_owner(
-    field: &FieldDescriptor,
-    cc: Option<&crate::call::CallControl>,
-) -> bool {
-    matches!(wide_inline_borrow_offset(field, cc), Some(Ok(0)))
-        && cc
-            .zip(field.owner_root.as_deref())
-            .and_then(|(cc, owner)| cc.struct_layout_for(owner))
-            .is_some_and(|layout| layout.repr_transparent)
+/// A transparent owner's pointer is its field's pointer. The same holds
+/// for a Vec header proven by the target layout to occupy the entire
+/// owner. Keep the GC reference alive as-is (`jtransform.py`
+/// `rewrite_op_cast_pointer`), never form an interior raw address.
+fn borrows_whole_owner(field: &FieldDescriptor, cc: Option<&crate::call::CallControl>) -> bool {
+    let Some((cc, owner)) = cc.zip(field.owner_root.as_deref()) else {
+        return false;
+    };
+    if !matches!(wide_inline_borrow_offset(field, Some(cc)), Some(Ok(0))) {
+        return false;
+    }
+    let Some(layout) = cc.struct_layout_for(owner) else {
+        return false;
+    };
+    layout.repr_transparent
+        || matches!(layout.fields.as_slice(), [row]
+        if row.name == field.name && row.offset == 0 && row.size == layout.size
+            && row.size == 3 * crate::layout::target_word_size()
+            && cc.field_type(owner, &field.name).is_some_and(|ty| {
+                crate::front::typestr::peel_pointer_prefix(ty).is_none()
+                    && majit_ir::rvec::vec_item_spelling(ty).is_some()
+            }))
 }
 
 /// `jtransform.py rewrite_op_getsubstruct`: `&gc.field` at a nonzero
@@ -4150,7 +4156,7 @@ fn refused_gc_substruct(
     if !field.taken_by_address
         || option_niche_none_word(field).is_some()
         || !crate::codewriter::type_state::field_owner_is_gc(field, cc)
-        || borrows_transparent_owner(field, cc)
+        || borrows_whole_owner(field, cc)
     {
         return None;
     }
@@ -12886,7 +12892,7 @@ impl<'a> Transformer<'a> {
         }
         if let OpKind::FieldRead { base, .. } = &op.kind
             && crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
-            && borrows_transparent_owner(field, self.callcontrol.as_deref())
+            && borrows_whole_owner(field, self.callcontrol.as_deref())
         {
             return RewriteResult::Identity(base.clone());
         }
@@ -26898,12 +26904,17 @@ pub(crate) mod tests {
                 (owner.to_string(), Some(owner_id)),
             ]));
         let word = crate::layout::target_word_size();
-        for repr_transparent in [true, false] {
+        for (repr_transparent, spelling, words, identity) in [
+            (true, "Aggregate", 3, true),
+            (false, "Aggregate", 3, false),
+            (false, "Vec<i32>", 3, true),
+            (false, "Vec<i32>", 4, false),
+        ] {
             let mut cc = CallControl::new();
             cc.set_struct_layout(
                 owner_id,
                 StructLayout {
-                    size: 3 * word,
+                    size: words * word,
                     align: word,
                     gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
                     repr_transparent,
@@ -26920,6 +26931,11 @@ pub(crate) mod tests {
                     ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
                 },
             );
+            let mut fields = crate::front::StructFieldRegistry::default();
+            fields
+                .fields
+                .insert(owner.into(), vec![("items".into(), spelling.into())]);
+            cc.set_struct_fields(fields);
             let mut graph = FunctionGraph::new("borrow_items");
             let base = graph.alloc_value_var_with_type(ConcreteType::GcRef);
             let field = FieldDescriptor::new("items", Some(owner.into()))
@@ -26934,21 +26950,18 @@ pub(crate) mod tests {
                     pure: false,
                 },
             };
-            assert_eq!(
-                refused_gc_substruct(&field, Some(&cc)).is_none(),
-                repr_transparent
-            );
+            assert_eq!(refused_gc_substruct(&field, Some(&cc)).is_none(), identity);
             let config = GraphTransformConfig::default();
             let result = Transformer::new(&config)
                 .with_callcontrol(&mut cc)
                 .rewrite_operation(&op, "borrow_items", &mut graph);
             match result {
-                RewriteResult::Identity(alias) if repr_transparent => assert_eq!(alias, base),
-                RewriteResult::Replace(ops) if !repr_transparent => assert!(
+                RewriteResult::Identity(alias) if identity => assert_eq!(alias, base),
+                RewriteResult::Replace(ops) if !identity => assert!(
                     matches!(ops[0].kind, OpKind::Abort { .. }),
                     "a container is refused; ops={ops:?}"
                 ),
-                _ => panic!("repr_transparent={repr_transparent}"),
+                _ => panic!("{spelling}, {words} words, repr_transparent={repr_transparent}"),
             }
         }
     }

@@ -1822,6 +1822,26 @@ mod tests {
         assert_eq!(called_function(&ops.ops[0]), path);
     }
 
+    #[test]
+    fn vec_32_bit_integer_headers_keep_the_storage_width() {
+        use crate::translator::rtyper::lltypesystem::rffi;
+        let (ann, rtyper) = setup_rtyper();
+        for (spelling, expected) in [
+            ("Vec<i32>", &*rffi::INT),
+            ("&mut alloc::vec::Vec<u32>", &*rffi::UINT),
+        ] {
+            let s_vec = ann.bookkeeper.project_struct_field_type(spelling);
+            let repr = rtyper.getrepr(&s_vec).unwrap();
+            let header = repr.lowleveltype();
+            assert_eq!(rust_vec_item_lltype(header), Some(expected), "{spelling}");
+            assert_eq!(item_nbytes(expected), Some(4));
+            // A four-byte buffer must not select a word-stride helper.
+            if crate::layout::target_word_size() > 4 {
+                assert_eq!(rust_vec_item_kind(header), None);
+            }
+        }
+    }
+
     /// `Vec<usize>` / `Vec<u64>` annotate as an unsigned integer item and
     /// lower to `Array(Unsigned)` (`rint.py` `unsigned_repr`). `Vec<isize>`
     /// / `Vec<i64>` stay `Array(Signed)`. Both register kinds are `Int`
