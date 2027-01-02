@@ -7557,22 +7557,32 @@ pub fn __majit_wrap_dict_descr_get(args: &[PyObjectRef]) -> Result<PyObjectRef, 
     if (args.len() == 2 || args.len() == 3) && !args[0].is_null() {
         // A three-word call is `d.get(k, default)`. Keywords are refused
         // before wrap.
-        let tail = if args.len() == 3 {
+        let mut dict = args[0];
+        let mut key = args[1];
+        let mut tail = if args.len() == 3 {
             args[2]
         } else {
             pyre_object::PY_NULL
         };
-        if dict_get_plain_applies(args[0], args[1], tail) {
-            let default = if args.len() == 3 {
-                tail
-            } else {
-                pyre_object::w_none()
-            };
-            let found = dict_get_plain(args[0], args[1], default);
+        if dict_get_plain_applies(dict, key, tail) {
+            let found = pyre_object::with_roots!(dict, key, tail => {
+                let default = if args.len() == 3 {
+                    tail
+                } else {
+                    pyre_object::w_none()
+                };
+                dict_get_plain(dict, key, default)
+            });
             if !found.is_null() {
                 return Ok(found);
             }
         }
+        let default = if args.len() == 3 {
+            tail
+        } else {
+            pyre_object::PY_NULL
+        };
+        return dict_get_slow(dict, key, default, args.len() as i64);
     }
     let dict = args.first().copied().unwrap_or(pyre_object::PY_NULL);
     let key = args.get(1).copied().unwrap_or(pyre_object::PY_NULL);

@@ -226,6 +226,15 @@ impl DictStrategyMethods for ClassDictStrategy {
         }
     }
 
+    unsafe fn length_of(&self, dstorage: pyre_object::gc_hook::GCREF) -> usize {
+        let ns = type_namespace(dstorage as PyObjectRef);
+        if ns.is_null() {
+            0
+        } else {
+            unsafe { pyre_object::dictmultiobject::w_dict_len(ns) }
+        }
+    }
+
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
         let ns = type_namespace(unerase(w_dict));
         if ns.is_null() {
@@ -362,7 +371,7 @@ impl DictStrategyMethods for ClassDictStrategy {
         let ns = type_namespace(w_type);
         if !ns.is_null() {
             pyre_object::with_roots!(w_type =>
-                pyre_object::dictmultiobject::w_dict_get_strategy(ns).clear(ns));
+                pyre_object::dictmultiobject::w_type_dict_clear(ns));
         }
         crate::baseobjspace::mutated_absent(w_type);
     }
@@ -590,6 +599,9 @@ pub(crate) unsafe fn uncell_type_namespace(w_type: PyObjectRef) {
     if ns.is_null() {
         return;
     }
+    let roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_type);
     let names: Vec<rustpython_wtf8::Wtf8Buf> = pyre_object::w_dict_items(ns)
         .into_iter()
         .filter(|&(w_key, w_value)| {
@@ -600,9 +612,6 @@ pub(crate) unsafe fn uncell_type_namespace(w_type: PyObjectRef) {
     if names.is_empty() {
         return;
     }
-    let roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(w_type);
     let mut changed = false;
     for name in &names {
         let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);

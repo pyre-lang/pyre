@@ -4018,6 +4018,7 @@ unsafe fn load_global_via_cache(
     use pyre_object::celldict::unwrap_cell;
     use pyre_object::dictmultiobject::{DictOperationGuard, W_ModuleDictObject};
     let module_guard = DictOperationGuard::new2(w_module_dict, w_builtin, pycode);
+    let _dict_lock = pyre_object::dictmultiobject::w_dict_lock(module_guard.root(0));
     let mut w_module_dict = module_guard.root(0);
     let mut w_builtin = module_guard.root(1);
     let mut pycode = module_guard.root(2);

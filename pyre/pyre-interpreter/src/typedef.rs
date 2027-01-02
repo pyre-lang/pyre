@@ -21014,7 +21014,7 @@ fn patch_frame_traceback_descriptors() {
         &crate::pyframe::FRAME_TYPE as *const PyType,
         &crate::pytraceback::PYTRACEBACK_TYPE as *const PyType,
     ] {
-        let w_type = gettypefor(layout).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+        let mut w_type = gettypefor(layout).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
         if w_type.is_null() {
             continue;
         }
@@ -21022,12 +21022,14 @@ fn patch_frame_traceback_descriptors() {
         if ns.is_null() {
             continue;
         }
-        let descrs: Vec<PyObjectRef> = unsafe { pyre_object::w_dict_items(ns) }
-            .into_iter()
-            .filter_map(|(_, descr)| {
-                (!descr.is_null() && unsafe { is_getset_property(descr) }).then_some(descr)
-            })
-            .collect();
+        let descrs: Vec<PyObjectRef> = pyre_object::with_roots!(w_type => unsafe {
+            pyre_object::w_dict_items(ns)
+        })
+        .into_iter()
+        .filter_map(|(_, descr)| {
+            (!descr.is_null() && unsafe { is_getset_property(descr) }).then_some(descr)
+        })
+        .collect();
         for descr in descrs {
             unsafe { w_getset_set_reqcls(descr, w_type) };
         }

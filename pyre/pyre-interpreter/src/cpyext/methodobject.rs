@@ -1550,13 +1550,28 @@ impl W_PyCFunctionObject {
         positional: &[PyObjectRef],
         kwargs: Option<PyObjectRef>,
     ) -> Result<PyObjectRef, crate::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let base = roots.publish(positional);
+        let self_slot = roots.publish(&[self as *const Self as PyObjectRef]);
+        roots.normalize(base, positional.len() + 1);
+        // Reading the keywords can collect, which moves this object too.
+        let live = || unsafe { &*(roots.get(self_slot) as *const Self) };
         let (flags, keywords) = check_method_call(
-            || method_name_from_obj(self.name),
+            || method_name_from_obj(live().name),
             self.flags,
             positional,
             kwargs,
         )?;
-        invoke_ml(self.ml, flags, self.w_self, None, positional, &keywords)
+        let mut moved = Vec::new();
+        let positional = if kwargs.is_some() {
+            moved.extend_from_slice(positional);
+            pyre_object::gc_roots::shadow_stack_copy_range(base, &mut moved);
+            &moved
+        } else {
+            positional
+        };
+        let this = live();
+        invoke_ml(this.ml, flags, this.w_self, None, positional, &keywords)
     }
 }
 
@@ -1567,24 +1582,39 @@ impl W_PyCBuiltinMethodObject {
         positional: &[PyObjectRef],
         kwargs: Option<PyObjectRef>,
     ) -> Result<PyObjectRef, crate::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let base = roots.publish(positional);
+        let self_slot = roots.publish(&[self as *const Self as PyObjectRef]);
+        roots.normalize(base, positional.len() + 1);
+        // Reading the keywords can collect, which moves this object too.
+        let live = || unsafe { &*(roots.get(self_slot) as *const Self) };
         let (flags, keywords) = check_method_call(
-            || method_name_from_obj(self.name),
+            || method_name_from_obj(live().name),
             self.flags,
             positional,
             kwargs,
         )?;
+        let mut moved = Vec::new();
+        let positional = if kwargs.is_some() {
+            moved.extend_from_slice(positional);
+            pyre_object::gc_roots::shadow_stack_copy_range(base, &mut moved);
+            &moved
+        } else {
+            positional
+        };
+        let this = live();
         let class =
-            if !self.w_objclass.is_null() && unsafe { pyre_object::is_type(self.w_objclass) } {
-                Some(self.w_objclass)
+            if !this.w_objclass.is_null() && unsafe { pyre_object::is_type(this.w_objclass) } {
+                Some(this.w_objclass)
             } else {
                 None
             };
         let defining_class =
-            resolve_defining_class(|| method_name_from_obj(self.name), flags, class)?;
+            resolve_defining_class(|| method_name_from_obj(this.name), flags, class)?;
         invoke_ml(
-            self.ml,
+            this.ml,
             flags,
-            self.w_self,
+            this.w_self,
             defining_class,
             positional,
             &keywords,

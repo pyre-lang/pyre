@@ -5716,6 +5716,12 @@ unsafe fn mapdict_strategy_unerase(w_dict: PyObjectRef) -> PyObjectRef {
 #[majit_macros::dont_look_inside]
 pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
     use pyre_object::dictmultiobject::DictStrategyMethods;
+    if pyre_object::gil_ready::gil_disabled_word() != 0 {
+        return mapdict_switch_beside_readers(
+            w_dict,
+            pyre_object::dictmultiobject::object_dict_strategy_ref(),
+        );
+    }
     // A `dict` moves and `get_empty_storage` allocates, so the wrapper is
     // published before the new storage is built: a `&mut` taken beforehand
     // would write both fields to the pre-move address. The instance does not
@@ -5738,17 +5744,14 @@ pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
         // w_dict.dstorage = strategy.erase(dict_w).
         let dstorage = pyre_object::dictmultiobject::ObjectDictStrategy::cached().get_empty_storage();
         let storage_slot = pyre_object::gc_roots::pin_roots(&[dstorage as pyre_object::PyObjectRef]);
-        let dict = unsafe {
-            &mut *(pyre_object::gc_roots::shadow_stack_get(dict_slot) as *mut pyre_object::W_DictObject)
-        };
-        dict.dstorage =
-            pyre_object::gc_roots::shadow_stack_get(storage_slot) as pyre_object::gc_hook::GCREF;
-        dict.dstrategy = pyre_object::dictmultiobject::object_dict_strategy_ref();
-        // `setfield_gc` on `w_dict.dstorage`: the fresh table is born young and
-        // an already-old dict has to be remembered before the next minor.
-        pyre_object::gc_hook::try_gc_write_barrier(
-            pyre_object::gc_roots::shadow_stack_get(dict_slot) as pyre_object::gc_hook::GCREF
-        );
+        unsafe {
+            pyre_object::install_dict_storage(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                pyre_object::gc_roots::shadow_stack_get(storage_slot)
+                    as pyre_object::gc_hook::GCREF,
+                pyre_object::dictmultiobject::object_dict_strategy_ref(),
+            );
+        }
         // materialize_r_dict(space, w_obj, dict_w).
         unsafe {
             materialize_dict(
@@ -5769,6 +5772,12 @@ pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
 #[majit_macros::dont_look_inside]
 pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
     use pyre_object::dictmultiobject::DictStrategyMethods;
+    if pyre_object::gil_ready::gil_disabled_word() != 0 {
+        return mapdict_switch_beside_readers(
+            w_dict,
+            pyre_object::dictmultiobject::unicode_dict_strategy_ref(),
+        );
+    }
     let _roots = pyre_object::gc_roots::push_roots();
     let dict_slot = pyre_object::gc_roots::pin_roots(&[w_dict]);
     let w_obj =
@@ -5781,17 +5790,14 @@ pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
     pyre_object::with_objlock!(instance_lock; w_obj => {
         let dstorage = pyre_object::dictmultiobject::UnicodeDictStrategy::cached().get_empty_storage();
         let storage_slot = pyre_object::gc_roots::pin_roots(&[dstorage as pyre_object::PyObjectRef]);
-        let dict = unsafe {
-            &mut *(pyre_object::gc_roots::shadow_stack_get(dict_slot) as *mut pyre_object::W_DictObject)
-        };
-        dict.dstorage =
-            pyre_object::gc_roots::shadow_stack_get(storage_slot) as pyre_object::gc_hook::GCREF;
-        dict.dstrategy = pyre_object::dictmultiobject::unicode_dict_strategy_ref();
-        // `setfield_gc` on `w_dict.dstorage`: the fresh table is born young and
-        // an already-old dict has to be remembered before the next minor.
-        pyre_object::gc_hook::try_gc_write_barrier(
-            pyre_object::gc_roots::shadow_stack_get(dict_slot) as pyre_object::gc_hook::GCREF
-        );
+        unsafe {
+            pyre_object::install_dict_storage(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                pyre_object::gc_roots::shadow_stack_get(storage_slot)
+                    as pyre_object::gc_hook::GCREF,
+                pyre_object::dictmultiobject::unicode_dict_strategy_ref(),
+            );
+        }
         // materialize_str_dict(space, w_obj, str_dict).
         unsafe {
             materialize_dict(
@@ -5800,6 +5806,50 @@ pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
             )
         };
     })
+}
+
+/// The switch to `strategy` while other threads run. The dict is looked at
+/// again once both locks are held, because waiting for the second one gives up
+/// the first and another thread may have switched it. The attributes are
+/// materialised into a dict that no other thread sees, whose table then
+/// replaces the instance, so a reader finds all of them at every moment.
+unsafe fn mapdict_switch_beside_readers(
+    w_dict: PyObjectRef,
+    strategy: &'static pyre_object::dictmultiobject::DictStrategy,
+) {
+    let roots = pyre_object::gc_roots::push_roots();
+    let dict_slot = roots.pin_roots(&[w_dict]);
+    let is_view = || unsafe {
+        pyre_object::dictmultiobject::w_dict_get_strategy(roots.get(dict_slot)).strategy_kind()
+            == pyre_object::dictmultiobject::StrategyKind::Map
+    };
+    let _dict_lock = unsafe { pyre_object::dictmultiobject::w_dict_lock(roots.get(dict_slot)) };
+    if !is_view() {
+        return;
+    }
+    let obj_slot = roots.pin_roots(&[unsafe { mapdict_strategy_unerase(roots.get(dict_slot)) }]);
+    let _instance_lock = unsafe {
+        pyre_object::objlock::ObjectLockGuard::from_word(instance_lock(roots.get(obj_slot)))
+    };
+    if !is_view() {
+        return;
+    }
+    let storage_slot = roots.pin_roots(&[strategy.get_empty_storage() as pyre_object::PyObjectRef]);
+    let copy = pyre_object::w_dict_new_with(
+        strategy,
+        roots.get(storage_slot) as pyre_object::gc_hook::GCREF,
+    );
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    let copy_slot = roots.pin_roots(&[copy]);
+    unsafe {
+        materialize_dict(roots.get(obj_slot), roots.get(copy_slot));
+        pyre_object::dictmultiobject::install_dict_storage_of(
+            roots.get(dict_slot),
+            roots.get(copy_slot),
+        );
+    }
 }
 
 /// mapdict.py `MapDictStrategy` — the dict strategy a user instance's
@@ -6042,6 +6092,10 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
     /// mapdict.py `length`.
     unsafe fn length(&self, w_dict: PyObjectRef) -> usize {
         instance_node_dict_length(mapdict_strategy_unerase(w_dict))
+    }
+
+    unsafe fn length_of(&self, dstorage: pyre_object::gc_hook::GCREF) -> usize {
+        instance_node_dict_length(dstorage as PyObjectRef)
     }
 
     /// mapdict.py `iterkeys` materialised.
@@ -7506,6 +7560,44 @@ mod tests {
             let inst_map = _get_mapdict_map(obj);
             assert!((*inst_map).is_devolved_dict_terminator());
             assert_eq!((*inst_map).storage_needed(), 0);
+        }
+    }
+
+    #[test]
+    fn map_dict_switch_while_the_gil_is_disabled_keeps_the_attributes() {
+        use pyre_object::dictmultiobject::StrategyKind;
+        crate::test_hooks::install_hash_hook();
+        pyre_object::gil_ready::publish_gil_disabled();
+        for (switch, kind) in [
+            (
+                mapdict_switch_to_text_strategy as unsafe fn(PyObjectRef),
+                StrategyKind::Unicode,
+            ),
+            (mapdict_switch_to_object_strategy, StrategyKind::Object),
+        ] {
+            unsafe {
+                let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
+                _set_mapdict_map(obj_ref, boxed_dict_terminator());
+                assert!(instance_node_setdictvalue(obj_ref, wn("a"), sentinel(0x55)));
+                assert!(instance_node_setdictvalue(obj_ref, wn("b"), sentinel(0x66)));
+                let w_dict = pyre_object::w_dict_new_with(
+                    map_dict_strategy_ref(),
+                    obj_ref as pyre_object::gc_hook::GCREF,
+                );
+                assert_eq!(pyre_object::w_dict_len(w_dict), 2);
+                switch(w_dict);
+                let table = (*(w_dict as *const pyre_object::W_DictObject)).dstorage;
+                // A second switch finds that the dict is no longer a view.
+                switch(w_dict);
+                let dict = &*(w_dict as *const pyre_object::W_DictObject);
+                assert_eq!(dict.dstorage, table);
+                assert_eq!(dict.dstrategy.strategy_kind(), kind);
+                assert_eq!(pyre_object::w_dict_len(w_dict), 2);
+                assert_eq!(
+                    pyre_object::w_dict_getitem_str(w_dict, "b"),
+                    Some(sentinel(0x66))
+                );
+            }
         }
     }
 

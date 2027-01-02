@@ -142,6 +142,7 @@ pub unsafe fn w_dict_lookup_identity_strategy(
     obj: PyObjectRef,
     key: PyObjectRef,
 ) -> Option<PyObjectRef> {
+    crate::dictmultiobject::lock_dict_refs!(_dict_guard, obj, key);
     identity_storage(obj).getitem(&IdentityKey(key))
 }
 
@@ -160,6 +161,7 @@ fn w_dict_delete_identity_strategy_iff(obj: PyObjectRef, key: PyObjectRef) -> bo
 
 #[majit_macros::look_inside_iff(w_dict_delete_identity_strategy_iff)]
 pub unsafe fn w_dict_delete_identity_strategy(obj: PyObjectRef, key: PyObjectRef) -> bool {
+    crate::dictmultiobject::lock_dict_refs!(_dict_guard, obj, key);
     identity_storage_mut(obj)
         .remove(&IdentityKey(key))
         .is_some()
@@ -189,6 +191,7 @@ pub unsafe fn w_dict_store_identity_strategy(
     key: PyObjectRef,
     value: PyObjectRef,
 ) {
+    crate::dictmultiobject::lock_dict_refs!(_dict_guard, obj, key, value);
     identity_storage_mut(obj).insert(IdentityKey(key), value);
 }
 
@@ -226,6 +229,7 @@ pub unsafe fn w_dict_setdefault_identity_strategy(
 /// `w_dict` must be a valid `W_DictObject` on [`IdentityDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_identity_to_object_strategy(w_dict: PyObjectRef) {
+    crate::dictmultiobject::lock_dict_refs!(_dict_guard, w_dict);
     // Rooted exactly as `w_dict_switch_int_to_object_strategy` is: the
     // receiver moves, `object_key_for` hashes, and a pair copied into a
     // stack-local map would be pre-move by the next key's hash.
@@ -429,6 +433,10 @@ impl DictStrategyMethods for IdentityDictStrategy {
 
     unsafe fn length(&self, w_dict: PyObjectRef) -> usize {
         w_dict_length_identity_strategy(w_dict)
+    }
+
+    unsafe fn length_of(&self, dstorage: crate::gc_hook::GCREF) -> usize {
+        (*(dstorage as *const IdentityDictStorage)).num_live_items
     }
 
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
