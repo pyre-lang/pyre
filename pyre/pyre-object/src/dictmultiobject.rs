@@ -5433,14 +5433,13 @@ pub unsafe fn w_dict_getitem_wtf8_hashed(
 
 /// `W_DictMultiObject.getitem_str` for a wrapped name:
 /// `self.get_strategy().getitem_str(self, key)`, where `key` is the `STR` of
-/// the name (`W_UnicodeObject._utf8`), a lone surrogate included. The guard
-/// keeps the name, and through it the `STR`, alive for the strategy. Null
-/// result is a miss (`None`).
+/// the name (`W_UnicodeObject._utf8`), a lone surrogate included.
+/// Let the tracer follow the strategy's class table down to the lookup
+/// trampoline (`rordereddict.py ll_call_lookup_function`).
 ///
-/// Residualised so interpret does not walk the `DictStrategy` trait
-/// object: `&dyn Trait` is also two words, and a parentless
-/// `method_getitem_str_hashed` getfield at offset 0 answers 0.
-#[majit_macros::dont_look_inside]
+/// # Safety
+/// The caller roots the dict and exact string across strategy dispatch,
+/// as `StdObjSpace.finditem_str` does in `finditem_str_named`.
 pub unsafe fn w_dict_getitem_str_hashed_w(
     obj: PyObjectRef,
     key: PyObjectRef,
@@ -5449,7 +5448,6 @@ pub unsafe fn w_dict_getitem_str_hashed_w(
     if obj.is_null() || key.is_null() {
         return crate::pyobject::PY_NULL;
     }
-    lock_dict_refs!(_dict_guard, obj, key);
     w_dict_get_strategy(obj).getitem_str_hashed(obj, crate::unicodeobject::w_str_storage(key), hash)
 }
 
@@ -5492,7 +5490,7 @@ pub unsafe fn w_dict_getitem_str_checked_hashed(
 /// [`w_dict_getitem_str_checked_hashed`] over a wrapped name.
 ///
 /// # Safety
-/// Same as [`w_dict_getitem_str_checked_hashed`]; `key` is an exact `str`.
+/// Same as [`w_dict_getitem_str_hashed_w`].
 pub unsafe fn w_dict_getitem_str_checked_hashed_w(
     obj: PyObjectRef,
     key: PyObjectRef,

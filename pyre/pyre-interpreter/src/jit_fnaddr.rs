@@ -4726,12 +4726,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::w_dict_setitem_str_hashed_w",
         pyre_object::dictmultiobject::__majit_call_target_w_dict_setitem_str_hashed_w,
     );
-    cpa3!(
-        &mut entries,
-        "pyre_object::dictmultiobject::w_dict_getitem_str_hashed_w",
-        "pyre_object::w_dict_getitem_str_hashed_w",
-        pyre_object::dictmultiobject::__majit_call_target_w_dict_getitem_str_hashed_w,
-    );
     cpa2!(
         &mut entries,
         "pyre_object::gc_roots::get_at",
@@ -15611,21 +15605,6 @@ mod tests {
             &bindings,
             "bytecode::oparg::LoadAttr::name_idx",
             super::bh_load_attr_name_idx as *const () as usize as i64,
-        );
-    }
-
-    #[test]
-    fn jit_trace_fnaddrs_covers_dict_getitem_str_hashed_w() {
-        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let expected = pyre_object::dictmultiobject::__majit_call_target_w_dict_getitem_str_hashed_w
-            as *const () as usize as i64;
-        assert_eq!(
-            bindings["pyre_object::dictmultiobject::w_dict_getitem_str_hashed_w"],
-            expected,
-        );
-        assert_eq!(
-            bindings["pyre_object::w_dict_getitem_str_hashed_w"],
-            expected
         );
     }
 
