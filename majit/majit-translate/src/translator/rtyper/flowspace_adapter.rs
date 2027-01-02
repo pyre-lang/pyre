@@ -20393,6 +20393,7 @@ mod tests {
             "Object".to_string(),
             vec![
                 ("storage".to_string(), "Vec<*mut PyObject>".to_string()),
+                ("data".to_string(), "Vec<i32>".to_string()),
                 ("bytes".to_string(), "Vec<u8>".to_string()),
                 (
                     "cached".to_string(),
@@ -20412,6 +20413,11 @@ mod tests {
                     FieldDescriptor::new("storage", Some("Object".into())).with_inline_vec(true),
                     "getattr",
                     ConstValue::byte_str("storage"),
+                ),
+                (
+                    FieldDescriptor::new("data", Some("Object".into())).with_inline_vec(true),
+                    "getattr",
+                    ConstValue::byte_str("data"),
                 ),
                 (
                     FieldDescriptor::new("cached", Some("Object".into())).with_inline_vec(true),

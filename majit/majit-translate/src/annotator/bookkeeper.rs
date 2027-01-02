@@ -8271,9 +8271,7 @@ impl Bookkeeper {
 
     /// The `SomeRustVec` a `Vec<T>` spelling projects to — by value, behind a
     /// borrow or behind a raw pointer, all of which carry the header address
-    /// — when its item is one word
-    /// (`majit_ir::rvec::rust_vec_item_kind_for_spelling`).  Every other
-    /// spelling answers `None`.
+    /// — for word items and for the fixed-width 32-bit integer buffers.
     ///
     /// Signedness is the item lltype, not the register kind. `usize` and
     /// `u64` are `SomeInteger(unsigned=True)` (`rint.py` `unsigned_repr`,
@@ -8283,19 +8281,26 @@ impl Bookkeeper {
     /// `SomeRustVec::for_kind`.
     pub fn project_rust_vec(&self, ty: &str) -> Option<SomeValue> {
         use majit_ir::rvec::VecItemKind;
+        let item = majit_ir::rvec::vec_item_spelling(ty)?.trim();
+        // `llannotation.py lltype_to_annotation` keeps a Number's exact
+        // type. In particular `UnicodeIO.getdata` widens r_int32 *after*
+        // indexing. The header's ptr must still stride by sizeof(INT).
+        if matches!(item, "i32" | "u32") {
+            let s_item = crate::translator::rtyper::llannotation::lltype_to_annotation(
+                raw_array_item_lltype(item)?,
+            );
+            return Some(SomeValue::RustVec(super::model::SomeRustVec::new(s_item)));
+        }
         let kind =
             majit_ir::rvec::rust_vec_item_kind_for_spelling(ty, crate::layout::target_word_size())?;
         let s_vec = match kind {
             VecItemKind::Int => {
-                let item = majit_ir::rvec::vec_item_spelling(ty)?.trim();
                 let unsigned = matches!(item, "usize" | "u64");
                 super::model::SomeRustVec::new(SomeValue::Integer(super::model::SomeInteger::new(
                     false, unsigned,
                 )))
             }
-            VecItemKind::Ref => match majit_ir::rvec::vec_item_spelling(ty)
-                .and_then(|item| self.raw_pointer_annotation(item.trim()))
-            {
+            VecItemKind::Ref => match self.raw_pointer_annotation(item) {
                 Some(s_item) => super::model::SomeRustVec::new(s_item),
                 None => super::model::SomeRustVec::for_kind(kind),
             },
