@@ -15164,6 +15164,34 @@ mod tests {
     }
 
     #[test]
+    fn switch_hit_promotes_aliases_before_the_next_switch() {
+        let _test_gil = crate::test_gil();
+        let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+        let mut builder = JitCodeBuilder::new();
+        let second = builder.new_label();
+        let done = builder.new_label();
+        builder.move_i(1, 0);
+        builder.live(&mut asm, &[0, 1], &[], &[]);
+        builder.switch(0, &[(7, second)]);
+        builder.mark_label(second);
+        builder.live(&mut asm, &[1], &[], &[]);
+        builder.switch(1, &[(7, done)]);
+        builder.mark_label(done);
+
+        let ops = traced_opcodes_with_liveness(
+            &[Type::Int],
+            &builder.finish(),
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 7)],
+            &asm,
+        );
+        // MIFrame.opimpl_switch promotes the box shared by both registers.
+        assert_eq!(
+            ops.iter().filter(|&&op| op == OpCode::GuardValue).count(),
+            1
+        );
+    }
+
+    #[test]
     fn switch_hit_records_guard_value_and_jumps_to_case() {
         let _test_gil = crate::test_gil();
         // RPython `pyjitpl.py opimpl_switch` hit path:

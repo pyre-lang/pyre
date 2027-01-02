@@ -4426,27 +4426,20 @@ where
                 frame.next_u16() as usize,
             )
         };
-        let descr = self
-            .frames
-            .current_mut()
-            .jitcode
+        // Keep the jitcode alive across guard recording without copying the
+        // switch dictionary and its ordered keys.
+        let jitcode = self.frames.current_mut().jitcode.clone();
+        let descr = jitcode
             .descr_at(descr_idx)
             .and_then(crate::jitcode::RuntimeBhDescr::as_bh_descr)
-            .unwrap_or_else(|| panic!("BC_SWITCH descrs[{descr_idx}] is not a BhDescr"))
-            .clone();
+            .unwrap_or_else(|| panic!("BC_SWITCH descrs[{descr_idx}] is not a BhDescr"));
         let (value_box, concrete_value) = self.read_int_reg(ctx, value_idx);
         let hit = descr.switch_lookup(concrete_value);
         self.pcseq_branch("switch", opcode_pc, concrete_value, hit);
         if let Some(target) = hit {
-            let const_ref = ctx.const_int(concrete_value);
-            self.record_state_guard(
-                ctx,
-                OpCode::GuardValue,
-                &[value_box, const_ref],
-                opcode_pc,
-                false,
-            );
-            self.set_int_reg(ctx, value_idx, Some(const_ref), Some(concrete_value));
+            // MIFrame.opimpl_switch promotes every alias after the guard
+            // has captured the unpromoted state at the switch instruction.
+            self.implement_guard_value(ctx, value_box, concrete_value, opcode_pc);
             self.frames.current_mut().code_cursor = target;
         } else {
             for &key in descr.switch_const_keys_in_order() {
