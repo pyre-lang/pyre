@@ -73,7 +73,7 @@ fn math_pow(x: f64, y: f64) -> Result<f64, ComplexError> {
 }
 
 fn math_log(x: f64) -> Result<f64, ComplexError> {
-    if x <= 0.0 || x.is_nan() {
+    if x <= 0.0 {
         Err(ComplexError::ValueError)
     } else {
         Ok(x.ln())
@@ -777,6 +777,14 @@ mod tests {
     fn test_div() {
         let (rr, ir) = c_div((2.0, 3.0), (f64::NAN, 0.0)).unwrap();
         assert!(rr.is_nan() && ir.is_nan());
+    }
+
+    #[test]
+    fn test_pow_nan_base_with_imaginary_exponent() {
+        for base in [(f64::NAN, 0.0), (0.0, f64::NAN)] {
+            let (real, imag) = c_pow(base, (0.0, 1.0)).unwrap();
+            assert!(real.is_nan() && imag.is_nan());
+        }
     }
 
     #[derive(Clone)]
