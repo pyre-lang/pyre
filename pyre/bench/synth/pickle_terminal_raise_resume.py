@@ -1,3 +1,4 @@
+# pyre-check: requires-modules=gc
 # pyre-check: trace-shape=<module>:present=GetarrayitemGcR,entry-bridge:load_global:max=GuardNonnull:4
 # `load_global` inlines `readline` twice and `find_class` once.  Each `readline`
 # leaves two GuardNonnull, on the list item it reads and on the line it returns;
@@ -38,17 +39,13 @@
 import pickle
 import encodings.latin_1
 import encodings.raw_unicode_escape
+import gc
 
 # Finish the import nursery before lowering the thresholds. On wasm even
 # the length of PYTHONPYCACHEPREFIX shifts a minor collection across the
-# measured guards (1104 or 1105 failures with the same 66 loops). A full
-# collection changes which loops compile. The core build has no gc module.
-try:
-    import gc
-except ImportError:
-    pass
-else:
-    gc.collect(0)
+# measured guards (1104 or 1105 failures with the same 66 loops). On pyre a full
+# collection changes which loops compile.
+gc.collect(0)
 
 try:
     import pypyjit
