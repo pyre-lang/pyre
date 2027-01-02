@@ -1813,6 +1813,45 @@ assert load_big() is first
     );
 }
 
+/// rordereddict.ll_dict_setitem keeps the original key on overwrite.
+/// Both hashing and a colliding comparison may move all three livevars.
+#[test]
+fn object_dict_store_reloads_roots_across_hash_and_equality() {
+    run_on_worker(
+        r#"
+import gc
+
+class Key:
+    def __init__(self, n):
+        self.n = n
+    def __hash__(self):
+        gc.collect()
+        return 7
+    def __eq__(self, other):
+        gc.collect()
+        return self.n == other.n
+
+for i in range(12):
+    first = Key(0)
+    incoming = Key(1)
+    value = [i]
+    d = {first: None}
+    d[incoming] = value
+    assert list(d)[1] is incoming
+    assert d[incoming] is value
+    replacement = [i + 1]
+    d[Key(1)] = replacement
+    gc.collect()
+    assert len(d) == 2
+    assert list(d)[1] is incoming
+    assert d[incoming] is replacement
+"#,
+        "<object_dict_store_gc_rooting>",
+        "object dict store callback roots",
+        "dict insertion or overwrite lost a live object across collection",
+    );
+}
+
 /// `contains`'s tuple membership scan (`baseobjspace::contains`) holds the
 /// haystack tuple and the needle in Rust locals while `eq_w` runs the element's
 /// `__eq__`, which collects. A minor collection forwards the young tuple, so a
