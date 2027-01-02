@@ -141,49 +141,6 @@ fn oneshot_init_error(
     }
 }
 
-/// `rzlib.py` `compress`, residual.
-#[majit_macros::dont_look_inside]
-#[expect(
-    clippy::ptr_arg,
-    reason = "a residual call passes one word for the buffer"
-)]
-fn compress_bytes(
-    data: &Vec<u8>,
-    level: i32,
-    wbits: i32,
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let out = backend::compress(data, level, wbits).map_err(|e| {
-        oneshot_init_error(
-            e,
-            "Bad compression level",
-            "Out of memory while compressing data",
-        )
-    })?;
-    Ok(bytesobject::w_bytes_from_bytes(&out))
-}
-
-/// `rzlib.py` `decompress`, residual.
-#[majit_macros::dont_look_inside]
-#[expect(
-    clippy::ptr_arg,
-    reason = "a residual call passes one word for the buffer"
-)]
-fn decompress_bytes(
-    data: &Vec<u8>,
-    wbits: i32,
-    bufsize: usize,
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    // `backend::decompress` reports `Memory` only for its output buffer.
-    let out = backend::decompress(data, wbits, bufsize).map_err(|e| {
-        oneshot_init_error(
-            e,
-            "Bad window buffer size",
-            "Unable to allocate output buffer.",
-        )
-    })?;
-    Ok(bytesobject::w_bytes_from_bytes(&out))
-}
-
 fn eof_error(msg: &str) -> pyre_interpreter::PyError {
     pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::EOFError, msg)
 }
@@ -1211,7 +1168,14 @@ pyre_interpreter::py_module! {
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             let level = pyre_object::with_roots!(wbits => int_or_default(level, -1))? as i32;
             let wbits = to_wbits(int_or_default(wbits, backend::MAX_WBITS as i64)?);
-            compress_bytes(&data, level, wbits)
+            let out = backend::compress(&data, level, wbits).map_err(|e| {
+                oneshot_init_error(
+                    e,
+                    "Bad compression level",
+                    "Out of memory while compressing data",
+                )
+            })?;
+            Ok(bytesobject::w_bytes_from_bytes(&out))
         }
         // interp_zlib.py `decompress(string, __posonly__=None, wbits, bufsize)`.
         fn decompress(
@@ -1236,7 +1200,15 @@ pyre_interpreter::py_module! {
             }
             // `zlib_decompress_impl`: `if (bufsize == 0) bufsize = 1;`.
             let bufsize = bufsize.max(1);
-            decompress_bytes(&data, wbits, bufsize as usize)
+            // `backend::decompress` reports `Memory` only for its output buffer.
+            let out = backend::decompress(&data, wbits, bufsize as usize).map_err(|e| {
+                oneshot_init_error(
+                    e,
+                    "Bad window buffer size",
+                    "Unable to allocate output buffer.",
+                )
+            })?;
+            Ok(bytesobject::w_bytes_from_bytes(&out))
         }
         // interp_zlib.py `Compress___new__(level, method, wbits, memLevel,
         // strategy, w_zdict)` — all six positional-or-keyword and all native

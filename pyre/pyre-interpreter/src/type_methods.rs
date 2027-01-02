@@ -4687,10 +4687,6 @@ pub fn builtin_value_format(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     ))
 }
 
-/// `newformat.py` `run_formatter`. The shared `FormatSpec` engine below is not
-/// the `Formatter` body, and its string helpers have no graphs, so a trace
-/// calls this function instead of entering it.
-#[majit_macros::dont_look_inside]
 fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
     use rustpython_common::format::FormatSpec;
     unsafe {

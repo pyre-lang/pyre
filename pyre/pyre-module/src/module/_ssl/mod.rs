@@ -282,11 +282,6 @@ fn native_result<T>(result: Result<T, (i32, String)>) -> Result<T, pyre_interpre
     })
 }
 
-#[majit_macros::dont_look_inside]
-fn certificate_verify_message(message: &str) -> PyObjectRef {
-    w_str_new_managed(pyre_native::ssl::certificate_error_verify_message(message))
-}
-
 fn tls_error(code: i32, message: String) -> pyre_interpreter::PyError {
     // `PyErr_NoMemory()`: a destination the allocator refused is a
     // `MemoryError` carrying no message, not an `SSLError` with an errno.
@@ -338,7 +333,9 @@ fn tls_error(code: i32, message: String) -> pyre_interpreter::PyError {
             w_code,
         );
         let verify_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(certificate_verify_message(&message));
+        let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(
+            pyre_native::ssl::certificate_error_verify_message(&message),
+        ));
         let _ = pyre_interpreter::baseobjspace::setattr_str(
             pyre_object::gc_roots::shadow_stack_get(exc_slot),
             "verify_message",
@@ -1842,10 +1839,10 @@ mod ssl_socket_methods {
             && unsafe { pyre_interpreter::baseobjspace::isinstance_w(error.exc_object, class) }
     }
 
-    #[majit_macros::dont_look_inside]
-    fn open_connection(
-        socket: &W_SSLSocket,
-    ) -> Result<*mut pyre_native::ssl::TlsConnection, pyre_interpreter::PyError> {
+    fn ensure_connection(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+        if !socket.backend.get().is_null() {
+            return Ok(());
+        }
         let context = W_SSLContext::from_obj(socket.context.get())
             .expect("SSL socket owns a live SSLContext");
         let hostname = if unsafe { is_none(socket.server_hostname.get()) } {
@@ -1856,21 +1853,14 @@ mod ssl_socket_methods {
                     .to_string(),
             )
         };
-        native_result(unsafe {
+        socket.backend.set(native_result(unsafe {
             pyre_native::ssl::connection_new(
                 context.backend,
                 socket.server_side,
                 hostname.as_deref(),
                 socket.requested_session.get(),
             )
-        })
-    }
-
-    fn ensure_connection(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
-        if !socket.backend.get().is_null() {
-            return Ok(());
-        }
-        socket.backend.set(open_connection(socket)?);
+        })?);
         Ok(())
     }
 

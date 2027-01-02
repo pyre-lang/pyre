@@ -11255,7 +11255,7 @@ pub(crate) fn gcarray_wrapper_items_field(
 
 /// Registry key of this GcArray wrapper.
 /// The registry can hold one declaration both with and without the crate
-/// prefix; the shorter key is its identity. Two different declarations
+/// prefix. Only a shared ClassIdentity establishes aliases. Distinct declarations
 /// with the same leaf give `None`.
 pub(crate) fn gcarray_wrapper_resolved_root(
     root: &str,
@@ -11295,19 +11295,22 @@ fn unique_gcarray_wrapper_key(
     keys: impl IntoIterator<Item = String>,
     reg: &crate::front::StructFieldRegistry,
 ) -> Option<String> {
-    let kept: Vec<String> = keys
+    let mut wrappers = keys
         .into_iter()
-        .filter(|key| gcarray_wrapper_items_field_at(key, reg).is_some())
-        .collect();
-    let shortest = kept.iter().min_by_key(|key| key.len())?;
-    if kept
-        .iter()
-        .all(|other| other == shortest || crate::front::semantic::is_path_suffix(other, shortest))
-    {
-        Some(shortest.clone())
-    } else {
-        None
+        .filter(|key| gcarray_wrapper_items_field_at(key, reg).is_some());
+    let mut key = wrappers.next()?;
+    // Bookkeeper.getdesc keys descriptors by object identity. Suffixes
+    // alone cannot distinguish aliases from distinct nested declarations.
+    for other in wrappers {
+        let identity = reg.class_identity.get(&key)?.as_ref()?;
+        if reg.class_identity.get(&other)?.as_ref()?.id != identity.id {
+            return None;
+        }
+        if other == identity.spelling {
+            key = other;
+        }
     }
+    Some(key)
 }
 
 fn gcarray_wrapper_items_field_at(
@@ -18117,6 +18120,29 @@ pub(crate) mod tests {
         assert!(
             struct_root_refuses_classdef_intern(identity, Some(fields.as_ref())),
             "empty identity key must still refuse ClassDef intern"
+        );
+    }
+
+    #[test]
+    fn gcarray_wrapper_rejects_nested_suffix_without_shared_identity() {
+        let mut reg = crate::front::StructFieldRegistry::default();
+        for key in ["a::Block", "b::a::Block"] {
+            reg.fields.insert(
+                key.to_string(),
+                vec![
+                    ("len".to_string(), "usize".to_string()),
+                    (
+                        "_items".to_string(),
+                        "[pyre_object::PyObjectRef; 0]".to_string(),
+                    ),
+                ],
+            );
+            note_declared_gc(&mut reg, &[key]);
+        }
+        assert_eq!(gcarray_wrapper_resolved_root("Block", Some(&reg)), None);
+        assert_eq!(
+            gcarray_wrapper_resolved_root("a::Block", Some(&reg)).as_deref(),
+            Some("a::Block")
         );
     }
 
