@@ -1839,10 +1839,10 @@ mod ssl_socket_methods {
             && unsafe { pyre_interpreter::baseobjspace::isinstance_w(error.exc_object, class) }
     }
 
-    fn ensure_connection(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
-        if !socket.backend.get().is_null() {
-            return Ok(());
-        }
+    #[majit_macros::dont_look_inside]
+    fn open_connection(
+        socket: &W_SSLSocket,
+    ) -> Result<*mut pyre_native::ssl::TlsConnection, pyre_interpreter::PyError> {
         let context = W_SSLContext::from_obj(socket.context.get())
             .expect("SSL socket owns a live SSLContext");
         let hostname = if unsafe { is_none(socket.server_hostname.get()) } {
@@ -1853,14 +1853,21 @@ mod ssl_socket_methods {
                     .to_string(),
             )
         };
-        socket.backend.set(native_result(unsafe {
+        native_result(unsafe {
             pyre_native::ssl::connection_new(
                 context.backend,
                 socket.server_side,
                 hostname.as_deref(),
                 socket.requested_session.get(),
             )
-        })?);
+        })
+    }
+
+    fn ensure_connection(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+        if !socket.backend.get().is_null() {
+            return Ok(());
+        }
+        socket.backend.set(open_connection(socket)?);
         Ok(())
     }
 
