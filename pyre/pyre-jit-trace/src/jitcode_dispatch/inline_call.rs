@@ -7420,37 +7420,6 @@ fn call_function_ex_starargs_is_fixedview_exact(starargs: pyre_object::PyObjectR
         }
 }
 
-/// Exact dict whose strategy `view_as_kwargs` answers: unicode, kwargs, or
-/// empty (`dictmultiobject.py` / `kwargsdict.py`). A subclass, another
-/// mapping, or int/object keys stay a residual CALL.
-fn call_function_ex_kwargs_is_view_as_kwargs_exact(kwargs: pyre_object::PyObjectRef) -> bool {
-    if kwargs.is_null() {
-        return false;
-    }
-    let exact_dict = unsafe {
-        (*kwargs).ob_type == &pyre_object::pyobject::DICT_TYPE as *const _
-            && pyre_interpreter::objspace::std::mapdict::instance_getclass(kwargs)
-                == pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE)
-    };
-    if !exact_dict {
-        return false;
-    }
-    let dstrategy = unsafe { (*(kwargs as *const pyre_object::W_DictObject)).dstrategy };
-    std::ptr::eq(
-        dstrategy,
-        pyre_object::dictmultiobject::unicode_dict_strategy_ref(),
-    ) || std::ptr::eq(
-        dstrategy,
-        pyre_object::kwargsdict::kwargs_dict_strategy_ref(),
-    ) || std::ptr::eq(
-        dstrategy,
-        pyre_object::dictmultiobject::empty_dict_strategy_ref(),
-    ) || std::ptr::eq(
-        dstrategy,
-        pyre_object::dictmultiobject::empty_kwargs_dict_strategy_ref(),
-    )
-}
-
 /// `__pos_0` / `__pos_1` of the shaped `view_as_kwargs` tuple
 /// (`view_as_kwargs_tuple_group`).
 fn view_as_kwargs_pair_field_descrs() -> (majit_ir::DescrRef, majit_ir::DescrRef) {
@@ -8677,12 +8646,10 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let (mut kwnames, mut starargs_obj, mut kwargs_obj) = if is_call_function_ex {
         let kwargs_obj = match call_function_ex_kwargs_operand(ctx, r_args, &arg_concretes) {
             CallFunctionExKwargs::Absent => None,
-            CallFunctionExKwargs::Present(obj)
-                if call_function_ex_kwargs_is_view_as_kwargs_exact(obj) =>
-            {
-                Some(obj)
-            }
-            _ => return Ok(None),
+            // argument.py Arguments._combine_starstarargs_wrapped asks
+            // space.view_as_kwargs and owns the mapping protocol on a miss.
+            CallFunctionExKwargs::Present(obj) => Some(obj),
+            CallFunctionExKwargs::Unknown => return Ok(None),
         };
         let ConcreteValue::Ref(star) = arg_concretes[2] else {
             return Ok(None);

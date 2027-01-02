@@ -9655,12 +9655,9 @@ pub(in crate::front::mir) fn dont_look_inside_return_container_root(
         .or_else(|| tuple_with_gcarray_ptr_item_spelling(ty, llbc, struct_fields))
 }
 
-/// `(A,B)` spelling of a tuple result with an item that is a pointer to a
-/// declared `GcArray` wrapper (`*mut FixedObjectArray`), or `None`.
-///
-/// The FUNC.RESULT token of that item is only `ref`. `llannotation.py`
-/// `lltype_to_annotation` of the item type is the list a field of the same
-/// spelling projects to, so the item spelling has to reach the stub.
+/// Keep the source tuple for `signature.py` `_compute_annotation`. A
+/// low-level FUNC.RESULT pointer cannot express the distinct list identities
+/// returned by `kwargsdict.py` `view_as_kwargs`.
 fn tuple_with_gcarray_ptr_item_spelling(
     ty: &TyRef,
     llbc: &Llbc,
@@ -9675,7 +9672,7 @@ fn tuple_with_gcarray_ptr_item_spelling(
             crate::annotator::bookkeeper::gcarray_wrapper_items_field(pointee, struct_fields)
                 .is_some()
         })
-        .then(|| format!("({items})"))
+        .then_some(root)
 }
 
 /// Pointer / wrapper spelling whose field projection is the GcArray list

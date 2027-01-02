@@ -1,7 +1,7 @@
 # `f(**mapping)` on a callee the inline takes: the keywords of an exact
 # str-keyed dict are bound to the callee's parameters by name
-# (fbw_bind_star_kwargs), with the dict's length pinned so no keyword is left
-# over.  Each loop below is hot, so the binding is recorded on its first shape
+# after _combine_starstarargs_wrapped obtains the names and values through
+# view_as_kwargs. Each loop is hot, so binding is recorded on its first shape
 # and every later shape has to leave through a guard: an unknown keyword, one
 # too many or too few, a positional-only name, a keyword the star tuple
 # already bound, a dict subclass, a non-str key, and a key set that changes
