@@ -311,7 +311,13 @@ s_small.add(ClearLeftOnEq(1, s_small))
 s_small.add(ClearLeftOnEq(2, s_small))
 s_small -= {ObjKey(1), ObjKey(3), ObjKey(4)}
 # CPython returns set(); PyPy keeps the live Empty strategy (set()).
-assert isinstance(s_small, set) and len(s_small) <= 1
+assert s_small == set()
+
+s_diff = set()
+s_diff.add(ObjKey(1))
+s_diff.add(ObjKey(2))
+r_diff = s_diff - {ClearLeftOnEq(1, s_diff), ObjKey(3), ObjKey(4)}
+assert r_diff == set() and s_diff == set()
 
 s_big = {ObjKey(1), ObjKey(2), ObjKey(3)}
 s_other = set()

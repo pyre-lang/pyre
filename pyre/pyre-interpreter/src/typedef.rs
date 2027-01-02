@@ -35780,9 +35780,18 @@ fn set_method_eq(
             return Ok(pyre_object::w_bool_from(false));
         }
     }
-    Ok(pyre_object::w_bool_from(set_is_subset_of(
-        args[0], args[1],
-    )?))
+    Ok(pyre_object::w_bool_from(set_equals(args[0], args[1])?))
+}
+
+/// Whether the two sets contain equal elements. Both must be sets.
+///
+/// `setobject.py W_BaseSetObject.equals` dispatches on the set strategy.
+pub(crate) fn set_equals(
+    w_set: pyre_object::PyObjectRef,
+    w_other: pyre_object::PyObjectRef,
+) -> Result<bool, crate::PyError> {
+    unsafe { pyre_object::w_set_equals(w_set, w_other) }
+        .map_err(|_| crate::baseobjspace::take_pending_hash_error())
 }
 
 /// Whether the two sets share no element. Both must be sets.

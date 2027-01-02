@@ -7418,20 +7418,14 @@ fn compare_slot_rest(mut a: PyObjectRef, mut b: PyObjectRef, op: CompareOp) -> P
             let la = pyre_object::w_set_len(a);
             let lb = pyre_object::w_set_len(b);
             return Ok(w_bool_from(match op {
-                CompareOp::Eq => {
-                    la == lb
-                        && crate::typedef::set_is_subset_of(
-                            pyre_object::gc_roots::shadow_stack_get(root_base),
-                            pyre_object::gc_roots::shadow_stack_get(root_base + 1),
-                        )?
-                }
-                CompareOp::Ne => {
-                    la != lb
-                        || !crate::typedef::set_is_subset_of(
-                            pyre_object::gc_roots::shadow_stack_get(root_base),
-                            pyre_object::gc_roots::shadow_stack_get(root_base + 1),
-                        )?
-                }
+                CompareOp::Eq => crate::typedef::set_equals(
+                    pyre_object::gc_roots::shadow_stack_get(root_base),
+                    pyre_object::gc_roots::shadow_stack_get(root_base + 1),
+                )?,
+                CompareOp::Ne => !crate::typedef::set_equals(
+                    pyre_object::gc_roots::shadow_stack_get(root_base),
+                    pyre_object::gc_roots::shadow_stack_get(root_base + 1),
+                )?,
                 CompareOp::Le => {
                     la <= lb
                         && crate::typedef::set_is_subset_of(

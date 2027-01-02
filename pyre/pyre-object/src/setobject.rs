@@ -411,6 +411,17 @@ pub trait SetStrategy {
         w_other: PyObjectRef,
     ) -> Result<(), SetUpdateError>;
 
+    /// `SetStrategy.equals`.
+    ///
+    /// # Safety
+    /// Both arguments must point at valid `W_SetObject`s. Caller holds
+    /// `w_set_lock_pair`.
+    unsafe fn equals(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError>;
+
     /// `SetStrategy.issubset`.
     ///
     /// # Safety
@@ -2369,17 +2380,21 @@ where
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
     let _roots = crate::gc_roots::push_roots();
-    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
-    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
     let result_box = strategy.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
+    let w_set = crate::gc_roots::shadow_stack_get(base);
+    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
+    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
+    let tail_base =
+        crate::gc_roots::publish_roots(&[d_this_box, d_other_box, result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 5);
-    let d_this_slot = base + 2;
-    let d_other_slot = base + 3;
+    let d_this_slot = tail_base;
+    let d_other_slot = tail_base + 1;
+    let result_slot = tail_base + 2;
     let mut from = 0;
     loop {
         let d_this = unsafe {
@@ -2539,17 +2554,21 @@ where
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
     let _roots = crate::gc_roots::push_roots();
-    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
-    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
-    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_this_box, d_other_box]);
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
     let result_box = strategy.get_empty_storage();
     if crate::gc_hook::gc_alloc_failed_pending() && result_box.is_null() {
         return Err(SetUpdateError::Memory);
     }
-    let result_slot = crate::gc_roots::publish_roots(&[result_box as PyObjectRef]);
+    let w_set = crate::gc_roots::shadow_stack_get(base);
+    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
+    let d_this_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let d_other_box = unsafe { (*(w_other as *const W_SetObject)).sstorage as PyObjectRef };
+    let tail_base =
+        crate::gc_roots::publish_roots(&[d_this_box, d_other_box, result_box as PyObjectRef]);
     crate::gc_roots::normalize_roots(base, 5);
-    let d_this_slot = base + 2;
-    let d_other_slot = base + 3;
+    let d_this_slot = tail_base;
+    let d_other_slot = tail_base + 1;
+    let result_slot = tail_base + 2;
     // Two passes in upstream order: `d_other` first, then `d_this`.
     unsafe {
         unwrapped_symmetric_difference_one_side::<S>(d_other_slot, d_this_slot, result_slot)?;
@@ -2967,13 +2986,8 @@ unsafe fn copy_set_with_base_type(
     let _roots = crate::gc_roots::push_roots();
     let base = crate::gc_roots::pin_roots(&[w_base, w_src]);
     let src = crate::gc_roots::shadow_stack_get(base + 1);
-    let (storage, len) = unsafe {
-        (*(src as *const W_SetObject))
-            .strategy
-            .get_storage_copy(src)?
-    };
-    let src_strategy =
-        unsafe { (*(crate::gc_roots::shadow_stack_get(base + 1) as *const W_SetObject)).strategy };
+    let src_strategy = unsafe { (*(src as *const W_SetObject)).strategy };
+    let (storage, len) = unsafe { src_strategy.get_storage_copy(src)? };
     unsafe {
         set_from_storage_and_strategy(
             crate::gc_roots::shadow_stack_get(base),
@@ -3106,14 +3120,15 @@ where
             crate::gc_roots::shadow_stack_get(base + 1),
         )?
     };
-    unsafe {
-        set_from_storage_and_strategy(
-            crate::gc_roots::shadow_stack_get(base),
-            storage,
-            strategy.ops_strategy_ref(),
-            len,
-        )
+    let set = crate::gc_roots::shadow_stack_get(base);
+    if unsafe { (*(set as *const W_SetObject)).strategy.kind } == SetStrategyKind::Empty {
+        // When a callback called `w_set.clear()`, both CPython and PyPy yield
+        // an empty result (`EmptySetStrategy` on PyPy).
+        return unsafe {
+            set_from_storage_and_strategy(set, std::ptr::null_mut(), empty_set_strategy_ref(), 0)
+        };
     }
+    unsafe { set_from_storage_and_strategy(set, storage, strategy.ops_strategy_ref(), len) }
 }
 
 /// `AbstractUnwrappedSetStrategy.difference_update`.
@@ -3138,6 +3153,12 @@ where
             )?
         };
         let set = crate::gc_roots::shadow_stack_get(base);
+        if unsafe { (*(set as *const W_SetObject)).strategy.kind } == SetStrategyKind::Empty {
+            // When a callback called `w_set.clear()`, both CPython and PyPy
+            // keep the live `EmptySetStrategy` (empty receiver) instead of
+            // reinstalling captured survivors.
+            return Ok(());
+        }
         // [3.15-spec] / memory-safety adaptation: upstream
         // `AbstractUnwrappedSetStrategy.difference_update` assigns
         // `w_set.sstorage = storage` without updating `w_set.strategy`; when a
@@ -3258,6 +3279,39 @@ where
         unsafe { install_set_storage(set, storage, result_strategy, len) };
     }
     Ok(())
+}
+
+/// `AbstractUnwrappedSetStrategy.equals`.
+///
+/// Walks the captured `d_set_box` on compatible mixed-strategy pairs
+/// (`issubset_wrapped`), matching both PyPy's `AbstractUnwrappedSetStrategy.equals`
+/// (no `@jit.*` hint on the method) and CPython's `Objects/setobject.c`
+/// `set_richcompare` `Py_EQ` -> `set_issubset` on in-place `add` mutation
+/// during `__eq__`.
+unsafe fn abstract_unwrapped_equals<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<bool, crate::dictmultiobject::DictKeyError>
+where
+    S: AbstractUnwrappedSetOps,
+{
+    let set_len = unsafe { (*(w_set as *const W_SetObject)).len_relaxed() };
+    let other_len = unsafe { (*(w_other as *const W_SetObject)).strategy.length(w_other) };
+    if set_len != other_len {
+        return Ok(false);
+    }
+    if set_len == 0 {
+        return Ok(true);
+    }
+    let other_kind = unsafe { (*(w_other as *const W_SetObject)).strategy.kind };
+    if other_kind == strategy.ops_kind() {
+        unsafe { strategy.issubset_unwrapped(w_set, w_other) }
+    } else if !strategy.ops_may_contain_equal_elements(other_kind) {
+        Ok(false)
+    } else {
+        unsafe { strategy.issubset_wrapped(w_set, w_other) }
+    }
 }
 
 /// `AbstractUnwrappedSetStrategy.issubset`.
@@ -3752,6 +3806,14 @@ macro_rules! impl_unwrapped_set_strategy {
                 w_other: PyObjectRef,
             ) -> Result<(), SetUpdateError> {
                 abstract_unwrapped_difference_update(self, w_set, w_other)
+            }
+
+            unsafe fn equals(
+                &self,
+                w_set: PyObjectRef,
+                w_other: PyObjectRef,
+            ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+                abstract_unwrapped_equals(self, w_set, w_other)
             }
 
             unsafe fn issubset(
@@ -5030,14 +5092,10 @@ pub unsafe fn w_set_copy_storage_from(dst: PyObjectRef, src: PyObjectRef) {
     // `w_other.get_storage_copy()` installed by `copy_real` /
     // `EmptySetStrategy.update`.
     let src = crate::gc_roots::shadow_stack_get(src_slot);
-    let Ok((storage, len)) = (*(src as *const W_SetObject))
-        .strategy
-        .get_storage_copy(src)
-    else {
+    let src_strategy = (*(src as *const W_SetObject)).strategy;
+    let Ok((storage, len)) = src_strategy.get_storage_copy(src) else {
         return;
     };
-    let src_strategy =
-        (*(crate::gc_roots::shadow_stack_get(src_slot) as *const W_SetObject)).strategy;
     let dst = crate::gc_roots::shadow_stack_get(dst_slot);
     install_set_storage(dst, storage, src_strategy, len);
 }
@@ -5369,6 +5427,27 @@ pub unsafe fn w_set_difference_update_from_set(
     (*(dst as *const W_SetObject))
         .strategy
         .difference_update(dst, src)
+}
+
+/// `W_BaseSetObject.equals` → `self.strategy.equals(self, w_other)`.
+///
+/// # Safety
+/// `w_set` and `w_other` must point to valid `W_SetObject`s.
+pub unsafe fn w_set_equals(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let (_first_guard, _second_guard) = w_set_lock_pair(
+        crate::gc_roots::shadow_stack_get(base),
+        crate::gc_roots::shadow_stack_get(base + 1),
+    );
+    let w_set = crate::gc_roots::shadow_stack_get(base);
+    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
+    (*(w_set as *const W_SetObject))
+        .strategy
+        .equals(w_set, w_other)
 }
 
 /// `W_BaseSetObject.issubset` → `self.strategy.issubset(self, w_other)`.
@@ -6037,6 +6116,16 @@ impl SetStrategy for EmptySetStrategy {
         Ok(())
     }
 
+    /// `EmptySetStrategy.equals` returns `True` iff `w_other` is also empty.
+    unsafe fn equals(
+        &self,
+        _w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+        let other = &*(w_other as *const W_SetObject);
+        Ok(other.strategy.kind == SetStrategyKind::Empty || other.strategy.length(w_other) == 0)
+    }
+
     /// `EmptySetStrategy.issubset` returns `True`.
     unsafe fn issubset(
         &self,
@@ -6398,6 +6487,14 @@ impl SetStrategy for ObjectSetStrategy {
         w_other: PyObjectRef,
     ) -> Result<(), SetUpdateError> {
         abstract_unwrapped_difference_update(self, w_set, w_other)
+    }
+
+    unsafe fn equals(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+        abstract_unwrapped_equals(self, w_set, w_other)
     }
 
     unsafe fn issubset(
@@ -10241,7 +10338,7 @@ mod tests {
             INSTANCE_HASH.with(|cell| cell.set(1));
             CLEAR_SET.with(|cell| cell.set(left));
             let res_oi = w_set_difference(left, right).ok().unwrap();
-            assert_eq!(strategy_kind(res_oi), SetStrategyKind::Object);
+            assert_eq!(strategy_kind(res_oi), SetStrategyKind::Empty);
             assert_eq!(w_set_len(res_oi), 0);
             assert_eq!(strategy_kind(left), SetStrategyKind::Empty);
 
@@ -10400,7 +10497,7 @@ mod tests {
             INSTANCE_HASH.with(|cell| cell.set(1));
             CLEAR_SET.with(|cell| cell.set(small_obj));
             assert!(w_set_difference_update_from_set(small_obj, big_int).is_ok());
-            assert_eq!(strategy_kind(small_obj), SetStrategyKind::Object);
+            assert_eq!(strategy_kind(small_obj), SetStrategyKind::Empty);
             assert_eq!(w_set_len(small_obj), 0);
 
             // big obj -= small obj with reentrant right.clear() during `__eq__`
@@ -10433,6 +10530,203 @@ mod tests {
 
             EQ_CLEAR_SET.with(|c| c.set(std::ptr::null_mut()));
             CLEAR_SET.with(|cell| cell.set(std::ptr::null_mut()));
+        }
+    }
+
+    #[test]
+    fn strategy_difference_update_reentrant_clear_and_switch() {
+        thread_local! {
+            static SWITCH_TARGET: std::cell::Cell<PyObjectRef> =
+                const { std::cell::Cell::new(std::ptr::null_mut()) };
+        }
+        unsafe fn eq_clear_on_int_one(a: PyObjectRef, b: PyObjectRef) -> bool {
+            let clear = EQ_CLEAR_SET.with(|cell| cell.replace(std::ptr::null_mut()));
+            if !clear.is_null() {
+                w_set_clear(clear);
+            }
+            eq_custom_matches_int_one(a, b)
+        }
+        unsafe fn eq_switch_on_int_one(a: PyObjectRef, b: PyObjectRef) -> bool {
+            let target = SWITCH_TARGET.with(|cell| cell.replace(std::ptr::null_mut()));
+            if !target.is_null() {
+                assert_eq!(w_set_add_checked(target, crate::w_str_new("x")), SET_ADD_OK);
+            }
+            eq_custom_matches_int_one(a, b)
+        }
+        let _hooks = install_identity_hash_hook();
+        install_compares_by_identity_hook(&_hooks);
+        unsafe {
+            let key_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_NO));
+            let k1 = crate::w_instance_new(key_type);
+            let k3 = crate::w_instance_new(key_type);
+            let k4 = crate::w_instance_new(key_type);
+            let big_obj = w_set_new();
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            assert_eq!(w_set_add_checked(big_obj, k1), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(3));
+            assert_eq!(w_set_add_checked(big_obj, k3), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(4));
+            assert_eq!(w_set_add_checked(big_obj, k4), SET_ADD_OK);
+
+            // (a) Clearing small_int during __eq__ preserves EmptySetStrategy (no resurrected 2).
+            let small_int = w_set_new();
+            assert_eq!(
+                w_set_add_checked(small_int, crate::w_int_new(1)),
+                SET_ADD_OK
+            );
+            assert_eq!(
+                w_set_add_checked(small_int, crate::w_int_new(2)),
+                SET_ADD_OK
+            );
+            _hooks.set_eq_w(Some(eq_clear_on_int_one));
+            EQ_CLEAR_SET.with(|c| c.set(small_int));
+            assert!(w_set_difference_update_from_set(small_int, big_obj).is_ok());
+            assert_eq!(strategy_kind(small_int), SetStrategyKind::Empty);
+            assert_eq!(w_set_len(small_int), 0);
+
+            // (b) Switching small_int to ObjectSetStrategy during __eq__ keeps
+            // strategy and storage consistent (no crash like pypy3 7.3.23 rc=139).
+            let small_int2 = w_set_new();
+            assert_eq!(
+                w_set_add_checked(small_int2, crate::w_int_new(1)),
+                SET_ADD_OK
+            );
+            assert_eq!(
+                w_set_add_checked(small_int2, crate::w_int_new(2)),
+                SET_ADD_OK
+            );
+            _hooks.set_eq_w(Some(eq_switch_on_int_one));
+            SWITCH_TARGET.with(|c| c.set(small_int2));
+            assert!(w_set_difference_update_from_set(small_int2, big_obj).is_ok());
+            assert_eq!(strategy_kind(small_int2), SetStrategyKind::Int);
+            assert_eq!(w_set_len(small_int2), 1);
+
+            EQ_CLEAR_SET.with(|c| c.set(std::ptr::null_mut()));
+            SWITCH_TARGET.with(|c| c.set(std::ptr::null_mut()));
+        }
+    }
+
+    #[test]
+    fn strategy_equals_dispatches_across_strategies() {
+        unsafe fn eq_clear_and_match_int_one(a: PyObjectRef, b: PyObjectRef) -> bool {
+            let clear = EQ_CLEAR_SET.with(|cell| cell.replace(std::ptr::null_mut()));
+            if !clear.is_null() {
+                w_set_clear(clear);
+            }
+            eq_custom_matches_int_one(a, b)
+        }
+        let _hooks = install_identity_hash_hook();
+        install_compares_by_identity_hook(&_hooks);
+        _hooks.set_eq_w(Some(eq_custom_matches_int_one));
+        unsafe {
+            let key_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_NO));
+            let ident_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_YES));
+            let k1 = crate::w_instance_new(key_type);
+            let k2 = crate::w_instance_new(key_type);
+            let id1 = crate::w_instance_new(ident_type);
+            let id2 = crate::w_instance_new(ident_type);
+
+            let empty = w_set_new();
+            let empty_int = w_set_new();
+            assert_eq!(
+                w_set_add_checked(empty_int, crate::w_int_new(1)),
+                SET_ADD_OK
+            );
+            assert!(w_set_difference_update_from_set(empty_int, empty_int).is_ok());
+            assert_eq!(strategy_kind(empty_int), SetStrategyKind::Int);
+            assert_eq!(w_set_len(empty_int), 0);
+
+            let empty_bytes = w_set_new();
+            assert_eq!(
+                w_set_add_checked(empty_bytes, crate::w_bytes_from_bytes(b"a")),
+                SET_ADD_OK
+            );
+            assert!(w_set_difference_update_from_set(empty_bytes, empty_bytes).is_ok());
+            assert_eq!(strategy_kind(empty_bytes), SetStrategyKind::Bytes);
+            assert_eq!(w_set_len(empty_bytes), 0);
+
+            assert!(w_set_equals(empty, empty_int).unwrap());
+            assert!(w_set_equals(empty_int, empty).unwrap());
+            assert!(w_set_equals(empty_int, empty_bytes).unwrap());
+
+            let ints = w_set_new();
+            assert_eq!(w_set_add_checked(ints, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints, crate::w_int_new(2)), SET_ADD_OK);
+            let ints_same = w_set_new();
+            assert_eq!(
+                w_set_add_checked(ints_same, crate::w_int_new(2)),
+                SET_ADD_OK
+            );
+            assert_eq!(
+                w_set_add_checked(ints_same, crate::w_int_new(1)),
+                SET_ADD_OK
+            );
+            let ints_diff = w_set_new();
+            assert_eq!(
+                w_set_add_checked(ints_diff, crate::w_int_new(1)),
+                SET_ADD_OK
+            );
+            assert_eq!(
+                w_set_add_checked(ints_diff, crate::w_int_new(3)),
+                SET_ADD_OK
+            );
+            let ints_short = w_set_new();
+            assert_eq!(
+                w_set_add_checked(ints_short, crate::w_int_new(1)),
+                SET_ADD_OK
+            );
+
+            assert!(w_set_equals(ints, ints_same).unwrap());
+            assert!(!w_set_equals(ints, ints_diff).unwrap());
+            assert!(!w_set_equals(ints, ints_short).unwrap());
+            assert!(!w_set_equals(empty, ints).unwrap());
+            assert!(!w_set_equals(ints, empty).unwrap());
+
+            // Incompatible same-length pairs return false without switching strategy.
+            let bytes = w_set_new();
+            assert_eq!(
+                w_set_add_checked(bytes, crate::w_bytes_from_bytes(b"a")),
+                SET_ADD_OK
+            );
+            assert_eq!(
+                w_set_add_checked(bytes, crate::w_bytes_from_bytes(b"b")),
+                SET_ADD_OK
+            );
+            let ascii = w_set_new();
+            assert_eq!(w_set_add_checked(ascii, crate::w_str_new("a")), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ascii, crate::w_str_new("b")), SET_ADD_OK);
+            let ident = w_set_new();
+            assert_eq!(w_set_add_checked(ident, id1), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ident, id2), SET_ADD_OK);
+
+            for other in [bytes, ascii, ident] {
+                assert!(!w_set_equals(ints, other).unwrap());
+                assert!(!w_set_equals(other, ints).unwrap());
+            }
+            assert_eq!(strategy_kind(ints), SetStrategyKind::Int);
+            assert_eq!(strategy_kind(bytes), SetStrategyKind::Bytes);
+            assert_eq!(strategy_kind(ascii), SetStrategyKind::Ascii);
+            assert_eq!(strategy_kind(ident), SetStrategyKind::Identity);
+
+            // Compatible mixed-strategy (Int vs Object) and reentrant clear during Object == Int.
+            let obj = w_set_new();
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            assert_eq!(w_set_add_checked(obj, k1), SET_ADD_OK);
+            INSTANCE_HASH.with(|cell| cell.set(2));
+            assert_eq!(w_set_add_checked(obj, k2), SET_ADD_OK);
+            assert!(!w_set_equals(ints, obj).unwrap());
+
+            let obj_one = w_set_new();
+            INSTANCE_HASH.with(|cell| cell.set(1));
+            assert_eq!(w_set_add_checked(obj_one, k1), SET_ADD_OK);
+            assert!(w_set_equals(ints_short, obj_one).unwrap());
+            assert!(w_set_equals(obj_one, ints_short).unwrap());
+
+            _hooks.set_eq_w(Some(eq_clear_and_match_int_one));
+            EQ_CLEAR_SET.with(|c| c.set(obj_one));
+            assert!(w_set_equals(obj_one, ints_short).unwrap());
+            assert_eq!(strategy_kind(obj_one), SetStrategyKind::Empty);
+            EQ_CLEAR_SET.with(|c| c.set(std::ptr::null_mut()));
         }
     }
 }
