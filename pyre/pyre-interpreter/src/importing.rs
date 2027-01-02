@@ -6491,9 +6491,7 @@ fn absolute_import(
     let mut parent_slot: Option<usize> = None;
     let mut prefix: Vec<&Wtf8> = Vec::new();
 
-    let mut level = 0;
-    while level < parts.len() {
-        let part = parts[level];
+    for (level, &part) in parts.iter().enumerate() {
         prefix.push(part);
         let full_name = join_module_name(&prefix);
         // A submodule is resolved against its parent package's `__path__`;
@@ -6565,7 +6563,6 @@ fn absolute_import(
             first_slot = Some(module_slot);
         }
         parent_slot = Some(module_slot);
-        level += 1;
     }
     let mut first = first_slot.map(|slot| loop_roots.get(slot));
     drop(loop_roots);

@@ -2583,7 +2583,7 @@ fn join_module_name_receives_the_prefix_list() {
             };
             match segments.last().map(String::as_str) {
                 Some("ll_vec_newemptylist_r") => whole += 1,
-                Some("index" | "__getslice") => sliced += 1,
+                Some("index" | "__getslice" | "__getslice_rangeto") => sliced += 1,
                 _ => panic!("unexpected prefix producer: {segments:?}"),
             }
         }
