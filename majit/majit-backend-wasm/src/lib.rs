@@ -761,20 +761,18 @@ fn guard_fail_args_advanced(
     let advanced_ids: std::collections::HashSet<u32> = ops[start..]
         .iter()
         .filter(|op| advances_loop_state(op.opcode))
-        .map(|op| op.pos().get())
-        .filter(|r| *r != majit_ir::OpRef::NONE && !r.is_constant())
-        .map(|r| r.raw())
+        .filter_map(codegen::result_value_raw)
         .collect();
     guard_exits
         .iter()
         .map(|g| {
             let mask =
-                crate::codegen::live_fail_arg_mask(g.meta_descr.as_ref(), g.fail_arg_refs.len());
-            g.fail_arg_refs
+                crate::codegen::live_fail_arg_mask(g.meta_descr.as_ref(), g.fail_arg_ids.len());
+            g.fail_arg_ids
                 .iter()
                 .zip(mask)
                 .filter(|(_, live)| *live)
-                .map(|(r, _)| !r.is_constant() && advanced_ids.contains(&r.raw()))
+                .map(|(id, _)| id.is_some_and(|raw| advanced_ids.contains(&raw)))
                 .collect()
         })
         .collect()
@@ -3540,12 +3538,11 @@ pub fn set_force_ca_terminal_decline(selector: u64) {
 /// a Const with no payload is a producer bug. Never emit a placeholder `0` —
 /// that would bake the constant as zero. Panic at the hole, matching the
 /// dynasm/cranelift backends.
-fn missing_legacy_const(arg: majit_ir::OpRef) -> ! {
+fn missing_legacy_const(arg: &majit_ir::operand::Operand) -> ! {
     panic!(
-        "wasm collect_constants_from_ops: Const OpRef (raw={}) has no inline \
+        "wasm collect_constants_from_ops: Const operand ({arg:?}) has no inline \
          payload — the optimizer producer must mint an inline Const instead of \
-         registering 0.",
-        arg.raw()
+         registering 0."
     );
 }
 
@@ -3635,8 +3632,8 @@ impl WasmBackend {
     /// `ConstInt(descr.get_vtable())`, and backends read
     /// `op.getarg(1).getint()` (aarch64/regalloc.py:829). Inline ConstInt
     /// carries the value directly (history.py `ConstInt.value`).
-    fn const_class_vtable(&self, arg: majit_ir::OpRef) -> Option<i64> {
-        arg.const_int_value()
+    fn const_class_vtable(&self, arg: &majit_ir::operand::Operand) -> Option<i64> {
+        arg.const_int()
     }
 
     /// Pre-compute classptr → expected_typeid pairs for every GuardClass /
@@ -3659,7 +3656,7 @@ impl WasmBackend {
                 op.opcode,
                 majit_ir::OpCode::GuardClass | majit_ir::OpCode::GuardNonnullClass
             ) && op.num_args() >= 2
-                && let Some(classptr) = self.const_class_vtable(op.arg(1).to_opref())
+                && let Some(classptr) = self.const_class_vtable(&op.arg(1))
                 && let Some(tid) = self.lookup_typeid_from_classptr(classptr as usize)
             {
                 table.insert(classptr, tid);
@@ -3705,7 +3702,7 @@ impl WasmBackend {
             for op in ops {
                 if op.opcode == majit_ir::OpCode::GuardSubclass
                     && op.num_args() >= 2
-                    && let Some(classptr) = self.const_class_vtable(op.arg(1).to_opref())
+                    && let Some(classptr) = self.const_class_vtable(&op.arg(1))
                     && let Some(range) = gc.subclass_range(classptr as usize)
                 {
                     info.subclass_ranges.insert(classptr, range);
@@ -3758,15 +3755,13 @@ impl WasmBackend {
     fn collect_constants_from_ops(&self, ops: &[Op]) {
         for op in ops {
             for arg in op.getarglist().iter() {
-                let arg = arg.to_opref();
-                if arg.is_constant() && arg.inline_const_bits().is_none() {
+                if arg.is_constant() && codegen::operand_const_bits(arg).is_none() {
                     missing_legacy_const(arg);
                 }
             }
             if let Some(fail_args) = op.getfailargs() {
                 for arg in fail_args.iter() {
-                    let arg = arg.to_opref();
-                    if arg.is_constant() && arg.inline_const_bits().is_none() {
+                    if arg.is_constant() && codegen::operand_const_bits(arg).is_none() {
                         missing_legacy_const(arg);
                     }
                 }
@@ -4497,7 +4492,7 @@ impl WasmBackend {
                         .unwrap_or_else(|| {
                             let live = codegen::live_fail_arg_count(
                                 g.meta_descr.as_ref(),
-                                g.fail_arg_refs.len(),
+                                g.fail_arg_ids.len(),
                             );
                             vec![false; live]
                         }),
@@ -5701,7 +5696,7 @@ impl majit_backend::Backend for WasmBackend {
 
         let max_output_slots = guard_exits
             .iter()
-            .map(|g| g.fail_arg_refs.len())
+            .map(|g| g.fail_arg_ids.len())
             .max()
             .unwrap_or(0)
             .max(inputargs.len());
@@ -5832,7 +5827,7 @@ impl majit_backend::Backend for WasmBackend {
                 .map(|guard| {
                     crate::codegen::live_fail_arg_count(
                         guard.meta_descr.as_ref(),
-                        guard.fail_arg_refs.len(),
+                        guard.fail_arg_ids.len(),
                     )
                 })
                 .collect(),
