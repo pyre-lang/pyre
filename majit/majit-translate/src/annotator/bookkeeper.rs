@@ -2912,8 +2912,7 @@ fn flexible_gcarray_wrapper_items_field(
 /// Primitive `ITEM` of an `_arrayfld` tail (`rlist.py`
 /// `get_itemarray_lowleveltype`). Word integers follow
 /// [`scalar_lltype`] (`lltype.py` `Number` by sign and width); `f64`
-/// maps to Float. Object and struct items stay off this path so the
-/// owner can keep `FixedSizeListRepr`.
+/// maps to Float. Pointer and inlined struct items are not primitives.
 pub(crate) fn flexible_gcarray_primitive_item(
     items_ty: &str,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
@@ -2946,19 +2945,31 @@ fn flexible_gcarray_erased_byte_tail(items_ty: &str) -> bool {
 /// (`type_decl_scalar_flexible_gcarray_array_type_id`).
 fn gcarray_identity_annotation(root: &str) -> Option<SomeValue> {
     let item = root.strip_prefix("GcArray<")?.strip_suffix('>')?;
-    flexible_gcarray_block_annotation(&format!("[{item}; 0]"))
+    let items = format!("[{item}; 0]");
+    flexible_gcarray_block_annotation(&items).or_else(|| object_gcarray_ptr_annotation(&items))
 }
 
-/// `SomePtr(GcArray(ITEM))` for a scalar `_arrayfld` block
-/// (`lltype.py` `GcArray`, `llannotation.py` `lltype_to_annotation`).
+/// RPython `llannotation.py` `lltype_to_annotation` of a concrete array
+/// pointer. Unlike an interpreter-level list it has no ListDef.
+fn object_gcarray_ptr_annotation(items_ty: &str) -> Option<SomeValue> {
+    let (elem, 0) = crate::front::mir::shaped_array_parts(items_ty)? else {
+        return None;
+    };
+    crate::front::semantic::is_object_ref_item(elem)
+        .then(|| gcarray_ptr_annotation(crate::translator::rtyper::rclass::OBJECTPTR.clone()))
+}
+
 pub(crate) fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
+    flexible_gcarray_primitive_item(items_ty).map(gcarray_ptr_annotation)
+}
+
+fn gcarray_ptr_annotation(
+    item: crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+) -> SomeValue {
     use crate::translator::rtyper::lltypesystem::lltype::{Array, Ptr, PtrTarget};
-    let item = flexible_gcarray_primitive_item(items_ty)?;
-    Some(
-        crate::translator::rtyper::llannotation::lltype_to_annotation(Ptr {
-            TO: PtrTarget::Array(Array::gc(item)),
-        }),
-    )
+    crate::translator::rtyper::llannotation::lltype_to_annotation(Ptr {
+        TO: PtrTarget::Array(Array::gc(item)),
+    })
 }
 
 /// `SomePtr(GcArray(ITEM))` for the array id of an integer or float
@@ -5684,9 +5695,8 @@ impl Bookkeeper {
     /// re-project the same spelling at an operation, and that site is
     /// `Bookkeeper.getlistdef` — two analyses of one op share the ListDef
     /// so `setbinding` / `SomeObject.contains` can succeed under
-    /// `TLS.no_side_effects_in_union`. Named structs that *model* as a
-    /// list (`FixedObjectArray._items`) keep the attribute identity:
-    /// this only rebinds spellings `is_list_container_spelling` accepts.
+    /// `TLS.no_side_effects_in_union`). Named array casts use
+    /// `stable_projected_root` at the operation instead.
     pub fn project_list_spelling_at_position(self: &Rc<Self>, spelling: &str) -> SomeValue {
         let projected = self.project_struct_field_type(spelling);
         if !majit_ir::descr::is_list_container_spelling(spelling) {
@@ -5731,49 +5741,29 @@ impl Bookkeeper {
         projected
     }
 
-    /// List identity of a declared-GC `GcArray` wrapper that has no
-    /// ClassDef (`lltype.py` `GcArray` /
-    /// `struct_root_refuses_classdef_new`). Upstream stores that
-    /// identity on `ClassDef.about_attribute` of the items field;
-    /// harvest CAST dest and body intern share this ListDef
-    /// (`listdef.py` `same_as`, `signature.py` `s_sig.contains`).
-    fn stable_gcarray_wrapper_list(
-        self: &Rc<Self>,
-        gcarray_root: &str,
-        items_ty: &str,
-    ) -> SomeValue {
-        let key = (None, format!("::gcarray_items::{gcarray_root}"));
-        if let Some(existing) = self.projected_roots.borrow().get(&key) {
-            return existing.clone();
-        }
-        let projected = self.project_struct_field_type(items_ty);
-        if matches!(&projected, SomeValue::List(_)) {
-            self.projected_roots
-                .borrow_mut()
-                .insert(key, projected.clone());
-        }
-        projected
+    /// Resolve the flexible tail once for either the source-level list
+    /// or the low-level pointer spelling.
+    pub(crate) fn gcarray_wrapper_items(&self, spelling: &str) -> Option<String> {
+        let root = crate::front::typestr::peel_pointer_prefix(spelling)
+            .unwrap_or(spelling)
+            .trim()
+            .trim_start_matches("mut ");
+        gcarray_wrapper_items_field(root, self.struct_fields.borrow().as_deref())
+            .map(|(_, items)| items)
     }
 
-    /// `llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)` for a
-    /// declared-Gc `{integer, [T; 0]}` wrapper pointer. Same projection
-    /// [`Self::project_struct_field_type`] already builds for that
-    /// spelling (`gcarray_wrapper_items_field` →
-    /// [`Self::stable_gcarray_wrapper_list`] for an object ITEM).
-    /// `None` when the peeled root is not that wrapper.
+    /// A low-level FUNC.RESULT or nullptr denotes the underlying array
+    /// (`llannotation.py` `lltype_to_annotation`). Source list fields use
+    /// `project_struct_field_type` before `FixedSizeListRepr._setup_repr`.
     pub(crate) fn gcarray_wrapper_ptr_annotation(
         self: &Rc<Self>,
         spelling: &str,
     ) -> Option<SomeValue> {
-        let mut root = spelling.trim();
-        if let Some(pointee) = crate::front::typestr::peel_pointer_prefix(root) {
-            root = pointee.trim().trim_start_matches("mut ");
-        }
-        let is_wrapper = {
-            let guard = self.struct_fields.borrow();
-            gcarray_wrapper_items_field(root, guard.as_deref()).is_some()
-        };
-        is_wrapper.then(|| self.project_struct_field_type(spelling))
+        let items = self.gcarray_wrapper_items(spelling)?;
+        Some(
+            object_gcarray_ptr_annotation(&items)
+                .unwrap_or_else(|| self.project_struct_field_type(spelling)),
+        )
     }
 
     /// `RDict<K, V>` / `RDict<K, V, S>` at an insert/get cast
@@ -9107,10 +9097,9 @@ impl Bookkeeper {
         // A raw STRUCT ITEM is `GcArray(DICTENTRY)`: intern is
         // `SomePtr(Ptr(GcArray(ITEM_STRUCT)))` so getattr, setattr, and
         // rtype_getattr share one annotation (`llannotation.py` `SomePtr`).
-        // Object-item tails (`ItemsBlock` `[PyObjectRef; 0]`) keep the
-        // `FixedSizeListRepr` list whose `ll_items` is identity. That
-        // list identity is `ClassDef.attrs[items_field].s_value`; a
-        // SomePtr owner must not reuse it.
+        // Source fields such as PyCode.cell_families[*] are lists
+        // (`rclass.py` `InstanceRepr._parse_field_list`). Their storage
+        // is a GcArray only after `FixedSizeListRepr._setup_repr`.
         // A `GcStruct` whose last field is an `Array` (`_arrayfld`)
         // still keeps every other name in `_flds` (`Struct.__init__`);
         // `PtrRepr.rtype_getattr` reads them as ordinary fields. Only
@@ -9124,7 +9113,7 @@ impl Bookkeeper {
             let guard = self.struct_fields.borrow();
             gcarray_wrapper_items_field(gcarray_root, guard.as_deref())
         };
-        if let Some((items_field, items_ty)) = items_field {
+        if let Some((_, items_ty)) = items_field {
             if let Some(s_ptr) = flexible_gcarray_block_annotation(&items_ty) {
                 return s_ptr;
             }
@@ -9146,28 +9135,9 @@ impl Bookkeeper {
             // as `SomeInstance` so a later `__cast_instance_intrinsic`
             // onto `[PyObject]` / `[i64]` can install the real item.
             if !flexible_gcarray_erased_byte_tail(&items_ty) {
-                if let Ok(classdef) = self.getuniqueclassdef_for_struct_root(gcarray_root) {
-                    if let Some(s_items) =
-                        super::classdesc::ClassDef::about_attribute(&classdef, &items_field)
-                        && matches!(s_items, SomeValue::List(_))
-                    {
-                        return s_items;
-                    }
-                    let s_items = self.project_struct_field_type(&items_ty);
-                    if matches!(s_items, SomeValue::List(_)) {
-                        // `classdesc.py` `ClassDef.generalize_attr` stores
-                        // `Attribute.s_value`. A later projection of the
-                        // same `GcArray` must reuse this `ListDef`
-                        // (`listdef.py` `ListDef.same_as` is identity).
-                        let _ = super::classdesc::ClassDef::generalize_attr(
-                            &classdef,
-                            &items_field,
-                            Some(s_items.clone()),
-                        );
-                    }
-                    return s_items;
-                }
-                return self.stable_gcarray_wrapper_list(gcarray_root, &items_ty);
+                // Each list field owns its own ListDef. Casts reuse their
+                // projection at the operation via stable_projected_root.
+                return self.project_struct_field_type(&items_ty);
             }
         }
         // Named generic structs in Charon's registry are stored under their
@@ -11287,7 +11257,7 @@ pub(crate) fn gcarray_wrapper_items_field(
 ///
 /// Object-item `{integer, [T; 0]}` (`FixedObjectArray`, `ItemsBlock`)
 /// becomes `*mut {root}` so `gcarray_wrapper_ptr_annotation` yields
-/// `SomeList` (`llannotation.py` `lltype_to_annotation`). A scalar
+/// `SomePtr` (`llannotation.py` `lltype_to_annotation`). A scalar
 /// flexible block's registered root is already `GcArray<ITEM>`
 /// (`registered_gc_ptr_class_root_with`); that spelling is `SomePtr`
 /// via `gcarray_identity_annotation`. A `[u8; 0]` / `[i8; 0]` tail
@@ -11317,12 +11287,8 @@ pub(crate) fn gcarray_wrapper_residual_ptr_token(
     Some(format!("*mut {peeled}"))
 }
 
-/// The `SomePtr(Ptr(GcArray(ITEM)))` arm of the declared-wrapper intern in
-/// [`Bookkeeper::project_struct_field_type`]: a primitive ITEM
-/// ([`flexible_gcarray_block_annotation`]) or an inlined non-GC struct ITEM
-/// (`struct_item_flexible_gcarray_block_annotation`). An object-pointer ITEM
-/// interns as the `FixedSizeListRepr` list and a byte tail as SomeInstance;
-/// both can be None (`can_be_none`), a SomePtr cannot.
+/// Match the pointer projections in `Bookkeeper::project_struct_field_type`.
+/// A typed array null is a null pointer, not Python None.
 pub(crate) fn gcarray_wrapper_interns_as_someptr(
     root: &str,
     registry: Option<&crate::front::StructFieldRegistry>,
@@ -11602,13 +11568,9 @@ pub(crate) fn struct_root_refuses_classdef_intern(
 /// *template* has no instance ClassDef (`ensure_session` would otherwise
 /// mint one payload for every `T`); a monomorph intern's on first use
 /// so `Option<i64>::Some.__pos_0` getattr is that instantiation's
-/// ClassDef. A primitive `GcArray` wrapper has no instance ClassDef on
-/// New (`lltype.py` `GcArray` is `SomePtr`). An object-item `ListRepr`
-/// (`rlist.py` `ListRepr.items`) intern's so `ClassDef.attrs[_items]`
-/// holds the `ListDef` (`listdef.py` `ListDef.same_as`). A non-GC
-/// `GcArray` ITEM (`rordereddict.py` `DICTENTRY`) is the same refuse as a
-/// primitive wrapper, for the template and for an instantiation:
-/// `ensure_session` must not mint `SomeInstance` beside dest's `SomePtr`.
+/// ClassDef. A declared GcArray has no ClassDef, including when its
+/// ITEM is OBJECTPTR (`lltype.py` `GcArray`, `llannotation.py`
+/// `lltype_to_annotation`).
 /// A raw-word owner with fields (`RootedSlotStore`, `PinnedResult`)
 /// intern's as a prebuilt instance on New; dest/harvest still skip it.
 fn struct_root_refuses_classdef_new(
@@ -11619,8 +11581,7 @@ fn struct_root_refuses_classdef_new(
         || gcarray_identity_annotation(root).is_some()
         || struct_root_is_string_family(root)
         || struct_root_is_core_option_or_result_template(root, registry)
-        || (struct_root_is_gcarray_ptr_wrapper(root, registry)
-            && !registry.is_some_and(|reg| reg.is_list_items_gcarray_owner(root)))
+        || struct_root_is_gcarray_ptr_wrapper(root, registry)
         || crate::front::mir::is_refcount_header_or_thin_handle_path(root)
         || registry.is_some_and(|reg| {
             struct_root_is_gcarray_item(reg, root)
@@ -17951,10 +17912,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn project_struct_field_type_object_item_flexible_gcarray_stays_list() {
-        // `GcArray(ITEM)` of a GC object pointer (`rlist.py`
-        // `FixedSizeListRepr`) stays a list. A primitive-item wrapper
-        // stays `SomePtr` (`typed_items_block_projects_to_gcarray_ptr`).
+    fn object_array_field_and_low_level_pointer_have_distinct_annotations() {
         use crate::front::StructFieldRegistry;
 
         let bk = bk();
@@ -17973,17 +17931,26 @@ pub(crate) mod tests {
         note_declared_gc(&mut reg, &["storage::ObjBlock", "ObjBlock"]);
         bk.set_struct_fields(Rc::new(reg));
 
+        for spelling in ["GcArray<PyObjectRef>", "GcArray<*mut pyobject::PyObject>"] {
+            assert_object_array_ptr(&bk.project_struct_field_type(spelling));
+        }
         for spelling in ["storage::ObjBlock", "*mut storage::ObjBlock"] {
             let got = bk.project_struct_field_type(spelling);
-            let SomeValue::List(list) = got else {
-                panic!("{spelling} must stay SomeList, got {got:?}")
-            };
-            assert!(
-                matches!(list.listdef.s_value(), SomeValue::Instance(_)),
-                "{spelling} object-item list must keep the instance item, got {:?}",
-                list.listdef.s_value()
-            );
+            assert!(matches!(got, SomeValue::List(_)));
+            assert_object_array_ptr(&bk.gcarray_wrapper_ptr_annotation(spelling).unwrap());
         }
+    }
+
+    fn assert_object_array_ptr(value: &SomeValue) {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, PtrTarget};
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        let SomeValue::Ptr(ptr) = value else {
+            panic!("expected pointer to object array, got {value:?}");
+        };
+        assert_eq!(
+            ptr.ll_ptrtype.TO,
+            PtrTarget::Array(Array::gc(OBJECTPTR.clone()))
+        );
     }
 
     #[test]
@@ -18020,16 +17987,11 @@ pub(crate) mod tests {
 
         let from_leaf = bk.project_struct_field_type("*mut ItemsBlock");
         let from_ident = bk.project_struct_field_type("*mut object_array::ItemsBlock");
-        let SomeValue::List(leaf_list) = &from_leaf else {
-            panic!("*mut ItemsBlock must be SomeList, got {from_leaf:?}");
+        let (SomeValue::List(a), SomeValue::List(b)) = (&from_leaf, &from_ident) else {
+            panic!("expected source-level lists");
         };
-        let SomeValue::List(ident_list) = &from_ident else {
-            panic!("*mut object_array::ItemsBlock must be SomeList, got {from_ident:?}");
-        };
-        // A GcArray wrapper has no ClassDef (`lltype.py` `GcArray`), so
-        // each projection is its own `ListDef`; both spellings resolve to
-        // the same GcArray root and item annotation.
-        assert_eq!(leaf_list.listdef.s_value(), ident_list.listdef.s_value());
+        assert_eq!(a.listdef.s_value(), b.listdef.s_value());
+        assert!(!a.listdef.same_as(&b.listdef));
 
         let SomeValue::Tuple(t) = bk.project_struct_field_type("(*mut ItemsBlock,bool)") else {
             panic!("tuple payload must be SomeTuple");
@@ -19096,8 +19058,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qualified_fixed_object_array_projects_typed_instance_items() {
-        use crate::annotator::model::SomeValue;
+    fn qualified_fixed_object_array_projects_objectptr_items() {
         use crate::front::StructFieldRegistry;
 
         let bk = bk();
@@ -19125,29 +19086,19 @@ pub(crate) mod tests {
         );
         bk.set_struct_fields(Rc::new(reg));
 
-        let SomeValue::List(array) =
-            bk.project_struct_field_type("*mut pyre_object::object_array::FixedObjectArray")
-        else {
-            panic!("qualified FixedObjectArray pointer must project to its item list")
+        let root = "*mut pyre_object::object_array::FixedObjectArray";
+        assert_object_array_ptr(&bk.gcarray_wrapper_ptr_annotation(root).unwrap());
+        let SomeValue::List(array) = bk.project_struct_field_type(root) else {
+            panic!("expected source list")
         };
         let SomeValue::Instance(item) = array.listdef.s_value() else {
-            panic!("FixedObjectArray item must be a PyObject instance")
+            panic!("expected PyObject")
         };
-        assert!(
-            item.classdef.is_some(),
-            "PyObject item must keep its ClassDef"
-        );
-        let second =
-            bk.project_struct_field_type("*mut pyre_object::object_array::FixedObjectArray");
-        assert!(
-            SomeValue::List(array).contains(&second),
-            "two projections of the same FixedObjectArray share one ListDef"
-        );
+        assert!(item.classdef.is_some());
     }
 
     #[test]
-    fn declared_gc_fixed_object_array_interns_listrepr_items() {
-        use crate::annotator::model::SomeValue;
+    fn declared_gc_fixed_object_array_refuses_classdef() {
         use crate::front::StructFieldRegistry;
 
         let bk = bk();
@@ -19166,15 +19117,9 @@ pub(crate) mod tests {
                 .is_none(),
             "return-stamp harvest must still refuse FixedObjectArray"
         );
-        let cd = bk
-            .getuniqueclassdef_for_struct_root("object_array::FixedObjectArray")
-            .expect("ListRepr items intern a ClassDef so attrs[_items] holds the ListDef");
         assert!(
-            matches!(
-                cd.borrow().attrs.get("_items").map(|a| &a.s_value),
-                Some(SomeValue::List(_))
-            ),
-            "declared-Gc FixedObjectArray._items is the ListRepr ListDef"
+            bk.getuniqueclassdef_for_struct_root("object_array::FixedObjectArray")
+                .is_err()
         );
     }
 

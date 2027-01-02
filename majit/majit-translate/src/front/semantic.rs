@@ -329,11 +329,16 @@ fn rows_have_object_ref_items_field(rows: &[FieldRow]) -> bool {
             return false;
         };
         let elem = inner.split(';').next().unwrap_or(inner).trim();
-        elem == "PyObjectRef"
-            || elem.ends_with("::PyObjectRef")
-            || elem == "*mut PyObject"
-            || (elem.starts_with("*mut ") && elem.ends_with("::PyObject"))
+        is_object_ref_item(elem)
     })
+}
+
+/// Source aliases and the expanded MIR spelling of the same object pointer.
+pub(crate) fn is_object_ref_item(elem: &str) -> bool {
+    elem == "PyObjectRef"
+        || elem.ends_with("::PyObjectRef")
+        || elem == "*mut PyObject"
+        || (elem.starts_with("*mut ") && elem.ends_with("::PyObject"))
 }
 
 impl PartialEq<(String, String)> for FieldRow {
