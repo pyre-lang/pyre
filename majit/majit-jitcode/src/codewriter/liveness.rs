@@ -273,24 +273,19 @@ impl<'a> LivenessIterator<'a> {
     pub unsafe fn next_index(&mut self) -> u32 {
         debug_assert!(self.length != 0);
         self.length -= 1;
-        let mut count = self.count;
-        let all_liveness = self.all_liveness;
-        let mut curr_byte = self.curr_byte;
-        loop {
-            if (count & 7) == 0 {
-                debug_assert!(self.offset < all_liveness.len());
-                curr_byte = unsafe { *all_liveness.get_unchecked(self.offset) } as u32;
-                self.curr_byte = curr_byte;
-                self.offset += 1;
-            }
-            let remaining = curr_byte >> (count & 7);
-            if remaining != 0 {
-                count += remaining.trailing_zeros();
-                self.count = count + 1;
-                return count;
-            }
-            count = (count & !7) + 8;
+        // liveness.py LivenessIterator.next scans the byte from low to
+        // high. Keep only the unvisited bits, with count at the end of
+        // the loaded byte. Don't fetch the next bank after the last bit.
+        while self.curr_byte == 0 {
+            debug_assert!(self.offset < self.all_liveness.len());
+            // SAFETY: the bank still contains at least one set bit.
+            self.curr_byte = unsafe { *self.all_liveness.get_unchecked(self.offset) } as u32;
+            self.offset += 1;
+            self.count += 8;
         }
+        let bit = self.curr_byte.trailing_zeros();
+        self.curr_byte &= self.curr_byte - 1;
+        self.count - 8 + bit
     }
 }
 
@@ -394,6 +389,24 @@ mod tests {
         let mut it = unsafe { LivenessIterator::new(0, live.len() as u32, &encoded) };
         let decoded: Vec<u32> = (&mut it).collect();
         assert_eq!(decoded, live.iter().map(|&i| i as u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn liveness_iterator_stops_at_the_last_live_byte() {
+        for mask in 1..=u16::MAX {
+            let [lo, hi] = mask.to_le_bytes();
+            let banks = [0xff, lo, hi, 0xff];
+            // SAFETY: the two bytes at offset 1 contain exactly this many set bits.
+            let mut it = unsafe { LivenessIterator::new(1, mask.count_ones(), &banks) };
+            for index in 0..16 {
+                if mask & (1 << index) != 0 {
+                    assert_eq!(it.next(), Some(index));
+                    assert_eq!(it.offset(), 2 + index as usize / 8);
+                }
+            }
+            assert_eq!(it.next(), None);
+            assert_eq!(it.offset(), 2 + usize::from(hi != 0));
+        }
     }
 
     #[test]
