@@ -5017,14 +5017,6 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
         };
         Some(marker)
     };
-    // Apply the same whole-body check as try_walker_inline_user_call
-    // before entering a dynamically resolved portal. An abort_permanent
-    // in a resumed frame (e.g. GET_AWAITABLE) cannot hand its Python pc
-    // to the caller after running part of the callee. Let
-    // _opimpl_recursive_call take its normal assembler path instead.
-    if !pjc.loop_scan().abort_permanents.is_empty() {
-        return Ok(None);
-    }
     let start_pc = merge_pc.unwrap_or(0);
     let frame_box = reds_r[0];
     let ec_box = reds_r[1];

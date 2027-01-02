@@ -32917,6 +32917,31 @@ fn dummy_handoff(name: &str, pc: usize) -> AbortHandoffFrame {
 }
 
 #[test]
+fn blackhole_returns_at_the_portal_merge_before_an_unsupported_dispatch_arm() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let ops = insns_opname_to_byte();
+    let code = [
+        ops["jit_merge_point/cIRFIRF"],
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ops["abort_permanent/"],
+    ];
+    assert_eq!(
+        crate::jitcode_runtime::blackhole_resume_reachable_starts(&code, 0, false, None),
+        Some(vec![0])
+    );
+    assert_eq!(
+        crate::jitcode_runtime::reachable_starts_from(&code, 0),
+        Some(vec![0, 8])
+    );
+}
+
+#[test]
 fn a_level_resuming_on_an_abort_op_may_stop_the_blackhole() {
     let _test_gil = crate::TestGilGuard::acquire();
     let frame_at = |name: &str, code: Vec<u8>, pc: usize| {

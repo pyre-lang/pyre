@@ -4653,6 +4653,16 @@ pub fn reachable_starts_from_catch(
     follow_catch: impl Fn(usize, &std::collections::BTreeSet<usize>) -> bool,
     switch_targets: impl Fn(usize) -> Option<Vec<usize>>,
 ) -> Option<Vec<usize>> {
+    reachable_starts_with_policy(code, pc, follow_catch, switch_targets, false)
+}
+
+fn reachable_starts_with_policy(
+    code: &[u8],
+    pc: usize,
+    follow_catch: impl Fn(usize, &std::collections::BTreeSet<usize>) -> bool,
+    switch_targets: impl Fn(usize) -> Option<Vec<usize>>,
+    blackhole: bool,
+) -> Option<Vec<usize>> {
     let mut seen = std::collections::BTreeSet::new();
     let mut landings = std::collections::BTreeSet::new();
     let mut work = vec![pc];
@@ -4663,6 +4673,13 @@ pub fn reachable_starts_from_catch(
                 continue;
             }
             let op = decode_op_at(code, pc)?;
+            // blackhole.py bhimpl_jit_merge_point leaves this level in
+            // both cases: ContinueRunningNormally at the root, or a portal
+            // call followed by a return in a recursive frame. Only the
+            // tracing interpreter can fall through into the dispatch switch.
+            if blackhole && op.opname == "jit_merge_point" {
+                continue;
+            }
             if op.opname != "live" && op.opname != "catch_exception" {
                 // The catch itself is not recorded, so a later membership
                 // test is always from a pc other than that catch.
@@ -4756,7 +4773,7 @@ pub fn blackhole_resume_reachable_starts(
     in_flight_callee_may_raise: bool,
     jitcode: Option<&majit_metainterp::jitcode::JitCode>,
 ) -> Option<Vec<usize>> {
-    reachable_starts_from_catch(
+    reachable_starts_with_policy(
         code,
         pc,
         |catch_pc, landings| {
@@ -4764,6 +4781,7 @@ pub fn blackhole_resume_reachable_starts(
                 || (in_flight_callee_may_raise && catch_at_landing_pc(code, pc, catch_pc))
         },
         |descr_index| jitcode.and_then(|jitcode| switch_arm_targets(jitcode, descr_index)),
+        true,
     )
 }
 
