@@ -350,14 +350,30 @@ impl CachedField {
     }
 
     fn _cannot_alias_via_content_resolved(b1: &Operand, b2: &Operand, ctx: &OptContext) -> bool {
+        use crate::optimizeopt::info::PtrInfo;
+        let is_struct_info = |info: &PtrInfo| {
+            matches!(
+                info,
+                PtrInfo::Instance(_)
+                    | PtrInfo::Struct(_)
+                    | PtrInfo::Virtual(_)
+                    | PtrInfo::VirtualStruct(_)
+            )
+        };
         b1.with_ptr_info(|opt1| {
             let Some(info1) = opt1 else {
                 return false;
             };
+            if !is_struct_info(info1) {
+                return false;
+            }
             b2.with_ptr_info(|opt2| {
                 let Some(info2) = opt2 else {
                     return false;
                 };
+                if !is_struct_info(info2) {
+                    return false;
+                }
                 let f1 = info1.all_items();
                 let f2 = info2.all_items();
                 if f1.is_empty() || f2.is_empty() {
@@ -552,12 +568,12 @@ impl ArrayCachedItem {
     }
 
     fn _cannot_alias_via_content_resolved(b1: &Operand, b2: &Operand, ctx: &OptContext) -> bool {
-        use crate::optimizeopt::info::{FieldEntry, PtrInfo};
+        use crate::optimizeopt::info::{ArrayStructInfo, FieldEntry, PtrInfo};
 
         enum ArrayItemsIter<'a> {
             Array(std::slice::Iter<'a, FieldEntry>),
             VirtualArray(std::slice::Iter<'a, Operand>),
-            VirtualArrayStruct(std::vec::IntoIter<Operand>),
+            VirtualArrayStruct(std::vec::IntoIter<Option<Operand>>),
         }
 
         impl Iterator for ArrayItemsIter<'_> {
@@ -566,32 +582,75 @@ impl ArrayCachedItem {
                 match self {
                     Self::Array(it) => it.next().map(|e| e.as_value()),
                     Self::VirtualArray(it) => it.next().map(|op| Some(op.clone())),
-                    Self::VirtualArrayStruct(it) => it.next().map(Some),
+                    Self::VirtualArrayStruct(it) => it.next(),
                 }
             }
         }
 
-        fn array_items_iter(info: &PtrInfo) -> Option<ArrayItemsIter<'_>> {
+        fn array_struct_lgt(vs: &ArrayStructInfo) -> usize {
+            let descr_lgt = vs
+                .descr
+                .as_array_descr()
+                .and_then(|ad| ad.get_all_interiorfielddescrs())
+                .map(|f| f.len())
+                .unwrap_or(0);
+            let max_key_lgt = vs
+                .element_fields
+                .iter()
+                .flat_map(|ef| ef.iter().map(|(k, _)| *k as usize + 1))
+                .max()
+                .unwrap_or(0);
+            descr_lgt.max(max_key_lgt)
+        }
+
+        // info.py ArrayStructInfo.__init__ / _compute_index: dense flat array
+        // indexed by element_index * lgt + field_index with None for unwritten
+        // slots, so heap.py ArrayCachedItem._cannot_alias_via_content compares
+        // matching (element, field) positions regardless of sparse omission or
+        // insertion order.
+        fn array_struct_dense_items(vs: &ArrayStructInfo, min_lgt: usize) -> Vec<Option<Operand>> {
+            let lgt = array_struct_lgt(vs).max(min_lgt);
+            let mut dense = vec![None; vs.element_fields.len() * lgt];
+            for (elem_idx, ef) in vs.element_fields.iter().enumerate() {
+                let row_start = elem_idx * lgt;
+                for (field_idx, op) in ef {
+                    if !op.is_none() {
+                        dense[row_start + *field_idx as usize] = Some(op.clone());
+                    }
+                }
+            }
+            dense
+        }
+
+        fn array_items_iter(info: &PtrInfo, min_lgt: usize) -> Option<ArrayItemsIter<'_>> {
             match info {
                 PtrInfo::Array(a) => Some(ArrayItemsIter::Array(a.items.iter())),
                 PtrInfo::VirtualArray(v) => Some(ArrayItemsIter::VirtualArray(v.items.iter())),
                 PtrInfo::VirtualArrayStruct(vs) => Some(ArrayItemsIter::VirtualArrayStruct(
-                    vs.element_fields
-                        .iter()
-                        .flat_map(|ef| ef.iter().map(|(_, op)| op.clone()))
-                        .collect::<Vec<_>>()
-                        .into_iter(),
+                    array_struct_dense_items(vs, min_lgt).into_iter(),
                 )),
                 _ => None,
             }
         }
 
         b1.with_ptr_info(|opt1| {
-            let Some(it1) = opt1.and_then(array_items_iter) else {
+            let Some(info1) = opt1 else {
                 return false;
             };
             b2.with_ptr_info(|opt2| {
-                let Some(it2) = opt2.and_then(array_items_iter) else {
+                let Some(info2) = opt2 else {
+                    return false;
+                };
+                let shared_min_lgt = match (info1, info2) {
+                    (PtrInfo::VirtualArrayStruct(vs1), PtrInfo::VirtualArrayStruct(vs2)) => {
+                        array_struct_lgt(vs1).max(array_struct_lgt(vs2))
+                    }
+                    _ => 0,
+                };
+                let Some(it1) = array_items_iter(info1, shared_min_lgt) else {
+                    return false;
+                };
+                let Some(it2) = array_items_iter(info2, shared_min_lgt) else {
                     return false;
                 };
                 for (r1, r2) in it1.zip(it2) {
@@ -3818,8 +3877,11 @@ impl OptHeapState {
             | OpCode::GcLoadIndexedI
             | OpCode::GcLoadIndexedR
             | OpCode::GcLoadIndexedF => {
+                // heap.py OptHeap.optimize_GC_LOAD_I: force_all_lazy_sets, then
+                // make_nonnull(op.getarg(0)).
                 self.force_all_lazy_setfields(opt, ctx);
                 self.force_all_lazy_setarrayitems(opt, ctx);
+                make_nonnull_box(ctx, op.arg_ref(0));
                 OptimizationResult::PassOn
             }
 
@@ -9222,7 +9284,25 @@ mod tests {
     fn test_gc_load_marks_nonnull() {
         let _test_gil = crate::test_gil();
         // i1 = gc_load_i(p0, offset, size)  <- dereferences p0, so p0 is nonnull
-        // guard_nonnull(p0)                  <- redundant
+        // guard_nonnull(p0)                  <- redundant once OptRewrite runs
+        let p0 = rooted_inputarg_operand(Type::Ref, 100);
+        let mut ctx = OptContext::new(256);
+        let heap = OptHeap::new();
+        let gc_load = OpRc::new(Op::new(
+            OpCode::GcLoadI,
+            &[
+                p0.clone(),
+                rooted_inputarg_operand(Type::Ref, 8),
+                rooted_inputarg_operand(Type::Ref, 4),
+            ],
+        ));
+        let res = heap.propagate_forward(&gc_load, &gc_load, &mut None, &mut ctx);
+        assert!(matches!(res, OptimizationResult::PassOn));
+        assert!(
+            matches!(ctx.peek_ptr_info(&p0), Some(PtrInfo::NonNull { .. })),
+            "GcLoadI must mark arg0 as NonNull (heap.py OptHeap.optimize_GC_LOAD_I)"
+        );
+
         let mut ops = vec![
             Op::new(
                 OpCode::GcLoadI,
@@ -9238,14 +9318,23 @@ mod tests {
             ),
             Op::new(OpCode::Jump, &[]),
         ];
-        let result = run_heap_opt(&mut ops);
+        assign_positions(&mut ops);
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(OptHeap::new()));
+        opt.add_pass(Box::new(crate::optimizeopt::rewrite::OptRewrite::new()));
+        let types = vec![Type::Ref; 1024];
+        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
+        opt.trace_inputargs = trace_inputargs_from_ops(&ops, &types);
+        opt.snapshot_boxes = snapshots;
+        let result =
+            opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024);
 
         let nonnull_count = result
             .iter()
             .filter(|o| o.opcode == OpCode::GuardNonnull)
             .count();
         assert_eq!(
-            nonnull_count, 1,
+            nonnull_count, 0,
             "guard_nonnull after gc_load should be removed"
         );
     }
@@ -9789,6 +9878,133 @@ mod tests {
         assert!(
             super::ArrayCachedItem::_cannot_alias_via_content(&arr_box, &varr_box, &mut ctx),
             "Array vs VirtualArray with differing constant item 0 cannot alias"
+        );
+    }
+
+    #[test]
+    fn test_array_struct_cannot_alias_via_content_sparse_and_reordered() {
+        let _test_gil = crate::test_gil();
+        use crate::optimizeopt::OptContext;
+        use crate::optimizeopt::info::ArrayStructInfo;
+        use majit_ir::ptr_info::VirtualFieldList;
+
+        let arr_descr = descr(54);
+        let mut ctx = OptContext::with_inputarg_types(
+            64,
+            &[
+                Type::Ref,
+                Type::Ref,
+                Type::Ref,
+                Type::Ref,
+                Type::Ref,
+                Type::Ref,
+                Type::Ref,
+                Type::Ref,
+            ],
+        );
+        let c1 = bound_const(ctx.make_constant_int(1), &ctx.arena);
+        let c2 = bound_const(ctx.make_constant_int(2), &ctx.arena);
+        let c9 = bound_const(ctx.make_constant_int(9), &ctx.arena);
+        let c10 = bound_const(ctx.make_constant_int(10), &ctx.arena);
+        let c20 = bound_const(ctx.make_constant_int(20), &ctx.arena);
+
+        let make_vs = |ctx: &mut OptContext, idx: usize, rows: Vec<Vec<(u32, Operand)>>| {
+            let b = ctx.inputargs[idx].clone();
+            ctx.set_ptr_info(
+                &b,
+                PtrInfo::VirtualArrayStruct(ArrayStructInfo {
+                    descr: arr_descr.clone(),
+                    element_fields: rows
+                        .into_iter()
+                        .map(|r| VirtualFieldList::from_iter(r))
+                        .collect(),
+                    last_guard_pos: -1,
+                    avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+                }),
+            );
+            b
+        };
+
+        // Sparse non-overlapping fields: A has field 0 = 1, B has field 1 = 2 -> UNKNOWN_ALIAS (false).
+        let sparse_a = make_vs(&mut ctx, 0, vec![vec![(0, c1.clone())]]);
+        let sparse_b = make_vs(&mut ctx, 1, vec![vec![(1, c2.clone())]]);
+        assert!(
+            !super::ArrayCachedItem::_cannot_alias_via_content(&sparse_a, &sparse_b, &mut ctx),
+            "sparse non-overlapping ArrayStruct fields must not return CANNOT_ALIAS"
+        );
+
+        // Same field values in different insertion order -> UNKNOWN_ALIAS (false).
+        let order_a = make_vs(&mut ctx, 2, vec![vec![(0, c1.clone()), (1, c2.clone())]]);
+        let order_b = make_vs(&mut ctx, 3, vec![vec![(1, c2.clone()), (0, c1.clone())]]);
+        assert!(
+            !super::ArrayCachedItem::_cannot_alias_via_content(&order_a, &order_b, &mut ctx),
+            "identical ArrayStruct fields in different insertion order must not return CANNOT_ALIAS"
+        );
+
+        // Differing constant on same field index despite different insertion order -> CANNOT_ALIAS (true).
+        let diff_a = make_vs(&mut ctx, 4, vec![vec![(1, c10), (0, c1.clone())]]);
+        let diff_b = make_vs(&mut ctx, 5, vec![vec![(0, c1.clone()), (1, c20)]]);
+        assert!(
+            super::ArrayCachedItem::_cannot_alias_via_content(&diff_a, &diff_b, &mut ctx),
+            "differing constants at the same field index must return CANNOT_ALIAS regardless of insertion order"
+        );
+
+        // Multi-element sparse arrays without all_interiorfielddescrs stay aligned on (elem_idx, field_idx).
+        let multi_a = make_vs(
+            &mut ctx,
+            6,
+            vec![vec![(0, c1.clone())], vec![(0, c2.clone())]],
+        );
+        let multi_b = make_vs(&mut ctx, 7, vec![vec![(1, c9)], vec![(0, c2)]]);
+        assert!(
+            !super::ArrayCachedItem::_cannot_alias_via_content(&multi_a, &multi_b, &mut ctx),
+            "multi-element sparse ArrayStruct rows must stay aligned by (elem_idx, field_idx)"
+        );
+    }
+
+    #[test]
+    fn test_cached_field_cannot_alias_via_content_ignores_arrays() {
+        let _test_gil = crate::test_gil();
+        use crate::optimizeopt::OptContext;
+        use crate::optimizeopt::info::{ArrayPtrInfo, FieldEntry};
+
+        let arr_descr = descr(55);
+        let inst_descr = descr(56);
+        let mut ctx = OptContext::with_inputarg_types(64, &[Type::Ref, Type::Ref, Type::Ref]);
+        let arr1 = ctx.inputargs[0].clone();
+        let arr2 = ctx.inputargs[1].clone();
+        let inst = ctx.inputargs[2].clone();
+        let c1 = bound_const(ctx.make_constant_int(1), &ctx.arena);
+        let c2 = bound_const(ctx.make_constant_int(2), &ctx.arena);
+
+        ctx.set_ptr_info(
+            &arr1,
+            PtrInfo::Array(ArrayPtrInfo {
+                descr: arr_descr.clone(),
+                lenbound: None,
+                items: vec![FieldEntry::Value(c1)],
+                last_guard_pos: -1,
+            }),
+        );
+        ctx.set_ptr_info(
+            &arr2,
+            PtrInfo::Array(ArrayPtrInfo {
+                descr: arr_descr,
+                lenbound: None,
+                items: vec![FieldEntry::Value(c2.clone())],
+                last_guard_pos: -1,
+            }),
+        );
+        ctx.set_ptr_info(&inst, PtrInfo::instance(Some(inst_descr), None));
+        ctx.with_ptr_info_mut(&inst, |info| info.setfield(0, c2));
+
+        assert!(
+            !super::CachedField::_cannot_alias_via_content(&arr1, &arr2, &mut ctx),
+            "CachedField::_cannot_alias_via_content must return false for non-struct Array infos"
+        );
+        assert!(
+            !super::CachedField::_cannot_alias_via_content(&inst, &arr1, &mut ctx),
+            "CachedField::_cannot_alias_via_content must return false when either side is not AbstractStructPtrInfo"
         );
     }
 

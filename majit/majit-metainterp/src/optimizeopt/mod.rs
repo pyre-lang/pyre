@@ -8719,7 +8719,7 @@ impl OptContext {
                     "trying to use a struct in place of an array",
                 )),
                 other => {
-                    debug_assert!(
+                    assert!(
                         matches!(other, None | Some(PtrInfo::NonNull { .. })),
                         "ensure_ptr_info_arg0_array: existing non-array PtrInfo must be NonNullPtrInfo before upgrade, got {:?}",
                         other
@@ -10956,6 +10956,20 @@ mod ensure_ptr_info_arg0_tests {
             .getlenbound(None, &ctx.arena)
             .expect("ArrayPtrInfo.getlenbound(None) should be Some");
         assert_eq!(bound.borrow().lower, IntBound::nonnegative().lower);
+    }
+
+    /// optimizer.py Optimizer.ensure_ptr_info_arg0_array asserts
+    /// `opinfo is None or opinfo.__class__ is info.NonNullPtrInfo` before
+    /// installing `ArrayPtrInfo`; non-array infos such as `StrPtrInfo` must
+    /// panic in both debug and release builds.
+    #[test]
+    #[should_panic(expected = "ensure_ptr_info_arg0_array")]
+    fn ensure_ptr_info_arg0_array_panics_on_non_array_str_info() {
+        let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref]);
+        let op = array_op();
+        let box0 = op.arg(0);
+        ctx.make_nonnull_str(&box0, 0);
+        let _ = ctx.ensure_ptr_info_arg0_array(&op);
     }
 
     /// info.py `ConstPtrInfo.getlenbound(mode)` returns

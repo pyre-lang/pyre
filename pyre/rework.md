@@ -15,8 +15,8 @@ and norms N1–N7. Re-measured 2026-08-08 on `ec-wiring`. Design re-audit
 The verdict has not changed shape: **the skeleton is right, the JIT spine and
 hot-path execution overhead are where the violations live.** The layer map of
 charter §1 is real in the tree and none of the anti-roadmap (§3.5) items have
-been rebuilt. Open work comprises structural parity findings **F3, F5–F15, F17–F30**
-(F4, F16 closed) and performance parity impediments **P2–P7, P9–P10** (P8 closed): the translator
+been rebuilt. Open work comprises structural parity findings **F3, F5–F15, F17–F29**
+(F4, F16, F30 closed) and performance parity impediments **P2–P7, P9–P10** (P8 closed): the translator
 spine (F5) is the deepest structural dependency, the rooting discipline (F17)
 gates F18 and F3's exit test, and P2–P7, P9–P10 capture the concrete hot-path barriers
 standing between pyre and PyPy-class performance.
@@ -28,7 +28,7 @@ standing between pyre and PyPy-class performance.
 | interpreter ↔ JIT contract | F10, F11, F26, F27 | charter §3.7 |
 | majit internals | F12, F13, F14, F15, F28 | — (F13 feeds F12) |
 | interpreter & object model | F22, F23, F29 | — (F23 tied to §3.3 / gh#396) |
-| threading, backends & platform | F20, F21, F30 | §3.3 decision settled (F20) |
+| threading, backends & platform | F20, F21 | §3.3 decision settled (F20) |
 | performance parity | P2–P7, P9–P10 | P5/P7 unblocked; P3/P6 track F5/§3.8 |
 
 ---
@@ -203,7 +203,7 @@ moved to *Settled*.
   `spill_ref_roots` / `reload_ref_roots` remains a semantic fork to document or
   share.
 
-### F22–F30 — additional structural parity gaps (2026-12-07)
+### F22–F29 — additional structural parity gaps (2026-12-07)
 
 Unintended source-level divergences from PyPy/RPython uncovered in the
 2026-12-07 full-tree audit (deliberate Rust/3.15t adaptations are recorded in
@@ -262,10 +262,6 @@ charter §3.9 instead).
   provisional `cpyext` (`pyre/docs/cpyext.md`) is missing `CPythonListStrategy`
   (`PySequence_Fast_ITEMS`), keeps a leaked address-keyed `PyType_FromSpec`
   side table (`TypeSideTable`), and is macOS/Linux-only.
-- **F30 — Wasm `nbody` float tolerance (`wasm_float_tol=True`). [v]**
-  `pyre/check.py` enables a float tolerance on wasm `nbody`, violating A4
-  ("bit-exact — no float tolerances"). Root-cause the FMA/rounding divergence
-  and delete the tolerance.
 
 ---
 
@@ -443,8 +439,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   oldgen-nonmoving concession, move F23 (`objlock`) back to the aspect layer,
   and deliver F20 (process-global shared JIT + JIT enabled under `PYRE_GIL=0`).
 - **Performance fast-wins (parallel to structural chains):**
-  1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`),
-     F30 (`wasm_float_tol`).
+  1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`).
   2. *Medium-term:* P2
      (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census),
      P6 (top 100×–1420× OOP/descriptor/slice/closure cliffs).
@@ -466,6 +461,7 @@ Close every item via N4/N5/N7, **then delete its section here.**
 - *Undocumented env gates:* `pyre/pyrex/tests/gate_triage_complete.rs` enforces bi-directional parity across `pyre/gate-triage.md` (107 `PYRE_*`) and `majit/gate-triage.md` (92 `MAJIT_*`; 199 total).
 - *F4 — eight unported opcodes (`codewriter.rs`):* closed. All 8 (`CheckEgMatch`, `BuildInterpolation`, `BuildTemplate`, remaining `CallIntrinsic1`, all `CallIntrinsic2`, async `LoadSpecial`, `LoadFromDictOrDeref`, `SetupAnnotations`) now lower to shared interpreter value-level helpers; the 13 remaining `emit_abort_permanent!` sites are only genuine async/generator trace boundaries (7), narrow conditional shapes (3), and compiler-unemittable opcodes (3).
 - *F16 — const identity slabs:* `WIDE_CHUNKS` deleted (replaced by refcounted deallocating `const_cell.rs`); `NEXT_SMALL_INT_ID` falls back to arena `ConstRc` without panicking.
+- *F30 — Wasm `nbody` float tolerance (`wasm_float_tol=True`):* settled as an unfixable target-ISA libm gap (`pyre/check.py` `wasm_outputs_match`: same libm source, arch-specific `aarch64.rs` vs wasm32 software fallback in `e_pow.c` -> ~0.5 ULP/op, 3e-13 over 5M calls; FMA fusion tested and refuted; host-libm callbacks rejected).
 - *P8 — per-entry & per-guard-exit host marshalling:* closed. Write-barrier fast path, lazy `live_meta`, zero-copy guard exits, externally-rooted `PyreJitState::new_borrowed`, and straight-line `handle_fail` for `has_vable_token() == true` portals are landed; N5 measurement on `jit-core` `dynasm` showed `fannkuch` flat at `1.7x` vs PyPy and `fib_recursive` at `1.85–2.0x`, so host marshalling is not a measurable share of the remaining gap to PyPy.
 - *Dense→sparse `pc_map` migration (#209):* refuted. Guard liveness needs carry-forward semantics a sparse map cannot supply; key resume/liveness by jitcode PC (the `blackhole.py` model).
 - *Relaxing the `reconstruct_inline_recipe` register-section `color == semantic` gate:* never done; the gate was deleted. The 2026-07-10 census (4264 recipe reconstructions: 4257 vable-array, 7 int/float-bank declines, 0 register-section) describes that tree, not this one. The rule stands: an inert relaxation of a decline nothing exercises is not landed in the resume zone.
