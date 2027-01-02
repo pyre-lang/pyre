@@ -5848,7 +5848,7 @@ fn residual_return_annotation(
     // Tuple element stamped by `gcarray_wrapper_residual_ptr_token`.
     // The low-level array pointer keeps its ITEM type (`llannotation.py`
     // `lltype_to_annotation`). An explicit source container is handled by
-    // `gcarray_item_tuple_annotation`. Unresolved layouts can still have
+    // `declared_return_annotation`. Unresolved layouts can still have
     // a list projection. Anything else, including the
     // no-bookkeeper admission shell, is the classdef-less instance
     // `"ref"` already returns: a `None` shell makes `install_source_graph`
@@ -6052,11 +6052,11 @@ fn declared_return_annotation(
     if let Some(ty) = interior_return_lltype(graph) {
         return Some(crate::translator::rtyper::llannotation::lltype_to_annotation(ty));
     }
-    if let Some(s_tuple) = gcarray_item_tuple_annotation(registry, graph) {
-        return Some(s_tuple);
-    }
     if let Some(spelling) = graph.return_container_root.as_deref() {
         let bk = registry.bookkeeper();
+        // signature.py _compute_annotation projects each declared tuple item
+        // separately. kwargsdict.py view_as_kwargs returns independent copies
+        // of the keys and values, even when their low-level types coincide.
         // A shaped tuple is the `SomeTuple` of its items
         // (`rtuple.py` `TupleRepr`), including a pair of GcArray-list
         // pointers. `project_struct_field_type` of `Tuple<…>` would intern
@@ -6280,45 +6280,6 @@ fn declared_return_annotation(
             std::collections::BTreeMap::new(),
         ),
     ))
-}
-
-/// `model.py` `SomeTuple` of a declared tuple result with a `GcArray` pointer
-/// item (`FunctionGraph::return_container_root` is its `(A,B)` spelling).
-///
-/// `kwargsdict.py` `view_as_kwargs` returns two independent fixed lists.
-/// The source container spelling preserves this distinction from the
-/// low-level FUNC.RESULT used when no container is declared.
-fn gcarray_item_tuple_annotation(
-    registry: &CallRegistry,
-    graph: &LegacyGraph,
-) -> Option<crate::annotator::model::SomeValue> {
-    fn items<'a>(ty: &'a str, open: &str, close: char) -> Option<Vec<&'a str>> {
-        let inner = ty.strip_prefix(open)?.strip_suffix(close)?;
-        Some(crate::front::mir::split_top_level_type_args(inner))
-    }
-    let spellings = items(graph.return_container_root.as_deref()?, "(", ')')?;
-    let token = graph
-        .return_type
-        .as_deref()
-        .or(graph.residual_return_type.as_deref())?;
-    let tokens = items(token, "Tuple<", '>')?;
-    if spellings.len() != tokens.len() {
-        return None;
-    }
-    let bk = registry.bookkeeper();
-    let items: Option<Vec<_>> = spellings
-        .into_iter()
-        .zip(tokens)
-        .map(|(spelling, token)| {
-            bk.gcarray_wrapper_items(spelling)
-                .map(|_| bk.project_struct_field_type(spelling))
-                .or_else(|| raw_ptr_token_annotation(registry, Some(token)))
-                .or_else(|| residual_return_annotation(Some(token), Some(bk)))
-        })
-        .collect();
-    items.map(|items| {
-        crate::annotator::model::SomeValue::Tuple(crate::annotator::model::SomeTuple::new(items))
-    })
 }
 
 /// Owner leaf of a `raw:<owner>` FUNC.RESULT token. `None` for every

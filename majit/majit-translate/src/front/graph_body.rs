@@ -4045,12 +4045,11 @@ mod tests {
             let function = program_function(program, "dictstrategy::<Impl>", method);
             assert_class_slot_indirect_call(function.graph(), method);
         }
-        // The token of a `*mut FixedObjectArray` item is only `ref`; the
-        // spelling keeps the array type of both items.
+        // Keep the source shape so the two arrays project to separate lists.
         let kwargs = program_function(program, "dictstrategy::<Impl>", "view_as_kwargs");
         let spelling = kwargs.graph().return_container_root.as_deref();
         let items = spelling
-            .and_then(|s| s.strip_prefix('(')?.strip_suffix(')'))
+            .and_then(|s| s.strip_prefix("Tuple<")?.strip_suffix('>'))
             .map(crate::front::mir::split_top_level_type_args)
             .unwrap_or_default();
         assert!(

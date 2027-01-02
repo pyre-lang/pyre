@@ -122,24 +122,62 @@ assert defaults() == [1, 2, 3]
 
 # `**d` calls whose callee changes after the loop is compiled: the call starts
 # again from the CALL, so its result is the new callee's result or error.
+# Check every iteration. A bad guard exit can return the names/values pair
+# just once, before the next call overwrites it with the correct result.
 kwargs_callee_change = make("""
 def add(a, b): return a + b
 def sub(a, b): return a - b
 def posonly(a, /, b): return a * b
 def other(a, c): return a * c
-def loop(n, f, d):
-    r = None
+def loop(n, f, d, expected):
     for i in range(n):
         try:
             r = f(**d)
         except TypeError:
             r = "TypeError"
-    return r
+        assert r == expected, (i, r, expected)
 def run():
     d = {"a": 7, "b": 2}
-    return [loop(N, f, d) for f in (add, posonly, sub, other, add)]
+    for f, expected in ((add, 9), (posonly, "TypeError"), (sub, 5),
+                        (other, "TypeError"), (add, 9)):
+        loop(N, f, d, expected)
 """)["run"]
-assert kwargs_callee_change() == [9, "TypeError", 5, "TypeError", 9]
+kwargs_callee_change()
+
+
+# A traced **mapping must not replay keys() or __getitem__ when unpacking
+# raises or the same call site switches between a mapping and a dict.
+kwargs_mapping = make("""
+class Mapping:
+    def __init__(self):
+        self.calls = self.reads = 0
+    def keys(self):
+        self.calls += 1
+        return ["a", "b"]
+    def __getitem__(self, name):
+        self.reads += 1
+        if name == "b" and self.calls % 5 == 0:
+            raise ValueError(name)
+        return self.calls if name == "a" else 2
+def add(a, b):
+    return a + b
+def loop(d):
+    total = 0
+    for i in range(N):
+        try:
+            total += add(**d)
+        except ValueError:
+            total -= 1
+    return total
+def run():
+    d = Mapping()
+    for start in (0, N):
+        assert loop(d) == sum(i + 2 if i % 5 else -1
+                              for i in range(start + 1, start + N + 1))
+        assert (d.calls, d.reads) == (start + N, 2 * (start + N))
+        assert loop({"a": 7, "b": 3}) == 10 * N
+""")["run"]
+kwargs_mapping()
 
 
 # A keyword that is not a string is a TypeError for an ordinary class, also
