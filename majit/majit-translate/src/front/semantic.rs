@@ -599,6 +599,10 @@ impl ClassIdentity {
 /// string for non-array fields.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StructFieldRegistry {
+    /// Function fields with a None source in the merged LLBC store graph.
+    /// Keys are the same defining paths as CallControl's function families.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) nullable_fnptr_fields: std::collections::BTreeSet<(String, String)>,
     /// struct_name → [FieldRow]
     pub fields: FieldRows,
     /// Spelling → declaration identity. Filled by the same harvest loop

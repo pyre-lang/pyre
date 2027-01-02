@@ -1190,7 +1190,16 @@ fn fnptr_field_family_option_fn_some_and_none_do_not_poison() {
         ],
         vec![],
     );
-    let rows = discover_fnptr_field_families(&llbc);
+    let mut inputs = collect_fnptr_family_inputs(&llbc);
+    let (rows, nullable) = super::resolve_fnptr_field_sources(&inputs);
+    let key = ("mod::Table".to_owned(), "slot".to_owned());
+    assert!(nullable.contains(&key));
+    inputs
+        .stores
+        .retain(|store| !matches!(store, super::FieldStore::Absent { .. }));
+    let (present_rows, present_nullable) = super::resolve_fnptr_field_sources(&inputs);
+    assert_eq!(present_rows, rows);
+    assert!(!present_nullable.contains(&key));
     assert_eq!(
         family_members(&rows, "mod::Table", "slot"),
         ["c::mod::f", "c::mod::g"],
@@ -1642,7 +1651,7 @@ fn fnptr_field_family_follows_tuple_payload_into_closure_env() {
 /// A closure body that calls a constructor with an env capture of the
 /// enclosing function's Option<fn-ptr> parameter. `FlowContext.init_closure`
 /// / `LOAD_DEREF` cells; `FunctionDesc.pycall` unions the enclosing sites.
-/// `None` does not Unknown-poison (`of_option_const` ClosedCopy).
+/// `None` does not Unknown-poison (it contributes only nullability).
 #[test]
 fn fnptr_field_family_unions_closure_env_capture_of_enclosing_param() {
     let env = adt_ty(2);
@@ -5778,6 +5787,7 @@ fn resolve_fnptr_field_families_ignores_unreachable_call_args_chains() {
     inputs.call_args.insert(
         "c::mod::outer".into(),
         vec![vec![super::PathArg::Sources(super::PathSources {
+            can_be_none: false,
             funs: ["c::mod::target".into()].into(),
             params: Default::default(),
             fields: Default::default(),
@@ -5786,6 +5796,7 @@ fn resolve_fnptr_field_families_ignores_unreachable_call_args_chains() {
     inputs.call_args.insert(
         "c::mod::unrelated".into(),
         vec![vec![super::PathArg::Sources(super::PathSources {
+            can_be_none: false,
             funs: Default::default(),
             params: [("c::mod::unrelated".into(), 0)].into(),
             fields: Default::default(),
@@ -6773,11 +6784,13 @@ fn resolve_fnptr_field_families_seeds_opaque_slot_params() {
     inputs.call_args.insert(
         "c::mod::outermost".into(),
         vec![vec![super::PathArg::Sources(super::PathSources {
+            can_be_none: true,
             funs: ["c::mod::target".into()].into(),
             ..Default::default()
         })]],
     );
-    let rows = super::resolve_fnptr_field_families(&inputs);
+    let (rows, nullable) = super::resolve_fnptr_field_sources(&inputs);
+    assert!(nullable.contains(&("mod::Table".into(), "slot".into())));
     assert_eq!(
         rows,
         vec![("mod::Table".into(), "slot".into(), "c::mod::target".into())]

@@ -1396,11 +1396,24 @@ impl CallRegistry {
             // `immutablevalue(None)` = `s_None` for a prebuilt instance whose
             // accessor is absent; it unions into the family PBC as
             // `can_be_None`.
-            let absent = self
-                .bookkeeper
-                .struct_field_type(&struct_path, &field)
-                .is_some_and(|ty| Self::harvested_fnptr_field_is_nullable(&ty))
-                .then_some(ConstValue::None);
+            // A payload projected out of Some may flow to a bare fn field.
+            // Only an optional destination can retain an observed None.
+            let saw_none =
+                self.bookkeeper
+                    .struct_fields
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|registry| {
+                        registry
+                            .nullable_fnptr_fields
+                            .contains(&(struct_path.clone(), field.clone()))
+                    });
+            let absent = (saw_none
+                && self
+                    .bookkeeper
+                    .struct_field_type(&struct_path, &field)
+                    .is_some_and(|ty| Self::harvested_fnptr_field_is_nullable(&ty)))
+            .then_some(ConstValue::None);
             for value in hosts.into_iter().map(ConstValue::HostObject).chain(absent) {
                 let inst = HostObject::new_instance(host.clone(), Vec::new());
                 if inst.instance_set(field.clone(), value).is_err() {
@@ -1412,7 +1425,7 @@ impl CallRegistry {
         }
     }
 
-    /// Declared `Option<fn(..)>` / `Option<fn-alias>`: the family PBC is
+    /// Declared `Option<fn(..)>` / `Option<fn-alias>`: the family PBC can be
     /// nullable. `spelling_is_fn_ptr_alias` peels `Option`, so a bare alias
     /// must not reach this path.
     fn harvested_fnptr_field_is_nullable(ty: &str) -> bool {
@@ -4368,8 +4381,7 @@ mod tests {
         );
     }
 
-    /// A harvested `Option<fn>` field annotates as a SomePBC with
-    /// `can_be_None`; the same family on a bare `fn` field does not.
+    /// Only one of two identically declared Option fields receives None.
     #[test]
     fn seed_fnptr_field_pbc_attrs_option_fn_can_be_none() {
         use crate::annotator::model::SomeValue;
@@ -4383,12 +4395,15 @@ mod tests {
             )],
         );
         fields.fields.insert(
-            "access::RequiredHook".to_string(),
+            "access::PresentHook".to_string(),
             vec![crate::front::semantic::FieldRow::named(
                 "hook",
-                "fn(*mut u8) -> *mut u8",
+                "Option<fn(*mut u8) -> *mut u8>",
             )],
         );
+        fields
+            .nullable_fnptr_fields
+            .insert(("access::NullableHook".into(), "hook".into()));
         let registry = CallRegistry::new(bk);
         registry.set_struct_fields(Rc::new(fields));
         registry.get_or_register(
@@ -4409,7 +4424,7 @@ mod tests {
             members.clone(),
         );
         families.insert(
-            ("access::RequiredHook".to_string(), "hook".to_string()),
+            ("access::PresentHook".to_string(), "hook".to_string()),
             members,
         );
         registry.seed_fnptr_field_pbc_attrs(&families);
@@ -4435,11 +4450,11 @@ mod tests {
 
         let required_host = registry
             .bookkeeper()
-            .intern_class_by_qualname("access::RequiredHook");
+            .intern_class_by_qualname("access::PresentHook");
         let required_cd = registry
             .bookkeeper()
             .getuniqueclassdef(&required_host)
-            .expect("RequiredHook classdef");
+            .expect("PresentHook classdef");
         let required = crate::annotator::classdesc::ClassDef::s_getattr(
             &required_cd,
             "hook",
@@ -4449,7 +4464,10 @@ mod tests {
         let SomeValue::PBC(pbc) = required else {
             panic!("harvested fn field getattr must be SomePBC, got {required:?}");
         };
-        assert!(!pbc.can_be_none, "bare fn family PBC must not be nullable");
+        assert!(
+            !pbc.can_be_none,
+            "Some-only family PBC must not be nullable"
+        );
         assert_eq!(pbc.descriptions.len(), 2);
     }
 
