@@ -572,7 +572,7 @@ pub fn bridge_diag(i: usize) -> u64 {
         .unwrap_or(0)
 }
 
-/// Last `compile_loop` `Err` reason. The guest has no stderr, so the
+/// Last loop or bridge codegen or installation error. The
 /// `BackendError` string otherwise dies inside `catch_unwind` / `?` and the
 /// host only sees `cl_entered` without `cl_ok` / `cl_decl_*`.
 static LAST_COMPILE_ERR: Mutex<String> = Mutex::new(String::new());
@@ -624,31 +624,9 @@ fn bridge_unsupported_is_retryable(reason: &str) -> bool {
         || reason.contains("Copyunicodecontent")
 }
 
-// Snapshot of `last_compile_err` for the host's byte-at-index read.
-// `last_compile_err_len` refreshes it so each byte load does not re-lock
-// and re-clone the live string.
-thread_local! {
-    static LAST_COMPILE_ERR_SNAP: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Host-visible last `compile_loop` decline. Empty when every compile
-/// returned a token.
+/// Last loop or bridge codegen or installation error, empty until the first failure.
 pub fn last_compile_err() -> String {
     LAST_COMPILE_ERR.lock().clone()
-}
-
-/// Refresh the snapshot and return its length.
-pub fn last_compile_err_len() -> u32 {
-    let bytes = last_compile_err().into_bytes();
-    let len = bytes.len() as u32;
-    LAST_COMPILE_ERR_SNAP.with(|snap| *snap.borrow_mut() = bytes);
-    len
-}
-
-/// Byte `i` of the snapshot [`last_compile_err_len`] last built. 0 if
-/// `i` is out of range.
-pub fn last_compile_err_byte(i: u32) -> u32 {
-    LAST_COMPILE_ERR_SNAP.with(|snap| snap.borrow().get(i as usize).copied().unwrap_or(0) as u32)
 }
 
 /// Number of JIT trace entries made from the guest.

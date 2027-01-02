@@ -779,25 +779,6 @@ fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32> {
             }
             eprintln!("[jit-stats] bridge_diag {}", parts.join(" "));
         }
-        // `compile_loop` `Err` reason. `cl_entered` without `cl_ok` /
-        // `cl_decl_*` means `build_wasm_module` declined and the string
-        // never left the guest; this is the only host-visible copy.
-        if let (Ok(len_fn), Ok(byte_fn)) = (
-            instance.get_typed_func::<(), u32>(&mut store, "pyre_jit_last_compile_err_len"),
-            instance.get_typed_func::<u32, u32>(&mut store, "pyre_jit_last_compile_err_byte"),
-        ) {
-            let len = len_fn.call(&mut store, ()).unwrap_or(0);
-            if len > 0 {
-                let mut bytes = Vec::with_capacity(len as usize);
-                for i in 0..len {
-                    bytes.push(byte_fn.call(&mut store, i).unwrap_or(0) as u8);
-                }
-                eprintln!(
-                    "[jit-stats] last_compile_err {}",
-                    String::from_utf8_lossy(&bytes)
-                );
-            }
-        }
         // The portal's own decision tallies. Labels are generated from
         // `pyre_jit::eval::PORTAL_DIAG_LABELS`. Unlike `bridge_diag` above
         // the guest also exports the slot count, so a slot added there without
@@ -1126,22 +1107,6 @@ fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32> {
             fbw.push_str(&format!(" {key}={value}"));
         }
         eprintln!("{fbw}");
-        if let (Ok(len_fn), Ok(byte_fn)) = (
-            instance.get_typed_func::<(), u32>(&mut store, "pyre_jit_last_compile_err_len"),
-            instance.get_typed_func::<u32, u32>(&mut store, "pyre_jit_last_compile_err_byte"),
-        ) {
-            let len = len_fn.call(&mut store, ()).unwrap_or(0);
-            if len > 0 {
-                let mut bytes = Vec::with_capacity(len as usize);
-                for i in 0..len {
-                    bytes.push(byte_fn.call(&mut store, i).unwrap_or(0) as u8);
-                }
-                eprintln!(
-                    "[jit-stats] last_compile_err {}",
-                    String::from_utf8_lossy(&bytes)
-                );
-            }
-        }
         if let Ok(diag) = instance.get_typed_func::<u32, u64>(&mut store, "pyre_jit_bridge_diag") {
             let cl_entered = diag.call(&mut store, 23).unwrap_or(0);
             let cl_ok = diag.call(&mut store, 24).unwrap_or(0);
@@ -1172,6 +1137,18 @@ fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32> {
              field_pos_unresolved={field_pos_unresolved}"
         );
     }
+    // Both stats modes report codegen and installation failures, including
+    // bridges. Keep this best-effort so a trap still reaches panic recovery.
+    if (jit_stats || std::env::var_os("MAJIT_STATS").is_some())
+        && let Ok(bytes) =
+            take_guest_bytes(&mut store, &instance, &memory, "pyre_jit_last_compile_err")
+        && !bytes.is_empty()
+    {
+        eprintln!(
+            "[jit-stats] last_compile_err {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
     let packed = match run_result {
         Ok(p) => p,
         Err(e) => {
@@ -1189,7 +1166,7 @@ fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32> {
             // fatal path emits just before aborting. A trap does not poison the
             // store, so the export is still callable; ignore it if the module
             // predates the export or the call itself fails.
-            if let Ok(bytes) = take_guest_stderr(&mut store, &instance, &memory)
+            if let Ok(bytes) = take_guest_bytes(&mut store, &instance, &memory, "pyre_take_stderr")
                 && !bytes.is_empty()
             {
                 use std::io::Write;
@@ -1209,7 +1186,7 @@ fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32> {
     // The guest has no descriptors, so its fd-2 bytes and its exit status come
     // back through their own exports. Absent on a module predating them, in
     // which case the run keeps the old stdout-only, always-0 behaviour.
-    let err_bytes = take_guest_stderr(&mut store, &instance, &memory)?;
+    let err_bytes = take_guest_bytes(&mut store, &instance, &memory, "pyre_take_stderr")?;
     if let Ok(errors) =
         instance.get_typed_func::<(), u64>(&mut store, "pyre_jit_inline_trial_errors")
         && let Ok(packed) = errors.call(&mut store, ())
@@ -2309,21 +2286,18 @@ fn jit_call_trampoline_inner(
         }
     })
 }
-/// Drain the guest's fd-2 buffer through `pyre_take_stderr`.
-///
-/// The guest has no descriptors, so everything it writes to fd 2 accumulates in
-/// linear memory until this export hands it over. Returns empty on a module
-/// predating the export, which keeps the old stdout-only behaviour.
-fn take_guest_stderr(
+/// Read and free a buffer returned by the guest's `pack_into_guest`.
+/// Older modules may lack a diagnostic export, in which case there is no output.
+fn take_guest_bytes(
     store: &mut Store<Host>,
     instance: &Instance,
     memory: &Memory,
+    export: &str,
 ) -> Result<Vec<u8>> {
-    let Ok(take_stderr) = instance.get_typed_func::<(), u64>(&mut *store, "pyre_take_stderr")
-    else {
+    let Ok(take) = instance.get_typed_func::<(), u64>(&mut *store, export) else {
         return Ok(Vec::new());
     };
-    let packed = take_stderr.call(&mut *store, ())?;
+    let packed = take.call(&mut *store, ())?;
     let (ptr, len) = ((packed >> 32) as u32, (packed & 0xffff_ffff) as u32);
     if len == 0 {
         return Ok(Vec::new());
@@ -2333,6 +2307,28 @@ fn take_guest_stderr(
     let dealloc = instance.get_typed_func::<(u32, u32), ()>(&mut *store, "pyre_dealloc")?;
     dealloc.call(&mut *store, (ptr, len))?;
     Ok(bytes)
+}
+
+#[test]
+fn packed_compile_error_is_copied_before_guest_deallocation() -> Result<()> {
+    let engine = Engine::default();
+    let module = Module::new(
+        &engine,
+        r#"(module
+        (memory (export "memory") 1)
+        (data (i32.const 15) "[bridge]")
+        (func (export "pyre_jit_last_compile_err") (result i64)
+            i64.const 0x0000001000000006)
+        (func (export "pyre_dealloc") (param i32 i32)
+            local.get 0 i32.const 0 local.get 1 memory.fill))"#,
+    )?;
+    let mut store = Store::new(&engine, Host::default());
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let bytes = take_guest_bytes(&mut store, &instance, &memory, "pyre_jit_last_compile_err")?;
+    assert_eq!(bytes, b"bridge");
+    assert_eq!(&memory.data(&store)[15..23], b"[\0\0\0\0\0\0]");
+    Ok(())
 }
 
 /// Scan wasm linear memory for panic messages pyre-wasm's hook wrote there.
