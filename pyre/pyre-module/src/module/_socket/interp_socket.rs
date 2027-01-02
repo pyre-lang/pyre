@@ -507,6 +507,8 @@ const SOCKETMODULE_GUARDS: &[(&str, SocketmoduleGuard)] = &[
     ("SO_VM_SOCKETS_BUFFER_MIN_SIZE", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("SO_VM_SOCKETS_BUFFER_SIZE", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VMADDR_CID_ANY", SocketmoduleGuard::Requires("AF_VSOCK")),
+    // CPython 3.15 sock module constants, BasicVSOCKTest.testVSOCKConstants.
+    ("VMADDR_CID_LOCAL", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VMADDR_CID_HOST", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VMADDR_PORT_ANY", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VM_SOCKETS_INVALID_VERSION", SocketmoduleGuard::Requires("AF_VSOCK")),
@@ -4476,6 +4478,24 @@ fn resolve_ip_host(
     })
 }
 
+/// CPython 3.15 convertsimple 'I' accepts signed and unsigned 32-bit
+/// values and warns before truncating larger integers.
+#[cfg(target_os = "linux")]
+fn vsock_uint(obj: pyre_object::PyObjectRef) -> Result<u32, pyre_interpreter::PyError> {
+    let index = pyre_interpreter::baseobjspace::space_index(obj)?;
+    let (bits, value) = if unsafe { pyre_object::is_long(index) } {
+        let big = unsafe { pyre_object::w_long_get_value(index) };
+        (big.ulonglongmask() as u32, big.tolonglong().ok())
+    } else {
+        let value = unsafe { pyre_object::w_int_get_value(index) };
+        (value as u32, Some(value))
+    };
+    if !value.is_some_and(|n| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&n)) {
+        pyre_interpreter::warn::warn_deprecation("integer value out of range")?;
+    }
+    Ok(bits)
+}
+
 #[cfg(any(unix, windows))]
 fn pack_inet_addr(
     caller: &str,
@@ -4489,6 +4509,32 @@ fn pack_inet_addr(
     #[cfg(not(windows))]
     let _ = proto;
     let mut storage: rffi::sockaddr_storage = unsafe { std::mem::zeroed() };
+    // [3.15-spec] CPython getsockaddrarg adds a pair of native unsigned
+    // integers to interp_socket.py addr_from_object's family dispatch.
+    #[cfg(target_os = "linux")]
+    if family == libc::AF_VSOCK {
+        if !unsafe { pyre_object::is_tuple(addr) } {
+            return Err(pyre_interpreter::PyError::type_error(format!(
+                "getsockaddrarg: AF_VSOCK address must be tuple, not {}",
+                pyre_interpreter::type_methods::arg_type_name(addr)
+            )));
+        }
+        let len = unsafe { pyre_object::w_tuple_len(addr) };
+        if len != 2 {
+            return Err(pyre_interpreter::PyError::type_error(format!(
+                "getsockaddrarg() takes exactly 2 arguments ({len} given)"
+            )));
+        }
+        // __index__ on the CID can collect before we read the port.
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = roots.pin_roots(&[addr]);
+        let field = |i| unsafe { pyre_object::w_tuple_getitem(roots.get(slot), i).unwrap() };
+        let vm = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_vm) };
+        vm.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        vm.svm_cid = vsock_uint(field(0))?;
+        vm.svm_port = vsock_uint(field(1))?;
+        return Ok((storage, core::mem::size_of::<libc::sockaddr_vm>() as rffi::SockLen));
+    }
     // AF_UNIX is special: rsocket.py:RSocket.bind/connect accept a bare
     // bytes/str path (or a 1-tuple wrapping the path).  Pull the path
     // out before touching tuple[1], which only the AF_INET/AF_INET6
@@ -4883,6 +4929,15 @@ fn unpack_inet_addr(
     _addrlen: rffi::SockLen,
 ) -> pyre_object::PyObjectRef {
     let family = storage.ss_family as libc::c_int;
+    // CPython makesockaddr returns (cid, port) in host byte order.
+    #[cfg(target_os = "linux")]
+    if family == libc::AF_VSOCK {
+        let vm = unsafe { &*(storage as *const _ as *const libc::sockaddr_vm) };
+        let mut fields = pyre_object::gc_roots::RootedItems::new();
+        fields.push(pyre_object::w_int_new(i64::from(vm.svm_cid)));
+        fields.push(pyre_object::w_int_new(i64::from(vm.svm_port)));
+        return pyre_object::w_tuple_new(fields.take());
+    }
     if family == rffi::AF_INET {
         let sin = unsafe { &*(storage as *const _ as *const rffi::sockaddr_in) };
         let packed = rffi::sockaddr_in_get_addr(sin).to_ne_bytes();
@@ -5202,6 +5257,42 @@ pub fn __majit_wrap_socket_setsockopt(
                 "setsockopt() requires 4 arguments when the third argument is None",
             ));
         }
+        // [3.15-spec] Unlike W_Socket.setsockopt_w's C int, sock_setsockopt
+        // passes a uint64_t for AF_VSOCK (BasicVSOCKTest.testSocketBufferSize).
+        #[cfg(target_os = "linux")]
+        if socket_get_attr_i64(roots.get(base), "_family") == i64::from(libc::AF_VSOCK) {
+            let obj = roots.get(base + 3);
+            if !unsafe { pyre_object::pyobject::is_int_or_long(obj) }
+                && unsafe { pyre_interpreter::baseobjspace::lookup(obj, "__index__") }.is_none()
+            {
+                return Err(pyre_interpreter::PyError::type_error(format!(
+                    "setsockopt() argument 3 for AF_VSOCK must be an int (got {})",
+                    pyre_interpreter::type_methods::arg_type_name(roots.get(base + 3))
+                )));
+            }
+            // CPython 3.15 getargs.c convertsimple 'K' accepts __index__,
+            // warns on truncation, and passes the low 64 bits to the kernel.
+            let w_value = pyre_interpreter::baseobjspace::space_index(roots.get(base + 3))?;
+            let value = if unsafe { pyre_object::is_long(w_value) } {
+                let big = unsafe { pyre_object::w_long_get_value(w_value) };
+                let value = big.ulonglongmask();
+                let overflow = if big.get_sign() < 0 {
+                    big.tolonglong().is_err()
+                } else {
+                    big.toulonglong().is_err()
+                };
+                if overflow {
+                    pyre_interpreter::warn::warn_deprecation("integer value out of range")?;
+                }
+                value
+            } else {
+                unsafe { pyre_object::w_int_get_value(w_value) as u64 }
+            };
+            let fd = socket_fd(roots.get(base))?;
+            majit_rlib::rsocket::setsockopt(fd, level, optname, &value.to_ne_bytes())
+                .map_err(rsocket_os_error)?;
+            return Ok(pyre_object::w_none());
+        }
         let optval = match pyre_interpreter::baseobjspace::c_int_w(roots.get(base + 3)) {
             Ok(optval) => optval,
             Err(mut e) => {
@@ -5355,6 +5446,26 @@ pub fn __majit_wrap_socket_getsockopt(
     } else {
         0
     };
+    // [3.15-spec] CPython sock_getsockopt reads a uint64_t on AF_VSOCK
+    // and rejects a buffer length. W_Socket.getsockopt_w otherwise uses
+    // getsockopt_int or returns bytes (BasicVSOCKTest.testSocketBufferSize).
+    #[cfg(target_os = "linux")]
+    if socket_get_attr_i64(w_self, "_family") == i64::from(libc::AF_VSOCK) {
+        if buflen != 0 {
+            return Err(pyre_interpreter::PyError::os_error(
+                "getsockopt string buffer not allowed",
+            ));
+        }
+        let buf = majit_rlib::rsocket::getsockopt(fd, level, name, 8).map_err(rsocket_os_error)?;
+        let mut bytes = [0; 8];
+        bytes[..buf.len()].copy_from_slice(&buf);
+        let value = u64::from_ne_bytes(bytes);
+        return Ok(if value <= i64::MAX as u64 {
+            pyre_object::w_int_new(value as i64)
+        } else {
+            pyre_object::w_long_new(majit_rlib::rbigint::RBigInt::from(value))
+        });
+    }
     if buflen == 0 {
         // `sock_getsockopt` answers the value `setsockopt` last wrote
         // rather than asking WinSock, which has no call that reads an
