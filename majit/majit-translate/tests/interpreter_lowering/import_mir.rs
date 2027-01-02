@@ -2515,12 +2515,12 @@ fn native_vec_header_and_by_value_vec_lower_distinctly() {
     );
 }
 
-/// builtin.py builtin_enumerate keeps the sequence for SomeIterator.next.
-/// The buffer address alone has no item type or length.
+/// Both parent names use parts[..level]. The slice must start from the
+/// list returned by split_module_name, which carries the item type and length.
 #[test]
-fn enumerate_module_parts_keeps_the_list_header() {
+fn module_part_slices_keep_the_list_header() {
     let graph = lower_function(load_llbc(INTERPRETER_LLBC), "absolute_import").unwrap();
-    let mut found = false;
+    let mut slices = 0;
     for op in graph.blocks.iter().flat_map(|block| &block.operations) {
         let OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
@@ -2530,23 +2530,23 @@ fn enumerate_module_parts_keeps_the_list_header() {
         else {
             continue;
         };
-        if segments.last().map(String::as_str) != Some("__majit_enumerate") {
+        if segments.last().map(String::as_str) != Some("__getslice_rangeto") {
             continue;
         }
         let LinkArg::Value(receiver) = &args[0] else {
-            panic!("expected an iterable")
+            panic!("expected the module parts list")
         };
         let roots = root_producers(&graph, receiver);
         assert!(!roots.is_empty());
         for (producer, _) in roots {
             assert!(
                 matches!(&producer, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. } if segments.last().map(String::as_str) == Some("split_module_name")),
-                "unexpected enumerate receiver: {producer:?}"
+                "unexpected slice receiver: {producer:?}"
             );
         }
-        found = true;
+        slices += 1;
     }
-    assert!(found, "absolute_import must enumerate the module parts");
+    assert_eq!(slices, 2);
 }
 
 /// The first join receives the full prefix Vec. The error paths pass
@@ -2583,7 +2583,7 @@ fn join_module_name_receives_the_prefix_list() {
             };
             match segments.last().map(String::as_str) {
                 Some("ll_vec_newemptylist_r") => whole += 1,
-                Some("index" | "__getslice") => sliced += 1,
+                Some("__getslice_rangeto") => sliced += 1,
                 _ => panic!("unexpected prefix producer: {segments:?}"),
             }
         }
