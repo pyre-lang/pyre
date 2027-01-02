@@ -6554,6 +6554,8 @@ pub(crate) fn list_setslice(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn extended_slice_size_error(len2: i64, slicelength: i64) -> PyError {
     PyError::value_error(format!(
         "attempt to assign sequence of size {len2} to extended slice of size {slicelength}"
@@ -6849,6 +6851,7 @@ macro_rules! base_setslice {
                         }
                     }
                 }
+                // For self-assignment, len2 is the donor length before resizing.
                 unsafe { copy_items(obj, start, 1, w_other, len2) };
                 Ok(())
             }

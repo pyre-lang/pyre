@@ -1555,10 +1555,10 @@ fn sys_unraisablehook(args: &[PyObjectRef]) -> crate::PyResult {
     Ok(w_none())
 }
 
-/// Decode the next logical opcode after `pc`, skipping the inline-cache words
-/// CPython 3.14 places after adaptive instructions.  PyPy's bytecode has no
-/// cache words; this is the representation adapter around its direct `co_code`
-/// indexing in `exc_info_direct`.
+/// Skip the inline-cache words between logical instructions. Like
+/// `vm.py` `exc_info_direct`, inspect the opcodes in the code object directly.
+/// The eval loop never quickens them. An unrecognized instruction must keep
+/// the traceback, just like any other pattern we cannot prove safe.
 fn exc_info_next_instruction(
     code: &crate::CodeObject,
     pc: usize,
@@ -1569,7 +1569,7 @@ fn exc_info_next_instruction(
     else {
         return None;
     };
-    Some((opcode_pc, instruction.deoptimize(), op_arg))
+    Some((opcode_pc, instruction, op_arg))
 }
 
 /// Return the wrapped constant loaded by `instruction`, preserving the
@@ -1620,7 +1620,7 @@ fn exc_info_result_needs_traceback_at(frame: &crate::pyframe::PyFrame, call_pc: 
     let Some((call_instruction, _)) = crate::pyopcode::decode_instruction_at(code, call_pc) else {
         return true;
     };
-    if !matches!(call_instruction.deoptimize(), Instruction::Call { .. }) {
+    if !matches!(call_instruction, Instruction::Call { .. }) {
         return true;
     }
 
@@ -5409,7 +5409,7 @@ mod tests {
     use super::*;
     use crate::bytecode::Instruction;
 
-    fn traceback_needed_after(source: &str) -> bool {
+    fn frame_at_call(source: &str) -> crate::pyframe::FrameBox {
         crate::test_hooks::install_hash_hook();
         let code = crate::compile::compile_exec(source).expect("compile failed");
         let mut frame = crate::pyframe::PyFrame::new(code).expect("frame allocation");
@@ -5418,12 +5418,29 @@ mod tests {
             .instructions
             .iter()
             .enumerate()
-            .find_map(|(pc, unit)| {
-                matches!(unit.op.deoptimize(), Instruction::Call { .. }).then_some(pc)
-            })
+            .find_map(|(pc, unit)| matches!(unit.op, Instruction::Call { .. }).then_some(pc))
             .expect("source must contain CALL");
         frame.last_instr = call_pc as isize;
-        exc_info_result_needs_traceback(&frame)
+        frame
+    }
+
+    fn traceback_needed_after(source: &str) -> bool {
+        exc_info_result_needs_traceback(&frame_at_call(source))
+    }
+
+    #[test]
+    fn exc_info_direct_keeps_traceback_for_an_unrecognized_call() {
+        let frame = frame_at_call("import sys\nresult = sys.exc_info()[0]");
+        assert!(!exc_info_result_needs_traceback(&frame));
+        // The compiler emits CALL. Substitute a specialization with the
+        // same argument layout to check the conservative fallback.
+        unsafe {
+            frame
+                .getcode()
+                .instructions
+                .replace_op(frame.last_instr as usize, Instruction::CallBuiltinFast);
+        }
+        assert!(exc_info_result_needs_traceback(&frame));
     }
 
     #[test]
